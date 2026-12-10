@@ -155,6 +155,9 @@ export async function handleAdminRoutes(
         }),
         simFpsByServer,
         discord: discordBot.getStatus(),
+        // Who starts, stops and updates DCS, and what starts an in-game chat command
+        processControl: serverManager.externalControl ? 'dcsserverbot' : 'command_center',
+        chatPrefix: moderation.commandPrefix,
         counts: { ...listCounts, backups: backupCount(backupManager) },
         ...(want('servers')
           ? { serverDetailsById, schedules: scheduler.listStatuses(), chat: db.getRecentChat(80, serverId) }

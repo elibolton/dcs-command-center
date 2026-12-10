@@ -26,6 +26,11 @@ export type ProcessKiller = (pid: number, force: boolean) => Promise<void>;
 
 export interface DcsServerManagerOptions {
   configFilePath?: string;
+  /**
+   * Another tool (DCSServerBot) owns the DCS processes: never start, stop, restart or update DCS,
+   * and no auto-start, crash/freeze recovery or scheduled restarts. Watching stays on.
+   */
+  externalControl?: boolean;
   processScanner?: ProcessScanner;
   processKiller?: ProcessKiller;
   isPidAlive?: (pid: number) => boolean;
@@ -119,7 +124,11 @@ async function defaultKiller(pid: number, force: boolean): Promise<void> {
   }
 }
 
+export const EXTERNAL_CONTROL_DETAIL =
+  'DCSServerBot starts, stops, restarts and updates this server (ALONGSIDE_DCSSERVERBOT=true), so the Command Center leaves it alone. Use DCSServerBot for that.';
+
 export class DcsServerManager {
+  public readonly externalControl: boolean;
   private servers = new Map<string, ManagedRuntime>();
   private watchdogTimer?: NodeJS.Timeout;
   private cpuSampleTimer?: NodeJS.Timeout;
@@ -142,6 +151,7 @@ export class DcsServerManager {
     options?: DcsServerManagerOptions
   ) {
     this.configFilePath = options?.configFilePath;
+    this.externalControl = options?.externalControl === true;
     this.processScanner = options?.processScanner ?? (() => DcsServerManager.scanWindowsDcsProcesses());
     this.processKiller = options?.processKiller ?? defaultKiller;
     this.pidAlive = options?.isPidAlive ?? defaultIsPidAlive;
@@ -276,7 +286,9 @@ export class DcsServerManager {
   public loadConfigs(configs: ManagedServerConfig[]): void {
     const existing = new Map(this.servers);
     this.servers.clear();
-    for (const cfg of configs) {
+    for (const loaded of configs) {
+      // With DCSServerBot in charge, nothing here may start or restart DCS on its own
+      const cfg = this.externalControl ? { ...loaded, autoStart: false, autoRestart: false } : loaded;
       const prev = existing.get(cfg.serverId);
       this.servers.set(cfg.serverId, {
         config: cfg,
@@ -442,8 +454,15 @@ export class DcsServerManager {
         if (rt.state === 'running' && rt.pid && !rt.proc && !this.isTrackedPidAlive(rt.pid)) {
           rt.pid = null;
           rt.adopted = false;
-          rt.state = 'crashed';
           rt.cpu = undefined;
+          if (this.externalControl) {
+            // DCSServerBot stops and restarts its servers on purpose; note it, don't sound a crash alarm
+            rt.state = 'stopped';
+            rt.desiredRunning = false;
+            rt.lastError = 'DCS stopped (DCSServerBot manages this server)';
+            continue;
+          }
+          rt.state = 'crashed';
           rt.lastError = 'Adopted DCS process exited unexpectedly';
           this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
           this.scheduleAutoRecovery(rt);
@@ -550,7 +569,7 @@ export class DcsServerManager {
 
   public setAutoStart(serverId: string, enabled: boolean): boolean {
     const rt = this.servers.get(serverId);
-    if (!rt) return false;
+    if (!rt || (this.externalControl && enabled)) return false;
     rt.config.autoStart = enabled;
     this.persistConfigs();
     return true;
@@ -558,7 +577,7 @@ export class DcsServerManager {
 
   public setAutoRestart(serverId: string, enabled: boolean): boolean {
     const rt = this.servers.get(serverId);
-    if (!rt) return false;
+    if (!rt || (this.externalControl && enabled)) return false;
     rt.config.autoRestart = enabled;
     this.persistConfigs();
     return true;
@@ -587,18 +606,21 @@ export class DcsServerManager {
   }
 
   public async startServer(serverId: string): Promise<ActionResult> {
+    if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
     return this.withLock(rt, () => this.startInternal(rt));
   }
 
   public async stopServer(serverId: string): Promise<ActionResult> {
+    if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
     return this.withLock(rt, () => this.stopInternal(rt));
   }
 
   public async restartServer(serverId: string, isAutoRecovery = false): Promise<ActionResult> {
+    if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
     return this.withLock(rt, async () => {
@@ -790,6 +812,7 @@ export class DcsServerManager {
   private afterDcsUpdate?: () => void;
 
   public async runDcsUpdater(): Promise<ActionResult> {
+    if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     if (this.dcsUpdating) {
       return { ok: false, detail: 'DCS update is already in progress.' };
     }

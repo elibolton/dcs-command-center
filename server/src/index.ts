@@ -17,6 +17,7 @@ try {
 
 import { BackupManager } from './backupManager.js';
 import { HookUpdater } from './hookUpdater.js';
+import { resolveChatPrefix } from './chatPrefix.js';
 import { AppUpdater } from './appUpdate.js';
 import { DcsCommandBridge } from './commandBridge.js';
 import { CommandDatabase } from './database.js';
@@ -63,6 +64,10 @@ if (isPlaceholderSecret(adminPassword)) {
   adminPassword = '';
 }
 const ENABLE_MOCK = (process.env.MOCK_DCS ?? 'false').toLowerCase() === 'true';
+// DCSServerBot runs the same DCS servers: it keeps starting, restarting and updating DCS, and chat
+// commands move to "!" so the two bots never both answer (CHAT_COMMAND_PREFIX overrides)
+const ALONGSIDE_DCSSERVERBOT = (process.env.ALONGSIDE_DCSSERVERBOT ?? 'false').toLowerCase() === 'true';
+const CHAT_PREFIX = resolveChatPrefix(process.env.CHAT_COMMAND_PREFIX, ALONGSIDE_DCSSERVERBOT);
 const DB_PATH = process.env.DB_PATH ?? path.resolve(__dirname, '../../data/dcs-command.db');
 const BACKUPS_DIR = process.env.BACKUPS_DIR ?? path.resolve(__dirname, '../../data/backups');
 const MISSIONS_FALLBACK_DIR = path.resolve(__dirname, '../../data/missions');
@@ -144,6 +149,7 @@ const db = new CommandDatabase(DB_PATH);
 const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
 const serverManager = new DcsServerManager(state, {
   configFilePath: ENABLE_MOCK ? undefined : SERVERS_CONFIG_PATH,
+  externalControl: ALONGSIDE_DCSSERVERBOT,
   // DCS updates overwrite MissionScripting.lua; put Foothold saving back before servers relaunch
   afterDcsUpdate: () => ensureFootholdPersistence('after DCS update'),
 });
@@ -204,7 +210,7 @@ const moderation = new ModerationEngine(db, commandBridge, {
   onAlert: (title, detail, color) => {
     void discordBot?.sendAlert(title, detail, color);
   },
-});
+}, CHAT_PREFIX);
 
 discordBot = new DcsDiscordBot(
   {
@@ -287,7 +293,7 @@ if (ENABLE_MOCK) {
 state.setHooks({
   onChat: (chat) => {
     const srvName = state.getSummary(chat.serverId)?.serverName ?? chat.serverId;
-    if (chat.isCommand || chat.message.trim().startsWith('-')) {
+    if (chat.message.trim().startsWith(CHAT_PREFIX)) {
       const handled = moderation.handleInGameCommand(
         chat.serverId,
         srvName,
@@ -296,7 +302,7 @@ state.setHooks({
         chat.message
       );
       // Do not persist or echo private -linkme tokens to public chat logs
-      if (handled && chat.message.trim().toLowerCase().startsWith('-linkme')) {
+      if (handled && chat.message.trim().toLowerCase().startsWith(`${CHAT_PREFIX}linkme`)) {
         return;
       }
     }
@@ -331,6 +337,7 @@ state.setHooks({
   // The hook's ban list lives in memory and is empty after DCS restarts: push it the moment the
   // server reports in, instead of leaving a window of up to 30s where banned players can join.
   onServerOnline: (serverId) => {
+    commandBridge.sendCommand(serverId, { action: 'set_chat_prefix', prefix: CHAT_PREFIX });
     commandBridge.syncBans(db.getBanMap(), serverId);
   },
   onCommandAck: (serverId, ack) => commandBridge.handleAck(serverId, ack),
@@ -352,6 +359,7 @@ serverManager.onLifecycleEvent((ev) => {
 
 // Periodically purge expired temp-bans & sync active bans to all live DCS servers
 const banSyncTimer = setInterval(() => {
+  commandBridge.broadcastToAll({ action: 'set_chat_prefix', prefix: CHAT_PREFIX });
   commandBridge.syncBans(db.getBanMap());
 }, 30_000);
 

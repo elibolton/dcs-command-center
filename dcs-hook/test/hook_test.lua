@@ -358,6 +358,25 @@ frames(1)
 local allowed, why = CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5)
 check(allowed == false and tostring(why):find("griefing", 1, true), "a banned UCID is refused once the sync completes")
 
+-- Chat commands: "-" until the Command Center says otherwise; only our own link command is hidden
+local chatMark = #SENT + 1
+check(CALLBACKS.onPlayerTrySendChat(2, "-linkme ABC123", true) == "", "our -linkme is hidden from public chat")
+check(anyContains(packets("chat", chatMark), '"isCommand":true'), "a '-' message is marked as a command")
+sendCommand({ action = "set_chat_prefix", prefix = "!", token = "s3cret", cmdId = "p1" })
+frames(1)
+check(((ackFor("p1") or ""):find('"ok":true', 1, true)) ~= nil, "the chat prefix can be changed to '!'")
+chatMark = #SENT + 1
+check(CALLBACKS.onPlayerTrySendChat(2, "-linkme XYZ789", true) == nil, "with '!', DCSServerBot's -linkme is left alone")
+check(anyContains(packets("chat", chatMark), '"isCommand":false'), "with '!', a '-' message isn't our command")
+check(CALLBACKS.onPlayerTrySendChat(2, "!linkme XYZ789", true) == "", "with '!', our !linkme is hidden")
+sendCommand({ action = "set_chat_prefix", prefix = "a b", token = "s3cret", cmdId = "p2" })
+frames(1)
+check(((ackFor("p2") or ""):find('"ok":false', 1, true)) ~= nil, "a prefix with letters or spaces is refused")
+check(CALLBACKS.onPlayerTrySendChat(2, "!help", true) == nil and anyContains(packets("chat", chatMark), '"message":"!help"'),
+    "a refused prefix leaves '!' in place")
+sendCommand({ action = "set_chat_prefix", prefix = "-", token = "s3cret" })
+frames(1)
+
 -- A datagram that isn't JSON is ignored, and the frame carries on
 INBOX[#INBOX + 1] = "garbage"
 local okFrame = pcall(frames, 1)

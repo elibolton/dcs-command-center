@@ -92,6 +92,10 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   const [serverDetailsById, setServerDetailsById] = useState<Record<string, ServerLiveDetails>>({});
   const [expandedCardDrawer, setExpandedCardDrawer] = useState<Record<string, 'players' | 'missions' | null>>({});
   const [schedules, setSchedules] = useState<ScheduleStatus[]>([]);
+  // ALONGSIDE_DCSSERVERBOT: DCSServerBot starts, stops, restarts and updates DCS; we only watch
+  const [processControl, setProcessControl] = useState<'command_center' | 'dcsserverbot'>('command_center');
+  const [chatPrefix, setChatPrefix] = useState('-');
+  const external = processControl === 'dcsserverbot';
   const [discord, setDiscord] = useState<{ configured: boolean; ready: boolean; botTag: string | null } | null>(
     null
   );
@@ -180,6 +184,8 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     setHost(data.host ?? null);
     setManagedServers(data.managedServers ?? []);
     setDiscord(data.discord ?? null);
+    setProcessControl(data.processControl === 'dcsserverbot' ? 'dcsserverbot' : 'command_center');
+    setChatPrefix(typeof data.chatPrefix === 'string' ? data.chatPrefix : '-');
     if (data.counts) setCounts(data.counts);
     // Sections the server didn't send this time keep their last value
     if (data.serverDetailsById) {
@@ -589,6 +595,15 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {external ? (
+              <div
+                role="note"
+                className="flex items-center gap-1.5 rounded border border-violet-400/40 bg-violet-500/10 px-2 py-1 text-[11px] text-violet-200"
+                title="ALONGSIDE_DCSSERVERBOT=true: start, stop, restart, scheduled restarts and DCS updates are left to DCSServerBot"
+              >
+                DCSServerBot runs the servers · in-game commands start with <strong className="font-mono">{chatPrefix}</strong>
+              </div>
+            ) : (
             <div className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px] text-slate-300">
               <Clock className="h-3 w-3 text-amber-400" />
               <span>Daily Update (UTC):</span>
@@ -611,9 +626,11 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                 ))}
               </select>
             </div>
+            )}
 
             <AppUpdateControl authHeaders={authHeaders} flash={flash} />
 
+            {!external && (
             <button
               onClick={() => void runDcsUpdate()}
               disabled={host?.dcsUpdating}
@@ -622,6 +639,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
               <DownloadCloud className="h-3.5 w-3.5" />
               {host?.dcsUpdating ? 'Updating DCS...' : 'Run DCS Auto-Updater'}
             </button>
+            )}
             <button
               onClick={() => void loadOverview()}
               className="rounded border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white"
@@ -1031,6 +1049,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                       )}
 
                       <div className="space-y-1 pt-0.5">
+                        {!external && (<>
                         <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
                           <input
                             type="checkbox"
@@ -1053,6 +1072,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                           />
                           Crash / Freeze Auto-Recovery (Restarts: {s.restarts})
                         </label>
+                        </>)}
                         <label
                           className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-300"
                           title="Public map fog of war: which side's units are hidden until the other side detects them. Signed-in admins always see everything."
@@ -1072,7 +1092,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                       </div>
 
                       {/* Per-Server Scheduler Controls */}
-                      {sched && (
+                      {sched && !external && (
                         <div className="rounded border border-slate-800 bg-slate-950/60 p-2 space-y-1.5 text-[11px]">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-400">Auto-Restart Every:</span>
@@ -1136,7 +1156,11 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                       const btn = 'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50';
                       return (
                         <div className="flex items-center gap-1.5">
-                          {busy ? (
+                          {external ? (
+                            <span className="flex-1 px-1 text-[11px] text-slate-500">
+                              Start, stop and restart DCS in DCSServerBot
+                            </span>
+                          ) : busy ? (
                             <button disabled className={`${btn} flex-1 bg-slate-800 text-slate-300`}>
                               <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                               <span className="capitalize">{s.state}…</span>
@@ -1196,7 +1220,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                                 {isPaused ? <Play className="h-3.5 w-3.5 text-emerald-400" /> : <Pause className="h-3.5 w-3.5 text-amber-400" />}
                                 {isPaused ? 'Resume simulation' : 'Pause simulation'}
                               </button>
-                              {!running && !busy && (
+                              {!running && !busy && !external && (
                                 <button
                                   onClick={(e) => {
                                     closeMenu(e);

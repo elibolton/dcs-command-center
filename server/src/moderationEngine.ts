@@ -35,7 +35,9 @@ export class ModerationEngine {
   constructor(
     private readonly db: CommandDatabase,
     private readonly commandBridge: DcsCommandBridge,
-    private readonly callbacks: ModerationCallbacks
+    private readonly callbacks: ModerationCallbacks,
+    /** What starts an in-game command ("-" by default, "!" alongside DCSServerBot) */
+    public readonly commandPrefix = '-'
   ) {}
 
   public createLinkCode(discordId: string, discordTag: string): string {
@@ -58,17 +60,19 @@ export class ModerationEngine {
     rawMessage: string
   ): boolean {
     const trimmed = rawMessage.trim();
-    if (!trimmed.startsWith('-')) return false;
+    const p = this.commandPrefix;
+    if (!trimmed.startsWith(p)) return false;
 
-    const [cmdRaw, ...rest] = trimmed.split(/\s+/);
-    const cmd = cmdRaw.toLowerCase();
+    const [cmdRaw, ...rest] = trimmed.slice(p.length).split(/\s+/);
+    // Compared without the prefix: '-help' with "-", '!help' with "!"
+    const cmd = '-' + cmdRaw.toLowerCase();
     const argText = rest.join(' ').trim();
 
     if (cmd === '-help') {
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
         target: author,
-        message: 'Commands: -911 <msg> (page admins), -linkme <CODE> (link Discord), -forgive (forgive teamkill)',
+        message: `Commands: ${p}911 <msg> (page admins), ${p}linkme <CODE> (link Discord), ${p}forgive (forgive teamkill)`,
       });
       return true;
     }
@@ -224,7 +228,7 @@ export class ModerationEngine {
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
         target: ev.target,
-        message: `[TK] You were teamkilled by ${ev.actor}. Type -forgive within 60s to forgive.`,
+        message: `[TK] You were teamkilled by ${ev.actor}. Type ${this.commandPrefix}forgive within 60s to forgive.`,
       });
     }
 

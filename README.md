@@ -189,6 +189,8 @@ To install it as an app: open the map in **Safari**, tap **Share → Add to Home
 | `/say <message> [server_id]` | Admin | Broadcast message to DCS in-game HUD + chat |
 
 ### In-Game DCS Chat Commands
+Shown with the default `-`. With `ALONGSIDE_DCSSERVERBOT=true` they start with `!` instead (`!help`), or with whatever `CHAT_COMMAND_PREFIX` says.
+
 | Command | Description |
 | :--- | :--- |
 | `-911 <message>` | Immediately pages Admins in Discord with your server, callsign, and UCID |
@@ -208,6 +210,8 @@ See **[deploy/.env.example](deploy/.env.example)** and **[deploy/servers.example
 | `UDP_PORT` | `41234` | UDP telemetry ingest port from DCS hooks |
 | `INGEST_TOKEN` | *(empty)* | Shared secret between Lua hooks and relay. Without it, UDP ingest only listens on 127.0.0.1 |
 | `UDP_BIND` | `0.0.0.0` with a token, `127.0.0.1` without | Address the UDP ingest listens on |
+| `ALONGSIDE_DCSSERVERBOT` | `false` | DCSServerBot runs the same DCS servers: the Command Center never starts, stops, restarts or updates DCS, and chat commands default to `!` ([guide](deploy/MIGRATING_FROM_DCSSERVERBOT.md#running-both-leave-the-servers-to-dcsserverbot)) |
+| `CHAT_COMMAND_PREFIX` | `-` (`!` alongside DCSServerBot) | What starts an in-game command, 1–3 symbols |
 | `HOOK_AUTO_UPDATE` | `true` | Keep each server's `dcs-moving-map-hook.lua` the same as this install's (servers already set up only; a restart loads it) |
 | `ADMIN_PASSWORD` | *(empty)* | Password protecting `/api/admin/*` and the `ADMIN` / `SETUP` UI |
 | `PUBLIC_MAP_URL` | `http://localhost:8080` | Public URL used in Discord embeds and `/map` deep links |

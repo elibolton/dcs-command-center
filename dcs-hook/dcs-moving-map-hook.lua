@@ -99,6 +99,8 @@ end
 local udp = nil
 local cmdUdp = nil
 local bannedUcids = {} -- [ucid] = reason
+-- What starts a Command Center chat command; the Command Center sends it ("!" alongside DCSServerBot)
+local chatPrefix = "-"
 local pendingBanSync = nil -- staging area for multi-part sync_bans
 
 local function initUdp()
@@ -2244,6 +2246,15 @@ local function pollIncomingCommands()
                     else
                         ackOk, ackDetail = false, "No mission is loaded"
                     end
+                elseif action == "set_chat_prefix" and type(cmd.prefix) == "string" then
+                    local p = cmd.prefix
+                    -- 1 to 3 symbols, no letters, digits or spaces (the Command Center checks this too)
+                    if #p >= 1 and #p <= 3 and not p:find("[%w%s]") then
+                        if p ~= chatPrefix then logInfo("Chat command prefix: " .. p) end
+                        chatPrefix = p
+                    else
+                        ackOk, ackDetail = false, "Invalid chat prefix"
+                    end
                 elseif action == "set_pause" then
                     local okP = pcall(DCS.setPause, cmd.paused == true)
                     if not okP then ackOk, ackDetail = false, "Pause command failed" end
@@ -2293,7 +2304,7 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
         local side = "neutral"
         if info.side == 1 then side = "red"
         elseif info.side == 2 then side = "blue" end
-        local isCmd = trimmed:sub(1, 1) == "-"
+        local isCmd = trimmed:sub(1, #chatPrefix) == chatPrefix
         sendJsonPacket({
             type = "chat",
             author = info.name or ("Player " .. tostring(playerID)),
@@ -2303,8 +2314,10 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
             isCommand = isCmd,
             message = trimmed,
         })
-        -- Suppress private -linkme tokens from leaking into public DCS chat
-        if trimmed:lower():sub(1, 7) == "-linkme" then
+        -- Keep private link codes out of public DCS chat. Only our own command: with another prefix,
+        -- "-linkme" belongs to DCSServerBot and is left for it.
+        local linkCmd = chatPrefix .. "linkme"
+        if trimmed:lower():sub(1, #linkCmd) == linkCmd then
             return ""
         end
     end

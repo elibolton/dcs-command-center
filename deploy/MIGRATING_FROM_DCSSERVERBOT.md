@@ -13,6 +13,28 @@ This guide walks you through installing **DCS Command Center** on Windows Server
 
 ---
 
+## Running Both: Leave the Servers to DCSServerBot
+
+To keep DCSServerBot as the tool that runs your servers (or to try the Command Center without changing anything), put this in `.env` before the first start:
+
+```ini
+ALONGSIDE_DCSSERVERBOT=true
+```
+
+With it on:
+- **The Command Center never starts, stops, restarts or updates DCS.** Auto-start, crash/freeze recovery, scheduled restarts and the DCS updater are all off, the admin console hides those controls, and Discord's restart commands say to use DCSServerBot. When DCSServerBot restarts a server, the card just shows it stopped and then running again, with no crash alert.
+- **In-game commands start with `!`** (`!help`, `!911`, `!linkme`, `!forgive`), because DCSServerBot uses `-` for its own (`-help`, `-linkme`, …), and players would otherwise get two answers. Set `CHAT_COMMAND_PREFIX` to choose something else (1 to 3 symbols). The map hook hides only its own `!linkme` codes from public chat and leaves DCSServerBot's `-linkme` alone.
+- Everything else works as usual: live map, stats, replay, Discord, bans, mission tools (load/reload a mission, pause, kick) and Foothold.
+
+Also:
+- Give the Command Center **its own Discord bot** (its own `DISCORD_TOKEN`), or leave Discord blank.
+- If DCSServerBot already changed `MissionScripting.lua`, leave `FOOTHOLD_PERSISTENCE` off.
+- Ports: the Command Center uses TCP 8080 (web) and UDP 41234 (hook telemetry); change `PORT` / `UDP_PORT` if either is taken.
+
+To hand the servers over to the Command Center later, see *Retiring DCSServerBot* below.
+
+---
+
 ## Step-by-Step Installation (5 Minutes)
 
 ### 1. Copy This Repository to Windows Server 2025
@@ -51,5 +73,6 @@ You do **not** need to kick players off right now. The next time each of your 3 
 ### 5. Retiring DCSServerBot (When You're Ready)
 Once all 3 servers are green on the Live F10 Map and your Discord bot is responding cleanly:
 1. Stop the `DCSServerBot` service / task.
-2. Enable **Crash / Freeze Auto-Recovery Watchdog** and your preferred **Auto-Restart Every Xh (Wait until empty)** schedule inside the `ADMIN` → `Servers & Scheduler` tab.
-3. Optional: Remove the old `DCSServerBot` hook files from `Scripts\Hooks\` on your next scheduled restart.
+2. Remove `ALONGSIDE_DCSSERVERBOT=true` from `.env` (and `CHAT_COMMAND_PREFIX` to go back to `-`), then restart the Command Center.
+3. Enable **Crash / Freeze Auto-Recovery Watchdog** and your preferred **Auto-Restart Every Xh (Wait until empty)** schedule inside the `ADMIN` → `Servers & Scheduler` tab.
+4. Optional: Remove the old `DCSServerBot` hook files from `Scripts\Hooks\` on your next scheduled restart.

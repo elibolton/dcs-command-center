@@ -38,6 +38,7 @@
 │   ├── worldState.ts                # In-memory multi-server state, trails, Foothold watchdog alerts
 │   ├── wsHub.ts                     # WebSocket broadcaster (snapshots + 500 ms deltas, per-message deflate, admin vs public feed)
 │   ├── appUpdate.ts                 # Version, last self-update result, starts the update task
+│   ├── chatPrefix.ts                # In-game command prefix ("-", or "!" alongside DCSServerBot)
 │   ├── hookUpdater.ts               # Keeps each server's dcs-moving-map-hook.lua in step with the repo
 │   ├── httpSupport.ts               # Security headers, rate limits, gzip, static file serving
 │   ├── routes/                      # publicRoutes.ts (health, replay, stats), adminRoutes.ts (/api/admin/*), context.ts

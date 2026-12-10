@@ -31,10 +31,12 @@ export class ServerScheduler {
 
   public initFromConfigs(configs: ManagedServerConfig[]): void {
     const now = Date.now();
+    const external = this.serverManager.externalControl;
     for (const c of configs) {
-      const hours = Number(c.restartIntervalHours ?? 0);
+      // DCSServerBot does restarts and updates when it runs alongside
+      const hours = external ? 0 : Number(c.restartIntervalHours ?? 0);
       const waitUntilEmpty = c.waitUntilEmpty !== false;
-      if (typeof c.autoUpdateHourUtc === 'number') {
+      if (!external && typeof c.autoUpdateHourUtc === 'number') {
         this.autoUpdateHourUtc = c.autoUpdateHourUtc;
       }
       this.schedules.set(c.serverId, {
@@ -58,6 +60,11 @@ export class ServerScheduler {
   }
 
   public updateSchedule(serverId: string, patch: Partial<ScheduleConfig>): ScheduleStatus | null {
+    if (this.serverManager.externalControl) {
+      patch = { ...patch };
+      if (patch.restartIntervalHours) patch.restartIntervalHours = 0;
+      if (patch.autoUpdateHourUtc !== undefined) patch.autoUpdateHourUtc = null;
+    }
     let rt = this.schedules.get(serverId);
     if (!rt) {
       rt = {
@@ -107,7 +114,7 @@ export class ServerScheduler {
 
   public queueRestartWhenEmpty(serverId: string): ScheduleStatus | null {
     const rt = this.schedules.get(serverId);
-    if (!rt) return null;
+    if (!rt || this.serverManager.externalControl) return null;
     rt.pendingRestart = true;
     rt.waitingForEmpty = true;
     if (this.isConfirmedEmpty(serverId)) {

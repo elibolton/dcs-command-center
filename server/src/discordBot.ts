@@ -550,7 +550,7 @@ export class DcsDiscordBot {
       const code = this.moderation.createLinkCode(interaction.user.id, interaction.user.username);
       await interaction.reply({
         ephemeral: true,
-        content: `🔗 Your one-time DCS link code is **\`${code}\`** (expires in 10 minutes).\nJoin any server and type **\`-linkme ${code}\`** in DCS chat (it is hidden from other players).`,
+        content: `🔗 Your one-time DCS link code is **\`${code}\`** (expires in 10 minutes).\nJoin any server and type **\`${this.moderation.commandPrefix}linkme ${code}\`** in DCS chat (it is hidden from other players).`,
       });
       return;
     }

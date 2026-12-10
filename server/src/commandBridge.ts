@@ -13,7 +13,8 @@ export interface DcsCommandPayload {
     | 'sync_bans'
     | 'load_mission'
     | 'restart_mission'
-    | 'set_pause';
+    | 'set_pause'
+    | 'set_chat_prefix';
   token?: string;
   message?: string;
   duration?: number;
@@ -23,6 +24,8 @@ export interface DcsCommandPayload {
   bans?: Record<string, string>;
   missionPath?: string;
   paused?: boolean;
+  /** set_chat_prefix: what starts an in-game command */
+  prefix?: string;
   /** Set by sendCommandAcked; the hook echoes it back in a cmd_ack packet. */
   cmdId?: string;
   /** Multi-part sync_bans: all parts of one sync share a syncId. */
