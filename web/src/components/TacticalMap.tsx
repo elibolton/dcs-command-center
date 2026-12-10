@@ -11,6 +11,9 @@ import {
   UnitState,
   WeaponState,
   LaserSpot,
+  MapDrawing,
+  WeatherGrid,
+  Detection,
 } from '../types';
 import {
   createCirclePolygon,
@@ -23,6 +26,7 @@ import { AltitudeItem, buildAltitudeFeatures, metersPerPixel, TERRAIN_EXAGGERATI
 import { Air3dLayer, FloatItem, FloatTrail } from '../lib/air3dLayer';
 import { NorthUpControl } from '../lib/northUpControl';
 import { MotionSmoother } from '../lib/motion';
+import { buildDrawingFeatures, buildWindFeatures, detectionsByTarget } from '../lib/missionOverlays';
 import { buildTargeting, segmentsToLines, TargetingInput } from '../lib/targeting';
 
 /** 3D trail colours: [dark/satellite maps, light F10/topo maps] */
@@ -57,6 +61,11 @@ interface TacticalMapProps {
   units: Map<string, UnitState>;
   weapons: WeaponState[];
   lasers: LaserSpot[];
+  drawings: MapDrawing[];
+  weatherGrid?: WeatherGrid;
+  /** Wind arrows altitude: index into the grid's levels */
+  windLevel: number;
+  detections: Detection[];
   airbases: AirbaseState[];
   marks: MapMark[];
   trails: Map<string, TrailPoint[]>;
@@ -368,10 +377,117 @@ export function TacticalMap(props: TacticalMapProps) {
         'target-lines',
         'impact-points',
         'laser-spots',
+        'drawings',
+        'wind',
+        'sensor-rings',
       ];
       for (const id of sourceIds) {
         map.addSource(id, { type: 'geojson', data: EMPTY_FC });
       }
+
+      // Wind arrow: points downwind
+      if (!map.hasImage('wind-arrow')) {
+        const c = document.createElement('canvas');
+        c.width = c.height = 48;
+        const g = c.getContext('2d')!;
+        g.translate(24, 24);
+        g.strokeStyle = '#e0f2fe';
+        g.fillStyle = '#e0f2fe';
+        g.lineWidth = 3;
+        g.shadowColor = 'rgba(0,0,0,0.8)';
+        g.shadowBlur = 3;
+        g.beginPath();
+        g.moveTo(0, 16);
+        g.lineTo(0, -10);
+        g.stroke();
+        g.beginPath();
+        g.moveTo(0, -18);
+        g.lineTo(-7, -6);
+        g.lineTo(7, -6);
+        g.closePath();
+        g.fill();
+        map.addImage('wind-arrow', g.getImageData(0, 0, 48, 48), { pixelRatio: 2 });
+      }
+
+      // Mission editor drawings and trigger zones (under everything tactical)
+      map.addLayer({
+        id: 'drawings-fill',
+        type: 'fill',
+        source: 'drawings',
+        filter: ['==', ['get', 'role'], 'fill'],
+        paint: { 'fill-color': ['get', 'fill'], 'fill-opacity': ['get', 'fillOpacity'] },
+      });
+      for (const [dash, pattern] of [
+        ['solid', undefined],
+        ['dash', [4, 2.5]],
+        ['dot', [0.6, 2]],
+      ] as const) {
+        map.addLayer({
+          id: `drawings-line-${dash}`,
+          type: 'line',
+          source: 'drawings',
+          filter: ['all', ['==', ['get', 'role'], 'line'], ['==', ['get', 'dash'], dash]],
+          layout: { 'line-cap': dash === 'dot' ? 'round' : 'butt', 'line-join': 'round' },
+          paint: {
+            'line-color': ['get', 'color'],
+            'line-opacity': ['get', 'opacity'],
+            'line-width': ['get', 'width'],
+            ...(pattern ? { 'line-dasharray': [...pattern] } : {}),
+          },
+        });
+      }
+      map.addLayer({
+        id: 'drawings-label',
+        type: 'symbol',
+        source: 'drawings',
+        filter: ['==', ['get', 'role'], 'label'],
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-font': ['Open Sans Semibold'],
+          'text-size': ['get', 'size'],
+          'text-max-width': 14,
+          'text-optional': true,
+        },
+        paint: { 'text-color': ['get', 'color'], 'text-halo-color': 'rgba(7, 11, 18, 0.85)', 'text-halo-width': 1.4 },
+      });
+
+      // Wind arrows and airfield weather
+      map.addLayer({
+        id: 'wind-arrows',
+        type: 'symbol',
+        source: 'wind',
+        filter: ['==', ['get', 'role'], 'arrow'],
+        layout: {
+          'icon-image': 'wind-arrow',
+          'icon-rotate': ['get', 'rotate'],
+          'icon-rotation-alignment': 'map',
+          'icon-allow-overlap': true,
+          'icon-size': ['interpolate', ['linear'], ['get', 'kts'], 0, 0.9, 60, 1.7],
+          'text-field': ['get', 'label'],
+          'text-font': ['Open Sans Semibold'],
+          'text-size': 10,
+          'text-offset': [0, 1.9],
+          'text-optional': true,
+        },
+        paint: { 'text-color': '#bae6fd', 'text-halo-color': 'rgba(7, 11, 18, 0.9)', 'text-halo-width': 1.3 },
+      });
+      map.addLayer({
+        id: 'wind-fields',
+        type: 'symbol',
+        source: 'wind',
+        filter: ['==', ['get', 'role'], 'field'],
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-font': ['Open Sans Semibold'],
+          'text-size': 10,
+          'text-offset': [0, 2.4],
+          'text-anchor': 'top',
+          // Sits under the airfield's own name: never hidden by it
+          'text-allow-overlap': true,
+          'text-ignore-placement': true,
+        },
+        paint: { 'text-color': '#a5f3fc', 'text-halo-color': 'rgba(7, 11, 18, 0.9)', 'text-halo-width': 1.3 },
+      });
 
       // MGRS grid (under all tactical layers)
       map.addLayer({
@@ -825,6 +941,20 @@ export function TacticalMap(props: TacticalMapProps) {
         paint: { 'text-color': '#fecdd3', 'text-halo-color': 'rgba(7, 11, 18, 0.9)', 'text-halo-width': 1.4 },
       });
 
+      // Sensor rings: a unit the other side has detected
+      map.addLayer({
+        id: 'sensor-rings',
+        type: 'circle',
+        source: 'sensor-rings',
+        paint: {
+          'circle-radius': 15,
+          'circle-color': 'rgba(0,0,0,0)',
+          'circle-stroke-width': 1.6,
+          'circle-stroke-color': ['match', ['get', 'by'], 'blue', '#38bdf8', '#f87171'],
+          'circle-stroke-opacity': 0.85,
+        },
+      });
+
       // 7. Units (Aircraft, Helis, Ground, Ships)
       map.addLayer({
         id: 'units-symbol',
@@ -1112,6 +1242,14 @@ export function TacticalMap(props: TacticalMapProps) {
     if (src) src.setData({ type: 'FeatureCollection', features });
   };
 
+  // Mission drawings, trigger zones and the wind layer (change rarely)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    setGeoSource(map, 'drawings', buildDrawingFeatures(props.drawings, { drawings: props.filters.drawings, zones: props.filters.triggerZones }));
+    setGeoSource(map, 'wind', props.filters.wind ? buildWindFeatures(props.weatherGrid, props.windLevel) : []);
+  }, [mapReady, props.drawings, props.filters.drawings, props.filters.triggerZones, props.filters.wind, props.weatherGrid, props.windLevel]);
+
   // Static / change-driven layers: Airbases, Bullseye, Marks (never re-tiled on animation frames)
   useEffect(() => {
     const map = mapRef.current;
@@ -1390,6 +1528,8 @@ export function TacticalMap(props: TacticalMapProps) {
       } = latestPropsRef.current;
       const targeting: TargetingInput = { units: new Map(), locks: [], weapons: [], lasers: [] };
       const smoother = smootherRef.current;
+      const seenBy = filters.sensors ? detectionsByTarget(latestPropsRef.current.detections) : null;
+      const sensorRings: GeoJSON.Feature[] = [];
 
       const now = Date.now();
       const altItems: AltitudeItem[] = [];
@@ -1428,6 +1568,13 @@ export function TacticalMap(props: TacticalMapProps) {
           selectedCoords = [lon, lat];
         }
         targeting.units.set(u.id, { lon, lat, altM: uAlt, coalition: u.coalition });
+        const seen = seenBy?.get(u.id);
+        if (seen && !u.fogStale) {
+          for (const d of seen) {
+            if (d.side === u.coalition) continue;
+            sensorRings.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [lon, lat] }, properties: { by: d.side } });
+          }
+        }
         if (u.tgt && !u.fogStale) targeting.locks.push({ id: u.id, tgt: u.tgt });
 
         const isAir = u.cat === 'plane' || u.cat === 'heli';
@@ -1610,6 +1757,7 @@ export function TacticalMap(props: TacticalMapProps) {
       }
       setGeoSource(m, 'impact-points', tgt.impacts);
       setGeoSource(m, 'laser-spots', tgt.spots);
+      setGeoSource(m, 'sensor-rings', sensorRings);
       smoother.endFrame();
 
       setGeoSource(m, 'units', unitFeatures);
@@ -1703,6 +1851,7 @@ export function TacticalMap(props: TacticalMapProps) {
     props.selectedUnitId,
     props.selectedWeaponId,
     props.lasers,
+    props.detections,
     props.followUnit,
     props.view3d,
   ]);

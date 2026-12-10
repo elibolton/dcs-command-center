@@ -307,4 +307,34 @@ describe('WorldStateManager & UdpIngestServer', () => {
     state.ingestPacket({ v: 1, serverId: 's', type: 'mission_reset', seq: 4 });
     expect(state.getSnapshot('s')!.lasers).toEqual([]);
   });
+
+  it('keeps drawings, the wind grid and detections, and sends each when it changes', () => {
+    const state = new WorldStateManager();
+    state.ingestPacket({ v: 1, serverId: 's', serverName: 'S', theatre: 'Caucasus', missionName: 'm', missionTime: 1, startTime: 0, type: 'meta', seq: 1, players: [] });
+    state.flushDelta('s');
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'drawings', seq: 2,
+      items: [
+        { id: 'd1', layer: 'Blue', kind: 'line', pts: [[42, 42], [42.1, 'x'], [42.2, 42.2]], closed: false, color: '0x0000ffff', fill: '', width: 4, style: 'dash', text: 'FLOT', size: 12 },
+        { id: 'bad', layer: 'Blue', kind: 'sphere', pts: [[42, 42]] },
+      ],
+    });
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'weather_grid', seq: 3,
+      items: [{ levelsFt: [0, 10000], grid: [[42, 42, 0, 250, 12], [42, 'x', 1, 0, 0]], fields: [{ name: 'Senaki', lat: 42, lon: 42, qnhHpa: 1013 }], cloudBaseFt: 4500, fog: true }],
+    });
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'detections', seq: 4,
+      items: [{ side: 'red', tgt: '10', m: 'rdr<x>', by: 'SA-10' }, { side: 'neutral', tgt: '11', m: 'r' }],
+    });
+    const delta = state.flushDelta('s')!;
+    expect(delta.drawings).toEqual([expect.objectContaining({ id: 'd1', kind: 'line', pts: [[42, 42], [42.2, 42.2]], style: 'dash' })]);
+    expect(delta.weatherGrid).toMatchObject({ grid: [[42, 42, 0, 250, 12]], fields: [expect.objectContaining({ name: 'Senaki', qnhHpa: 1013 })], fog: true });
+    expect(delta.detections).toEqual([{ side: 'red', tgt: '10', m: 'rd', by: 'SA-10' }]);
+    // Nothing changed since: not sent again
+    const next = state.flushDelta('s');
+    expect(next?.drawings).toBeUndefined();
+    expect(next?.weatherGrid).toBeUndefined();
+    expect(state.getSnapshot('s')!.drawings).toHaveLength(1);
+  });
 });

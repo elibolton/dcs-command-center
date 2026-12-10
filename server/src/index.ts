@@ -34,6 +34,8 @@ import { UdpIngestServer } from './udpIngest.js';
 import { WorldStateManager } from './worldState.js';
 import { WsBroadcastHub } from './wsHub.js';
 import { isFogSetting } from './fogOfWar.js';
+import { ReplayRecorder } from './replay.js';
+import { gzipSync } from 'node:zlib';
 
 const HTTP_PORT = Number(process.env.PORT ?? 8080);
 const UDP_PORT = Number(process.env.UDP_PORT ?? 41234);
@@ -229,6 +231,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 
 // Core subsystems
 const state = new WorldStateManager();
+const recorder = new ReplayRecorder();
 const db = new CommandDatabase(DB_PATH);
 const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
 const serverManager = new DcsServerManager(state, {
@@ -477,6 +480,29 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       discord: discordBot.getStatus(),
       udpStats: udpIngest.getStats(),
     });
+  }
+
+  // Replay: the index (time range and events), or frames for a span of up to 10 minutes.
+  // Admins get the full picture; everyone else gets what the public map showed (fog of war).
+  if (p === '/api/replay' && method === 'GET') {
+    const serverId = url.searchParams.get('serverId') || '';
+    if (!state.getSummary(serverId)) return sendJson(res, 404, { error: 'Unknown server' });
+    const admin = isAdminAuthorized(req);
+    const from = Number(url.searchParams.get('from'));
+    const to = Number(url.searchParams.get('to'));
+    const body =
+      Number.isFinite(from) && Number.isFinite(to) && url.searchParams.has('from')
+        ? recorder.frames(serverId, from, to, admin)
+        : recorder.index(serverId, admin);
+    const json = JSON.stringify(body);
+    if (json.length > 4096 && /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'Cache-Control': 'no-store' });
+      res.end(gzipSync(json));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(json);
+    return;
   }
 
   if (p === '/api/servers' && method === 'GET') {
@@ -1039,6 +1065,7 @@ const wsHub = new WsBroadcastHub(httpServer, state, {
     return db.isAdminSessionValid(hashToken(token)) || (Boolean(adminPassword) && safeEqual(token, adminPassword));
   },
   fogSetting: (serverId) => serverManager.getConfigs().find((c) => c.serverId === serverId)?.fogOfWar,
+  recorder,
 });
 const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 

@@ -31,6 +31,8 @@ local cfg = {
     groundInterval   = 5.0,
     metaInterval     = 2.0,
     staticInterval   = 10.0,
+    detectInterval   = 5.0,
+    drawingInterval  = 60.0,
     footholdInterval = 4.0,
     eventInterval    = 0.5,
     batchSize        = 20,
@@ -1020,6 +1022,318 @@ if not _G.__DCSMovingMap then
         return table.concat(batches, "\n")
     end
 
+    -- =========================================================================
+    -- Mission editor drawings and trigger zones (static per mission)
+    -- =========================================================================
+    local function llPair(x, z)
+        local lat, lon = toLL({ x = x, y = 0, z = z })
+        if not lat then return nil end
+        return '[' .. numVal(lon, 5) .. ',' .. numVal(lat, 5) .. ']'
+    end
+
+    local function ptsJson(list)
+        local parts = {}
+        -- Long freehand lines: keep at most ~200 points
+        local step = math.max(1, math.ceil(#list / 200))
+        for i = 1, #list, step do
+            local q = llPair(list[i][1], list[i][2])
+            if q then parts[#parts + 1] = q end
+        end
+        if step > 1 and #list > 1 then
+            local q = llPair(list[#list][1], list[#list][2])
+            if q then parts[#parts + 1] = q end
+        end
+        return '[' .. table.concat(parts, ',') .. ']'
+    end
+
+    local function ellipse(cx, cz, r1, r2, angleDeg)
+        local out = {}
+        local a = math.rad(angleDeg or 0)
+        for i = 0, 47 do
+            local t = i / 48 * 2 * math.pi
+            local dx, dz = r1 * math.cos(t), r2 * math.sin(t)
+            out[#out + 1] = { cx + dx * math.cos(a) - dz * math.sin(a), cz + dx * math.sin(a) + dz * math.cos(a) }
+        end
+        return out
+    end
+
+    function M.getDrawings(batchSize)
+        batchSize = batchSize or 20
+        local items = {}
+        local mission = env and env.mission
+        local layers = mission and mission.drawings and mission.drawings.layers
+        if type(layers) == "table" then
+            for li, layer in ipairs(layers) do
+                if type(layer) == "table" and layer.visible ~= false and type(layer.objects) == "table" then
+                    for oi, o in ipairs(layer.objects) do
+                        if #items >= 1500 then break end
+                        pcall(function()
+                            if type(o) ~= "table" or o.visible == false then return end
+                            local cx, cz = tonumber(o.mapX) or 0, tonumber(o.mapY) or 0
+                            local kind, pts, closed = nil, {}, false
+                            local prim = o.primitiveType
+                            local function rel()
+                                for _, q in ipairs(o.points or {}) do
+                                    pts[#pts + 1] = { cx + (tonumber(q.x) or 0), cz + (tonumber(q.y) or 0) }
+                                end
+                            end
+                            if prim == "Line" then
+                                kind = "line"
+                                rel()
+                                closed = o.closed == true
+                            elseif prim == "Polygon" then
+                                kind, closed = "polygon", true
+                                local mode = o.polygonMode
+                                if mode == "circle" then
+                                    pts = ellipse(cx, cz, tonumber(o.radius) or 0, tonumber(o.radius) or 0, 0)
+                                elseif mode == "oval" then
+                                    pts = ellipse(cx, cz, tonumber(o.r1) or 0, tonumber(o.r2) or 0, tonumber(o.angle) or 0)
+                                elseif mode == "rect" then
+                                    local hw, hh = (tonumber(o.width) or 0) / 2, (tonumber(o.height) or 0) / 2
+                                    local a = math.rad(tonumber(o.angle) or 0)
+                                    for _, c in ipairs({ { hh, -hw }, { hh, hw }, { -hh, hw }, { -hh, -hw } }) do
+                                        pts[#pts + 1] = { cx + c[1] * math.cos(a) - c[2] * math.sin(a), cz + c[1] * math.sin(a) + c[2] * math.cos(a) }
+                                    end
+                                else
+                                    rel()
+                                end
+                            elseif prim == "TextBox" then
+                                kind = "text"
+                                pts = { { cx, cz } }
+                            elseif prim == "Icon" then
+                                kind = "icon"
+                                pts = { { cx, cz } }
+                            end
+                            if not kind or #pts == 0 then return end
+                            items[#items + 1] = '{"id":' .. escStr("d" .. li .. "-" .. oi)
+                                .. ',"layer":' .. escStr(layer.name or "")
+                                .. ',"kind":' .. escStr(kind)
+                                .. ',"pts":' .. ptsJson(pts)
+                                .. ',"closed":' .. (closed and "true" or "false")
+                                .. ',"color":' .. escStr(o.colorString or "")
+                                .. ',"fill":' .. escStr(o.fillColorString or "")
+                                .. ',"width":' .. numVal(tonumber(o.thickness) or 2, 0)
+                                .. ',"style":' .. escStr(o.style or "solid")
+                                .. ',"text":' .. escStr(o.text or o.name or "")
+                                .. ',"size":' .. numVal(tonumber(o.fontSize) or 12, 0)
+                                .. '}'
+                        end)
+                    end
+                end
+            end
+        end
+        -- Trigger zones: what the mission's scripts work with (spawn, capture, CAP zones...)
+        local zones = mission and mission.triggers and mission.triggers.zones
+        if type(zones) == "table" then
+            for zi, z in ipairs(zones) do
+                if #items >= 2000 then break end
+                pcall(function()
+                    local pts = {}
+                    if z.type == 2 and type(z.verticies) == "table" and #z.verticies >= 3 then
+                        for _, v in ipairs(z.verticies) do pts[#pts + 1] = { tonumber(v.x) or 0, tonumber(v.y) or 0 } end
+                    else
+                        local r = tonumber(z.radius) or 0
+                        if r <= 0 then return end
+                        pts = ellipse(tonumber(z.x) or 0, tonumber(z.y) or 0, r, r, 0)
+                    end
+                    local c = type(z.color) == "table" and z.color or {}
+                    local function hex(v) return string.format("%02x", math.floor(math.max(0, math.min(1, tonumber(v) or 1)) * 255)) end
+                    items[#items + 1] = '{"id":' .. escStr("z" .. zi)
+                        .. ',"layer":"Trigger zones","kind":"zone"'
+                        .. ',"pts":' .. ptsJson(pts)
+                        .. ',"closed":true'
+                        .. ',"color":' .. escStr("0x" .. hex(c[1] or c.r) .. hex(c[2] or c.g) .. hex(c[3] or c.b) .. "ff")
+                        .. ',"fill":"","width":1,"style":"dash"'
+                        .. ',"text":' .. escStr(z.name or "")
+                        .. ',"size":10}'
+                end)
+            end
+        end
+        local batches = {}
+        for i = 1, #items, batchSize do
+            batches[#batches + 1] = "[" .. table.concat(items, ",", i, math.min(#items, i + batchSize - 1)) .. "]"
+        end
+        if #batches == 0 then return "[]" end
+        return table.concat(batches, "\n")
+    end
+
+    -- =========================================================================
+    -- Wind at a few altitudes over the theatre, and weather at each airfield
+    -- =========================================================================
+    local function windFromKts(w)
+        local wx, wz = (w and w.x) or 0, (w and w.z) or 0
+        local dir = (math.deg(math.atan2(wz, wx)) + 180) % 360 -- DCS gives where it blows to
+        return dir, math.sqrt(wx * wx + wz * wz) * 1.94384
+    end
+
+    function M.getWindGrid()
+        local okA, bases = pcall(world.getAirbases)
+        if not okA or type(bases) ~= "table" or #bases == 0 then return "[]" end
+        local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+        local fields = {}
+        for _, ab in ipairs(bases) do
+            pcall(function()
+                local desc = ab:getDesc()
+                local p = ab:getPoint()
+                if not p then return end
+                if desc and desc.category == Airbase.Category.AIRDROME then
+                    minX, maxX = math.min(minX, p.x), math.max(maxX, p.x)
+                    minZ, maxZ = math.min(minZ, p.z), math.max(maxZ, p.z)
+                    local elev = land.getHeight({ x = p.x, y = p.z })
+                    local tK, pPa = atmosphere.getTemperatureAndPressure({ x = p.x, y = elev + 2, z = p.z })
+                    local dir, kts = windFromKts(atmosphere.getWind({ x = p.x, y = elev + 10, z = p.z }))
+                    local lat, lon = toLL(p)
+                    if lat and tK and pPa then
+                        local qfe = pPa / 100
+                        local qnh = qfe * (1 - 0.0065 * elev / 288.15) ^ -5.2559
+                        fields[#fields + 1] = '{"name":' .. escStr(ab:getName() or "")
+                            .. ',"lat":' .. numVal(lat, 4) .. ',"lon":' .. numVal(lon, 4)
+                            .. ',"elevFt":' .. numVal(elev * 3.28084, 0)
+                            .. ',"tempC":' .. numVal(tK - 273.15, 1)
+                            .. ',"qfeHpa":' .. numVal(qfe, 1)
+                            .. ',"qnhHpa":' .. numVal(qnh, 1)
+                            .. ',"windDir":' .. numVal(dir, 0)
+                            .. ',"windKts":' .. numVal(kts, 0)
+                            .. '}'
+                    end
+                end
+            end)
+        end
+        if minX == math.huge then return "[]" end
+        local pad = 40000
+        minX, maxX, minZ, maxZ = minX - pad, maxX + pad, minZ - pad, maxZ + pad
+        local N = 9
+        local levels = { 0, 10000, 20000, 30000 } -- feet; 0 = 10 m above the ground
+        local grid = {}
+        for i = 0, N - 1 do
+            for j = 0, N - 1 do
+                local x = minX + (maxX - minX) * (i + 0.5) / N
+                local z = minZ + (maxZ - minZ) * (j + 0.5) / N
+                pcall(function()
+                    local lat, lon = toLL({ x = x, y = 0, z = z })
+                    if not lat then return end
+                    local gh = land.getHeight({ x = x, y = z })
+                    for li, ft in ipairs(levels) do
+                        local y = (ft == 0) and (gh + 10) or (ft / 3.28084)
+                        if y >= gh then
+                            local dir, kts = windFromKts(atmosphere.getWind({ x = x, y = y, z = z }))
+                            grid[#grid + 1] = '[' .. numVal(lon, 3) .. ',' .. numVal(lat, 3) .. ',' .. (li - 1) .. ',' .. numVal(dir, 0) .. ',' .. numVal(kts, 0) .. ']'
+                        end
+                    end
+                end)
+            end
+        end
+        local w = (env and env.mission and env.mission.weather) or {}
+        local clouds = w.clouds or {}
+        local fogOn = w.enable_fog == true
+        local wx = '{"levelsFt":[0,10000,20000,30000]'
+            .. ',"grid":[' .. table.concat(grid, ",") .. ']'
+            .. ',"fields":[' .. table.concat(fields, ",") .. ']'
+            .. ',"cloudBaseFt":' .. numVal((tonumber(clouds.base) or 0) * 3.28084, 0)
+            .. ',"cloudTopFt":' .. numVal(((tonumber(clouds.base) or 0) + (tonumber(clouds.thickness) or 0)) * 3.28084, 0)
+            .. ',"cloudPreset":' .. escStr(clouds.preset or "")
+            .. ',"cloudDensity":' .. numVal(tonumber(clouds.density) or 0, 0)
+            .. ',"precip":' .. numVal(tonumber(clouds.iprecptns) or 0, 0)
+            .. ',"fog":' .. (fogOn and "true" or "false")
+            .. ',"fogVisM":' .. numVal(fogOn and tonumber(w.fog and w.fog.visibility) or 0, 0)
+            .. ',"fogTopFt":' .. numVal((fogOn and tonumber(w.fog and w.fog.thickness) or 0) * 3.28084, 0)
+            .. ',"visibilityM":' .. numVal(tonumber(w.visibility and w.visibility.distance) or 0, 0)
+            .. ',"dust":' .. (w.enable_dust == true and "true" or "false")
+            .. ',"turbulence":' .. numVal(tonumber(w.groundTurbulence) or 0, 1)
+            .. '}'
+        return "[" .. wx .. "]"
+    end
+
+    -- =========================================================================
+    -- What each side has detected, and how. Only groups that can see far are asked: air defence and
+    -- radar ground groups, ships, and aircraft. One call per group, plus one per sensor type for groups
+    -- that see something.
+    -- =========================================================================
+    local DETECT_METHODS = nil
+    function M.getDetections(batchSize)
+        batchSize = batchSize or 40
+        if not Controller or not Controller.Detection then return "[]" end
+        if not DETECT_METHODS then
+            local D = Controller.Detection
+            DETECT_METHODS = { { "r", D.RADAR }, { "v", D.VISUAL }, { "o", D.OPTIC }, { "i", D.IRST }, { "w", D.RWR }, { "d", D.DLINK } }
+        end
+        local seen = {} -- side .. "|" .. targetId -> { flags = {}, by = groupName }
+        local order = {}
+        for _, side in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
+            local sideName = coalitionStr(side)
+            for _, cat in ipairs({ Group.Category.AIRPLANE, Group.Category.HELICOPTER, Group.Category.SHIP, Group.Category.GROUND }) do
+                local okG, groups = pcall(coalition.getGroups, side, cat)
+                if okG and type(groups) == "table" then
+                    for _, grp in ipairs(groups) do
+                        pcall(function()
+                            if cat == Group.Category.GROUND then
+                                -- Ground groups only when they carry a radar or are air defence
+                                local useful = false
+                                for _, u in ipairs(grp:getUnits() or {}) do
+                                    local okS, hasR = pcall(function() return u:hasSensors(Unit.SensorType.RADAR) end)
+                                    if okS and hasR then useful = true break end
+                                    local okD, desc = pcall(function() return u:getDesc() end)
+                                    if okD and desc and desc.attributes and desc.attributes["Air Defence"] then useful = true break end
+                                end
+                                if not useful then return end
+                            end
+                            local ctrl = grp:getController()
+                            if not ctrl then return end
+                            local all = ctrl:getDetectedTargets()
+                            if type(all) ~= "table" or #all == 0 then return end
+                            local gName = grp:getName() or ""
+                            for _, m in ipairs(DETECT_METHODS) do
+                                local list = ctrl:getDetectedTargets(m[2])
+                                if type(list) == "table" then
+                                    for _, dt in ipairs(list) do
+                                        local obj = dt.object
+                                        if obj then
+                                            local okId, tid = pcall(function()
+                                                if Object.getCategory(obj) ~= Object.Category.UNIT then return nil end
+                                                if obj:getCoalition() == side then return nil end
+                                                return tostring(obj:getID())
+                                            end)
+                                            if okId and tid then
+                                                local key = sideName .. "|" .. tid
+                                                local rec = seen[key]
+                                                if not rec then
+                                                    rec = { side = sideName, tid = tid, flags = {}, by = gName }
+                                                    seen[key] = rec
+                                                    order[#order + 1] = key
+                                                end
+                                                rec.flags[m[1]] = true
+                                                -- Prefer naming a radar detector
+                                                if m[1] == "r" and not rec.byRadar then rec.by = gName; rec.byRadar = true end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end)
+                    end
+                end
+            end
+        end
+        local items = {}
+        for _, key in ipairs(order) do
+            local rec = seen[key]
+            local f = ""
+            for _, m in ipairs(DETECT_METHODS) do
+                if rec.flags[m[1]] then f = f .. m[1] end
+            end
+            if f ~= "" then
+                items[#items + 1] = '{"side":' .. escStr(rec.side) .. ',"tgt":' .. escStr(rec.tid) .. ',"m":' .. escStr(f) .. ',"by":' .. escStr(rec.by) .. '}'
+            end
+            if #items >= 1500 then break end
+        end
+        local batches = {}
+        for i = 1, #items, batchSize do
+            batches[#batches + 1] = "[" .. table.concat(items, ",", i, math.min(#items, i + batchSize - 1)) .. "]"
+        end
+        if #batches == 0 then return "[]" end
+        return table.concat(batches, "\n")
+    end
+
     -- Active laser and IR-pointer spots, with who is lasing
     function M.getLasers()
         pcall(scanKnownSpots)
@@ -1491,6 +1805,8 @@ local lastWeapon   = 0
 local lastGround   = 0
 local lastMeta     = 0
 local lastStatic   = 0
+local lastDetect   = 0
+local lastDrawing  = 0
 local lastFoothold = 0
 local lastEvent    = 0
 local lastPausedFull = 0
@@ -1593,6 +1909,7 @@ local function ensureMissionInjected()
         missionInjected = true
         lastInjectErr = nil
         logInfo("Mission collector injected into the scripting engine (via a_do_script).")
+        lastDrawing = 0 -- send drawings and weather as soon as the collector is in
         return true
     else
         local errMsg = "Mission collector inject failed (ok=" .. tostring(ok) .. "): " .. tostring(res)
@@ -2006,6 +2323,7 @@ function callbacks.onMissionLoadEnd()
     missionInjected = false
     lastInjectErr = nil
     lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent, lastPausedFull = 0, 0, 0, 0, 0, 0, 0, 0
+    lastDetect, lastDrawing = 0, 0
 
     sendJsonPacket({
         type = "mission_reset",
@@ -2120,6 +2438,18 @@ function callbacks.onSimulationFrame()
         lastStatic = now
         pushCategory("airbases", "_G.__DCSMovingMap.getAirbases(" .. tostring(cfg.batchSize) .. ")")
         pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
+    end
+
+    if now - lastDetect >= cfg.detectInterval then
+        lastDetect = now
+        pushCategory("detections", "(_G.__DCSMovingMap.getDetections and _G.__DCSMovingMap.getDetections(40) or '[]')")
+    end
+
+    -- Drawings, trigger zones and the wind grid change rarely: once a minute (and right after a mission load)
+    if now - lastDrawing >= cfg.drawingInterval then
+        lastDrawing = now
+        pushCategory("drawings", "(_G.__DCSMovingMap.getDrawings and _G.__DCSMovingMap.getDrawings(20) or '[]')")
+        pushCategory("weather_grid", "(_G.__DCSMovingMap.getWindGrid and _G.__DCSMovingMap.getWindGrid() or '[]')")
     end
 
     if now - lastFoothold >= cfg.footholdInterval then

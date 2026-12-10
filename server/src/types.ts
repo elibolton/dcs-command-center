@@ -85,6 +85,61 @@ export interface WeaponState {
   updatedAt: number;
 }
 
+/** A mission editor drawing or trigger zone, in lon/lat */
+export interface MapDrawing {
+  id: string;
+  /** Editor layer: Red, Blue, Neutral, Common, Author, or "Trigger zones" */
+  layer: string;
+  kind: 'line' | 'polygon' | 'text' | 'icon' | 'zone';
+  pts: Array<[number, number]>;
+  closed: boolean;
+  /** DCS colour strings, "0xRRGGBBAA" */
+  color: string;
+  fill: string;
+  width: number;
+  style: string;
+  text: string;
+  size: number;
+}
+
+/** Wind on a grid at a few altitudes, and weather at each airfield */
+export interface WeatherGrid {
+  levelsFt: number[];
+  /** lon, lat, level index, wind from (deg true), knots */
+  grid: Array<[number, number, number, number, number]>;
+  fields: Array<{
+    name: string;
+    lat: number;
+    lon: number;
+    elevFt: number;
+    tempC: number;
+    qfeHpa: number;
+    qnhHpa: number;
+    windDir: number;
+    windKts: number;
+  }>;
+  cloudBaseFt: number;
+  cloudTopFt: number;
+  cloudPreset: string;
+  cloudDensity: number;
+  precip: number;
+  fog: boolean;
+  fogVisM: number;
+  fogTopFt: number;
+  visibilityM: number;
+  dust: boolean;
+  turbulence: number;
+}
+
+/** One side has detected an enemy unit. m: sensors, any of r radar, v visual, o optical, i IRST, w RWR, d datalink */
+export interface Detection {
+  side: Coalition;
+  tgt: string;
+  m: string;
+  /** The group that detected it (a radar one when there is one) */
+  by: string;
+}
+
 /** A laser designator or IR pointer spot (JTACs, CTLD, MOOSE or any other script) */
 export interface LaserSpot {
   id: string;
@@ -506,6 +561,9 @@ export interface ServerSnapshot {
   weapons: WeaponState[];
   /** Active laser spots (older servers send none) */
   lasers?: LaserSpot[];
+  drawings?: MapDrawing[];
+  weatherGrid?: WeatherGrid;
+  detections?: Detection[];
   airbases: AirbaseState[];
   marks: MapMark[];
   events: MissionEvent[];
@@ -525,6 +583,10 @@ export interface ServerDelta {
   unitsRemoved: string[];
   weapons: WeaponState[];
   lasers?: LaserSpot[];
+  /** Sent when they change */
+  drawings?: MapDrawing[];
+  weatherGrid?: WeatherGrid;
+  detections?: Detection[];
   airbases?: AirbaseState[];
   marks?: MapMark[];
   newEvents: MissionEvent[];
@@ -548,6 +610,9 @@ export interface UdpBasePacket {
     | 'foothold_meta'
     | 'foothold_zones'
     | 'lasers'
+    | 'drawings'
+    | 'weather_grid'
+    | 'detections'
     | 'mission_reset'
     | 'server_offline'
     | 'cmd_ack';

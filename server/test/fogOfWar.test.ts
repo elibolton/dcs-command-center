@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectUnits,
+  filterDrawings,
   filterMarks,
   filterWeapons,
   FOG_MEMORY_MS,
@@ -109,6 +110,21 @@ describe('detectUnits', () => {
     expect(detectUnits(inputs([{ ...jet, tgt: far.id }, far]), 'red').has(far.id)).toBe(true);
     const aim120: WeaponState = { id: 'w9', type: 'AIM-120C', coalition: 'blue', launcher: jet.name, lat: 42, lon: 42, alt: 0, hdg: 0, spd: 900, tgt: far.id, updatedAt: 0 };
     expect(detectUnits(inputs([jet, far], { weapons: [aim120] }), 'red').has(far.id)).toBe(true);
+  });
+
+  it("uses DCS's own detections for AI sensors when the hook sends them, but still estimates for players", () => {
+    const awacs = unit({ coalition: 'blue', cat: 'plane', type: 'E-3A' });
+    const near = unit({ coalition: 'red', cat: 'plane', ...north(20) }); // in estimated radar range
+    const far = unit({ coalition: 'red', cat: 'plane', ...north(170) }); // out of every range
+    // DCS says the AWACS sees the far one but (say, terrain masking) not the near one
+    const real = inputs([awacs, near, far], { detections: [{ side: 'blue', tgt: far.id, m: 'r', by: 'Overlord' }] });
+    expect([...detectUnits(real, 'red')]).toEqual([far.id]);
+    // A player's jet is still estimated: DCS reports nothing for client aircraft
+    const player = unit({ coalition: 'blue', cat: 'plane', player: 'Maverick', ...north(10) });
+    expect(detectUnits({ ...real, units: [awacs, near, far, player] }, 'red').has(near.id)).toBe(true);
+    // Red's own detections never reveal anything to the public
+    const redOnly = inputs([awacs, near], { detections: [{ side: 'red', tgt: awacs.id, m: 'r', by: 'SA-10' }] });
+    expect(detectUnits(redOnly, 'red').size).toBe(0);
   });
 
   it('hide_blue works the other way round', () => {
@@ -272,5 +288,15 @@ describe('WebSocket hub with fog of war', () => {
       hub.close();
       server.close();
     }
+  });
+});
+
+describe('filterDrawings', () => {
+  const d = (layer: string, kind: 'line' | 'zone' = 'line') => ({
+    id: layer + kind, layer, kind, pts: [[42, 42]] as Array<[number, number]>, closed: false, color: '', fill: '', width: 1, style: '', text: '', size: 12,
+  });
+  it("hides the hidden side's layer and all trigger zones", () => {
+    const out = filterDrawings([d('Blue'), d('Red'), d('Common'), d('Trigger zones', 'zone')], 'red');
+    expect(out.map((x) => x.layer)).toEqual(['Blue', 'Common']);
   });
 });

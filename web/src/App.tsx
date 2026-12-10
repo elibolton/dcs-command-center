@@ -18,6 +18,8 @@ import { ZoneStrikeBrief } from "./components/ZoneStrikeBrief";
 import { useTelemetry } from "./hooks/useTelemetry";
 import { FogNotice } from "./components/FogNotice";
 import { WeaponInspector } from "./components/WeaponInspector";
+import { ReplayBar } from "./components/ReplayBar";
+import { useReplay } from "./hooks/useReplay";
 import {
   AppView,
   BasemapMode,
@@ -73,6 +75,10 @@ const DEFAULT_FILTERS: LayerFilters = {
   jtacCsar: true,
   grid: false,
   locks: true,
+  drawings: true,
+  triggerZones: false,
+  wind: false,
+  sensors: false,
 };
 
 function getInitialViewFromUrl(): AppView {
@@ -85,6 +91,19 @@ function getInitialViewFromUrl(): AppView {
 
 export function App() {
   const telemetry = useTelemetry();
+  const replay = useReplay(telemetry.activeServerId);
+  // What the map and panels show: the live feed, or the replay at its playhead
+  const shown = replay.active
+    ? {
+        units: replay.units,
+        weapons: replay.weapons,
+        trails: replay.trails,
+        revision: -replay.revision,
+        events: replay.events,
+        lasers: [] as typeof telemetry.lasers,
+        detections: [] as typeof telemetry.detections,
+      }
+    : telemetry;
   const [activeView, setActiveView] = useState<AppView>(getInitialViewFromUrl);
   const [hasVisitedMap, setHasVisitedMap] = useState<boolean>(
     () => getInitialViewFromUrl() === "map",
@@ -97,6 +116,11 @@ export function App() {
   // 3D view, remembered per browser
   const [view3d, setView3d] = useState(() => localStorage.getItem("dcs_view3d") === "1");
   const [softwareGl, setSoftwareGl] = useState(false);
+  const [windLevel, setWindLevelState] = useState(() => Math.min(3, Math.max(0, Number(localStorage.getItem("dcs_wind_level")) || 0)));
+  const setWindLevel = useCallback((lv: number) => {
+    localStorage.setItem("dcs_wind_level", String(lv));
+    setWindLevelState(lv);
+  }, []);
   const toggleView3d = useCallback(() => {
     setView3d((v) => {
       localStorage.setItem("dcs_view3d", v ? "0" : "1");
@@ -228,7 +252,7 @@ export function App() {
   }, [activeView]);
 
   // A followed weapon that hits (or vanishes) leaves the camera where it ended
-  const weaponGone = Boolean(selectedWeaponId) && !telemetry.weapons.some((w) => w.id === selectedWeaponId);
+  const weaponGone = Boolean(selectedWeaponId) && !shown.weapons.some((w) => w.id === selectedWeaponId);
   useEffect(() => {
     if (weaponGone) setFollowUnit(false);
   }, [weaponGone]);
@@ -304,10 +328,10 @@ export function App() {
   }, []);
 
   const selectedUnit = selectedUnitId
-    ? (telemetry.units.get(selectedUnitId) ?? null)
+    ? (shown.units.get(selectedUnitId) ?? null)
     : null;
   const liveWeapon = selectedWeaponId
-    ? (telemetry.weapons.find((w) => w.id === selectedWeaponId) ?? null)
+    ? (shown.weapons.find((w) => w.id === selectedWeaponId) ?? null)
     : null;
   if (liveWeapon) lastWeaponRef.current = liveWeapon;
   const shownWeapon =
@@ -337,19 +361,23 @@ export function App() {
           <Suspense fallback={<ViewLoading />}>
             <TacticalMap
               active={activeView === "map"}
-              revision={telemetry.revision}
+              revision={shown.revision}
               serverId={telemetry.activeServerId}
               theatre={telemetry.summary?.theatre}
               basemap={basemap}
               view3d={view3d}
               onSoftwareGl={setSoftwareGl}
               filters={filters}
-              units={telemetry.units}
-              weapons={telemetry.weapons}
-              lasers={telemetry.lasers}
+              units={shown.units}
+              weapons={shown.weapons}
+              lasers={shown.lasers}
+              drawings={telemetry.drawings}
+              weatherGrid={telemetry.weatherGrid}
+              windLevel={windLevel}
+              detections={shown.detections}
               airbases={telemetry.airbases}
               marks={telemetry.marks}
-              trails={telemetry.trails}
+              trails={shown.trails}
               blueBullseye={telemetry.blueBullseye}
               redBullseye={telemetry.redBullseye}
               foothold={telemetry.foothold}
@@ -445,6 +473,9 @@ export function App() {
             view3d={view3d}
             softwareGl={softwareGl}
             onToggle3d={toggleView3d}
+            windLevel={windLevel}
+            onWindLevel={setWindLevel}
+            weatherGrid={telemetry.weatherGrid}
             filters={filters}
             isFoothold={Boolean(telemetry.foothold?.active)}
             rulerActive={ruler.active}
@@ -479,8 +510,8 @@ export function App() {
             <WeaponInspector
               weapon={shownWeapon}
               ended={weaponEnded}
-              lasers={telemetry.lasers}
-              units={telemetry.units}
+              lasers={shown.lasers}
+              units={shown.units}
               following={followUnit && Boolean(liveWeapon)}
               onToggleFollow={() => setFollowUnit((f) => !f)}
               onSelectUnit={(id) => {
@@ -505,6 +536,7 @@ export function App() {
               unit={selectedUnit}
               blueBullseye={telemetry.blueBullseye}
               foothold={telemetry.foothold}
+              seenBy={selectedUnit ? shown.detections.filter((d) => d.tgt === selectedUnit.id && d.side !== selectedUnit.coalition) : undefined}
               followUnit={followUnit}
               isMyUnit={Boolean(selectedUnit && selectedUnit.id === myUnitId)}
               onToggleFollow={() => setFollowUnit((f) => !f)}
@@ -521,8 +553,10 @@ export function App() {
             />
           )}
 
+          <ReplayBar replay={replay} />
+
           <EventFeed
-            events={telemetry.events}
+            events={shown.events}
             startTime={telemetry.summary?.startTime ?? 0}
             onSelectLocation={(lat, lon) =>
               setFlyToTarget({ lat, lon, zoom: 9.5, ts: Date.now() })

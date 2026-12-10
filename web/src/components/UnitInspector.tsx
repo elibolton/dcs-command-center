@@ -1,5 +1,6 @@
-import { Award, Coins, Crosshair, Fuel, Heart, Navigation, Plane, Radar, X } from 'lucide-react';
-import { FootholdState, LatLon, UnitState } from '../types';
+import { Award, Coins, Crosshair, Eye, Fuel, Heart, Navigation, Plane, Radar, X } from 'lucide-react';
+import { Detection, FootholdState, LatLon, UnitState } from '../types';
+import { sensorWords } from '../lib/missionOverlays';
 import {
   formatBearing,
   formatDdm,
@@ -17,6 +18,8 @@ interface UnitInspectorProps {
   unit: UnitState | null;
   blueBullseye?: LatLon;
   foothold?: FootholdState;
+  /** The other side's detections of this unit (newer hooks) */
+  seenBy?: Detection[];
   followUnit: boolean;
   isMyUnit: boolean;
   onToggleFollow: () => void;
@@ -28,6 +31,7 @@ export function UnitInspector({
   unit,
   blueBullseye,
   foothold,
+  seenBy,
   followUnit,
   isMyUnit,
   onToggleFollow,
@@ -158,6 +162,20 @@ export function UnitInspector({
             {unit.radar ? 'ACTIVE' : 'OFF / PASSIVE'}
           </span>
         </div>
+
+        {seenBy && seenBy.length > 0 && (
+          <div className="space-y-0.5 rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-2 py-1 text-[11px] text-fuchsia-100">
+            {seenBy.map((d) => (
+              <div key={d.side} className="flex items-start gap-1">
+                <Eye className="mt-0.5 h-3 w-3 shrink-0 text-fuchsia-300" />
+                <span>
+                  Seen by <span className={d.side === 'red' ? 'text-red-300' : 'text-sky-300'}>{d.side}</span>
+                  {d.by ? ` (${d.by})` : ''}: {sensorWords(d.m)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {samSpec && (
           <div className="rounded border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-200">

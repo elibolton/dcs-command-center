@@ -1,7 +1,8 @@
 import { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { FogMode, FogOfWar, FogSetting, resolveFogMode } from './fogOfWar.js';
-import { PlayerInfo, ServerDelta, ServerSnapshot, ServerSummary, WsClientMessage, WsServerMessage } from './types.js';
+import { filterWeapons, FogMode, FogOfWar, FogSetting, resolveFogMode, stripEventPosition } from './fogOfWar.js';
+import type { ReplayRecorder } from './replay.js';
+import { Coalition, MissionEvent, PlayerInfo, ServerDelta, ServerSnapshot, ServerSummary, WsClientMessage, WsServerMessage } from './types.js';
 import { WorldStateManager } from './worldState.js';
 
 interface ClientMeta {
@@ -19,6 +20,8 @@ export interface WsHubOptions {
   isAdminToken?: (token: string) => boolean;
   /** The server's stored fog-of-war setting (servers.json) */
   fogSetting?: (serverId: string) => FogSetting | undefined;
+  /** Keeps the replay history */
+  recorder?: ReplayRecorder;
 }
 
 /** Stop queueing deltas for a client above this many unsent bytes (slow phone, bad Wi-Fi). */
@@ -113,7 +116,10 @@ export class WsBroadcastHub {
           this.lastFogMode.set(s.serverId, mode);
         }
         const delta = this.state.flushDelta(s.serverId);
-        if (!delta) continue;
+        if (!delta) {
+          this.recordReplay(s, mode, []);
+          continue;
+        }
 
         // The fog state advances every tick (even with no public viewers) so snapshots stay current
         let publicDelta: ServerDelta = { ...delta, summary: { ...delta.summary, fogOfWar: mode } };
@@ -125,6 +131,8 @@ export class WsBroadcastHub {
             publicDelta = this.fog.filterDelta(delta, mode, inputs, upd);
           }
         }
+
+        this.recordReplay(s, mode, delta.newEvents);
 
         let adminPayload: string | null = null;
         let publicPayload: string | null = null;
@@ -205,6 +213,31 @@ export class WsBroadcastHub {
       if (inputs) data = this.fog.filterSnapshot(snap, mode, inputs);
     }
     this.send(client.ws, { type: 'snapshot', data: { ...data, players: publicPlayers(data.players) ?? [] } });
+  }
+
+  /** Adds this tick to the replay history (the recorder keeps one frame per 2 s). */
+  private recordReplay(summary: ServerSummary, mode: FogMode, newEvents: MissionEvent[]): void {
+    const rec = this.options.recorder;
+    if (!rec || !summary.online) return;
+    const inputs = this.state.getFogInputs(summary.serverId);
+    if (!inputs) return;
+    const fogOn = mode !== 'off';
+    const hidden: Coalition = mode === 'hide_red' ? 'red' : 'blue';
+    let publicWeapons: Set<string> | undefined;
+    if (fogOn) publicWeapons = new Set(filterWeapons(inputs.weapons, inputs.units, hidden).map((w) => w.id));
+    rec.record(summary.serverId, {
+      missionName: summary.missionName,
+      units: inputs.units,
+      weapons: inputs.weapons,
+      newEvents,
+      ...(fogOn
+        ? {
+            publicUnit: (id: string) => this.fog.isLive(summary.serverId, id),
+            publicWeapon: (id: string) => publicWeapons!.has(id),
+            publicEvent: (e: MissionEvent) => stripEventPosition(e, hidden),
+          }
+        : {}),
+    });
   }
 
   private fogModeFor(summary: ServerSummary): FogMode {

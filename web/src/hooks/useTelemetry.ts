@@ -13,6 +13,9 @@ import {
   WeaponState,
   WeatherInfo,
   LaserSpot,
+  MapDrawing,
+  WeatherGrid,
+  Detection,
   WsServerMessage,
 } from '../types';
 
@@ -29,6 +32,11 @@ export interface TelemetryWorld {
   weapons: WeaponState[];
   /** Active laser designator spots */
   lasers: LaserSpot[];
+  /** Mission editor drawings and trigger zones */
+  drawings: MapDrawing[];
+  weatherGrid?: WeatherGrid;
+  /** What each side's sensors have detected (newer hooks) */
+  detections: Detection[];
   airbases: AirbaseState[];
   marks: MapMark[];
   events: MissionEvent[];
@@ -61,6 +69,9 @@ export function useTelemetry(): TelemetryWorld {
   const [players, setPlayers] = useState<PlayerInfo[]>([]);
   const [weapons, setWeapons] = useState<WeaponState[]>([]);
   const [lasers, setLasers] = useState<LaserSpot[]>([]);
+  const [drawings, setDrawings] = useState<MapDrawing[]>([]);
+  const [weatherGrid, setWeatherGrid] = useState<WeatherGrid | undefined>(undefined);
+  const [detections, setDetections] = useState<Detection[]>([]);
   // This browser's clock minus the server's: positions are dead-reckoned from the server's update
   // times, so a clock that is a second or two off would make everything run ahead or stutter
   const clockOffsetRef = useRef<number | null>(null);
@@ -86,6 +97,9 @@ export function useTelemetry(): TelemetryWorld {
       setEvents([]);
       setWeapons([]);
       setLasers([]);
+      setDrawings([]);
+      setWeatherGrid(undefined);
+      setDetections([]);
       setAirbases([]);
       setMarks([]);
       setPlayers([]);
@@ -118,6 +132,9 @@ export function useTelemetry(): TelemetryWorld {
       const off = clockOffsetRef.current ?? 0;
       setWeapons(snap.weapons.map((w) => ({ ...w, updatedAt: w.updatedAt + off })));
       setLasers(snap.lasers ?? []);
+      setDrawings(snap.drawings ?? []);
+      setWeatherGrid(snap.weatherGrid);
+      setDetections(snap.detections ?? []);
       setAirbases(snap.airbases);
       setMarks(snap.marks);
       setEvents(snap.events);
@@ -176,6 +193,9 @@ export function useTelemetry(): TelemetryWorld {
             const off = clockOffsetRef.current;
             setWeapons(d.weapons.map((w) => ({ ...w, updatedAt: w.updatedAt + off })));
             setLasers(d.lasers ?? []);
+            if (d.drawings) setDrawings(d.drawings);
+            if (d.weatherGrid) setWeatherGrid(d.weatherGrid);
+            if (d.detections) setDetections(d.detections);
             if (d.airbases) setAirbases(d.airbases);
             if (d.marks) setMarks(d.marks);
             if (d.foothold) setFoothold(d.foothold);
@@ -260,6 +280,9 @@ export function useTelemetry(): TelemetryWorld {
     units: unitsRef.current,
     weapons,
     lasers,
+    drawings,
+    weatherGrid,
+    detections,
     airbases,
     marks,
     events,

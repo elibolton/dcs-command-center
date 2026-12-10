@@ -1066,7 +1066,74 @@ export class MockDcsSimulator {
       if (this.tickCount % 4 === 0) this.pushMeta(srv);
       if (this.tickCount % 8 === 0 && srv.foothold) this.pushFoothold(srv);
       if (this.tickCount % 10 === 0) this.pushUnits(srv, 'ground');
+      if (this.tickCount % 10 === 5) this.pushDetections(srv);
+      if (this.tickCount % 120 === 1) this.pushDrawingsAndWeather(srv);
     }
+  }
+
+  /** Simulated sensors: red radar SAMs see blue aircraft within 45 nm, AWACS and radar fighters see further. */
+  private pushDetections(srv: SimServer): void {
+    const items: Array<{ side: Coalition; tgt: string; m: string; by: string }> = [];
+    const air = (u: SimUnit) => u.cat === 'plane' || u.cat === 'heli';
+    for (const sensor of srv.units) {
+      if (sensor.coalition === 'neutral') continue;
+      const isAwacs = /E-2|E-3|A-50/.test(sensor.type);
+      const range = isAwacs ? 2.6 : sensor.cat === 'ground' && sensor.radar ? 0.8 : air(sensor) && sensor.radar ? 0.6 : 0;
+      if (range === 0) continue;
+      for (const t of srv.units) {
+        if (t.coalition === sensor.coalition || t.coalition === 'neutral') continue;
+        if (!air(t) && !(isAwacs && t.cat === 'ship')) continue;
+        if (Math.hypot(t.lat - sensor.lat, t.lon - sensor.lon) > range) continue;
+        if (items.some((i) => i.side === sensor.coalition && i.tgt === t.id)) continue;
+        items.push({ side: sensor.coalition, tgt: t.id, m: isAwacs ? 'rd' : 'r', by: sensor.group || sensor.name });
+      }
+    }
+    this.state.ingestPacket({ v: 1, serverId: srv.serverId, type: 'detections', seq: ++srv.seq, items }, true);
+  }
+
+  /** A few editor drawings and trigger zones, and a wind grid that veers and strengthens with height. */
+  private pushDrawingsAndWeather(srv: SimServer): void {
+    const lats = srv.airbases.map((a) => a.lat);
+    const lons = srv.airbases.map((a) => a.lon);
+    if (lats.length === 0) return;
+    const [la0, la1, lo0, lo1] = [Math.min(...lats), Math.max(...lats), Math.min(...lons), Math.max(...lons)];
+    const cLat = (la0 + la1) / 2;
+    const cLon = (lo0 + lo1) / 2;
+    const ring = (lat: number, lon: number, rDeg: number): Array<[number, number]> =>
+      Array.from({ length: 40 }, (_, i) => {
+        const a = (i / 40) * Math.PI * 2;
+        return [lon + (Math.sin(a) * rDeg) / Math.cos((lat * Math.PI) / 180), lat + Math.cos(a) * rDeg];
+      });
+    const d = (id: string, layer: string, kind: string, pts: Array<[number, number]>, extra: Record<string, unknown> = {}) => ({
+      id, layer, kind, pts, closed: kind !== 'line', color: '0x0000ffff', fill: '', width: 3, style: 'solid', text: '', size: 12, ...extra,
+    });
+    const items = [
+      d('d1', 'Blue', 'line', [[lo0, la1 + 0.15], [cLon, la1 + 0.05], [lo1, la1 + 0.2]], { color: '0x2563ebff', width: 4, style: 'dash', text: 'FLOT' }),
+      d('d2', 'Blue', 'polygon', ring(cLat, cLon, 0.25), { color: '0x16a34aff', fill: '0x16a34a30', text: 'CAP station' }),
+      d('d3', 'Red', 'polygon', ring(la1, lo1, 0.2), { color: '0xdc2626ff', fill: '0xdc262630', text: 'Red engagement zone' }),
+      d('d4', 'Common', 'text', [[cLon, la0 - 0.1]], { color: '0xffffffff', text: 'Tanker track ARCO', size: 14 }),
+      d('z1', 'Trigger zones', 'zone', ring(la0, lo0, 0.12), { color: '0xff8800ff', style: 'dash', width: 1, text: 'SPAWN-RED-1', size: 10 }),
+    ];
+    this.state.ingestPacket({ v: 1, serverId: srv.serverId, type: 'drawings', seq: ++srv.seq, items }, true);
+
+    const grid: Array<[number, number, number, number, number]> = [];
+    for (let i = 0; i < 7; i++) {
+      for (let j = 0; j < 7; j++) {
+        const lat = la0 - 0.4 + ((la1 - la0 + 0.8) * (i + 0.5)) / 7;
+        const lon = lo0 - 0.4 + ((lo1 - lo0 + 0.8) * (j + 0.5)) / 7;
+        [8, 22, 38, 55].forEach((kts, lvl) => grid.push([lon, lat, lvl, Math.round(250 + lvl * 15 + i * 2) % 360, kts + j]));
+      }
+    }
+    const weatherGrid = {
+      levelsFt: [0, 10000, 20000, 30000],
+      grid,
+      fields: srv.airbases.map((a, k) => ({
+        name: a.name, lat: a.lat, lon: a.lon, elevFt: 150 + k * 300, tempC: 14 - k, qfeHpa: 1008 - k * 10, qnhHpa: 1013, windDir: 250, windKts: 8 + k,
+      })),
+      cloudBaseFt: 4500, cloudTopFt: 7200, cloudPreset: 'Preset7', cloudDensity: 6, precip: 0,
+      fog: false, fogVisM: 0, fogTopFt: 0, visibilityM: 80000, dust: false, turbulence: 0,
+    };
+    this.state.ingestPacket({ v: 1, serverId: srv.serverId, type: 'weather_grid', seq: ++srv.seq, items: [weatherGrid] }, true);
   }
 
   private pushMeta(srv: SimServer): void {

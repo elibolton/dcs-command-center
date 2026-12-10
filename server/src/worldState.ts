@@ -27,6 +27,9 @@ import {
   WeatherInfo,
   TrailPoint,
   LaserSpot,
+  MapDrawing,
+  WeatherGrid,
+  Detection,
 } from './types.js';
 import type { FogInputs } from './fogOfWar.js';
 
@@ -86,6 +89,14 @@ interface InternalServerState {
   units: Map<string, UnitState>;
   weapons: Map<string, WeaponState>;
   lasers: Map<string, LaserSpot>;
+  drawings: MapDrawing[];
+  weatherGrid?: WeatherGrid;
+  detections: Detection[];
+  /** ms epoch of the last detections packet: none recently means an older hook */
+  detectionsAt: number;
+  drawingsDirty: boolean;
+  weatherGridDirty: boolean;
+  detectionsDirty: boolean;
   airbases: Map<string, AirbaseState>;
   marks: Map<string, MapMark>;
   events: MissionEvent[];
@@ -121,6 +132,78 @@ const TANKER_PATTERN = /KC-135|KC130|IL-78|S-3B Tanker|Tanker/i;
 const AWACS_PATTERN = /E-3A|E-2C|E-2D|A-50|KJ-2000|AWACS/i;
 const CARRIER_PATTERN = /CVN_|Stennis|LHA_Tarawa|KUZNECOW|Forrestal/i;
 const CONVOY_NAME_PATTERN = /convoy|supply|logi|truck|ural|kamaz|m-818/i;
+
+const DRAW_KINDS = new Set(['line', 'polygon', 'text', 'icon', 'zone']);
+
+function parseDrawing(r: Record<string, unknown>): MapDrawing | undefined {
+  const kind = String(r.kind ?? '');
+  if (!DRAW_KINDS.has(kind) || !Array.isArray(r.pts)) return undefined;
+  const pts: Array<[number, number]> = [];
+  for (const q of r.pts.slice(0, 400)) {
+    if (!Array.isArray(q)) continue;
+    const lon = Number(q[0]);
+    const lat = Number(q[1]);
+    if (Number.isFinite(lon) && Number.isFinite(lat) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) pts.push([lon, lat]);
+  }
+  if (pts.length === 0) return undefined;
+  const str = (v: unknown, max: number) => String(v ?? '').slice(0, max);
+  return {
+    id: str(r.id, 32),
+    layer: str(r.layer, 32),
+    kind: kind as MapDrawing['kind'],
+    pts,
+    closed: Boolean(r.closed),
+    color: str(r.color, 12),
+    fill: str(r.fill, 12),
+    width: Math.min(20, Math.max(0, Number(r.width) || 0)),
+    style: str(r.style, 16),
+    text: str(r.text, 300),
+    size: Math.min(72, Math.max(6, Number(r.size) || 12)),
+  };
+}
+
+function parseWeatherGrid(r: Record<string, unknown>): WeatherGrid | undefined {
+  if (!Array.isArray(r.grid) || !Array.isArray(r.levelsFt)) return undefined;
+  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const grid: WeatherGrid['grid'] = [];
+  for (const g of r.grid.slice(0, 2000)) {
+    if (!Array.isArray(g) || g.length < 5) continue;
+    const v = g.slice(0, 5).map(Number) as [number, number, number, number, number];
+    if (v.every(Number.isFinite) && Math.abs(v[1]) <= 90 && Math.abs(v[0]) <= 180) grid.push(v);
+  }
+  const fields: WeatherGrid['fields'] = [];
+  for (const f of Array.isArray(r.fields) ? r.fields.slice(0, 300) : []) {
+    if (!f || typeof f !== 'object') continue;
+    const o = f as Record<string, unknown>;
+    fields.push({
+      name: String(o.name ?? '').slice(0, 64),
+      lat: num(o.lat),
+      lon: num(o.lon),
+      elevFt: num(o.elevFt),
+      tempC: num(o.tempC),
+      qfeHpa: num(o.qfeHpa),
+      qnhHpa: num(o.qnhHpa),
+      windDir: num(o.windDir),
+      windKts: num(o.windKts),
+    });
+  }
+  return {
+    levelsFt: r.levelsFt.slice(0, 8).map(num),
+    grid,
+    fields,
+    cloudBaseFt: num(r.cloudBaseFt),
+    cloudTopFt: num(r.cloudTopFt),
+    cloudPreset: String(r.cloudPreset ?? '').slice(0, 32),
+    cloudDensity: num(r.cloudDensity),
+    precip: num(r.precip),
+    fog: Boolean(r.fog),
+    fogVisM: num(r.fogVisM),
+    fogTopFt: num(r.fogTopFt),
+    visibilityM: num(r.visibilityM),
+    dust: Boolean(r.dust),
+    turbulence: num(r.turbulence),
+  };
+}
 
 const GUIDANCE = new Set(['laser', 'gps', 'tv', 'ir', 'radar', 'command']);
 
@@ -275,6 +358,12 @@ export class WorldStateManager {
         units: new Map(),
         weapons: new Map(),
         lasers: new Map(),
+        drawings: [],
+        detections: [],
+        detectionsAt: 0,
+        drawingsDirty: false,
+        weatherGridDirty: false,
+        detectionsDirty: false,
         airbases: new Map(),
         marks: new Map(),
         events: [],
@@ -364,6 +453,11 @@ export class WorldStateManager {
         s.units.clear();
         s.weapons.clear();
         s.lasers.clear();
+        s.drawings = [];
+        s.weatherGrid = undefined;
+        s.detections = [];
+        s.detectionsAt = 0;
+        s.drawingsDirty = s.weatherGridDirty = s.detectionsDirty = true;
         s.airbases.clear();
         s.marks.clear();
         s.trails.clear();
@@ -486,6 +580,55 @@ export class WorldStateManager {
             if (spot) s.lasers.set(spot.id, spot);
           }
           s.weaponsDirty = true;
+        }
+        return;
+      }
+
+      case 'drawings': {
+        const items = this.collectBatch(s, 'drawings', pkt);
+        if (items !== null) {
+          const list: MapDrawing[] = [];
+          for (const raw of items.slice(0, 2500)) {
+            if (!raw || typeof raw !== 'object') continue;
+            const d = parseDrawing(raw as Record<string, unknown>);
+            if (d) list.push(d);
+          }
+          if (JSON.stringify(list) !== JSON.stringify(s.drawings)) {
+            s.drawings = list;
+            s.drawingsDirty = true;
+          }
+        }
+        return;
+      }
+
+      case 'weather_grid': {
+        const items = this.collectBatch(s, 'weather_grid', pkt);
+        const first = items?.[0];
+        if (first && typeof first === 'object') {
+          const wg = parseWeatherGrid(first as Record<string, unknown>);
+          if (wg) {
+            s.weatherGrid = wg;
+            s.weatherGridDirty = true;
+          }
+        }
+        return;
+      }
+
+      case 'detections': {
+        const items = this.collectBatch(s, 'detections', pkt);
+        if (items !== null) {
+          const list: Detection[] = [];
+          for (const raw of items.slice(0, 3000)) {
+            if (!raw || typeof raw !== 'object') continue;
+            const r = raw as Record<string, unknown>;
+            const side = normalizeCoalition(r.side);
+            const tgt = String(r.tgt ?? '');
+            if (!tgt || side === 'neutral') continue;
+            list.push({ side, tgt: tgt.slice(0, 64), m: [...new Set(String(r.m ?? '').replace(/[^rvoiwd]/g, ''))].join(''), by: String(r.by ?? '').slice(0, 64) });
+          }
+          s.detections = list;
+          s.detectionsAt = now;
+          s.detectionsDirty = true;
         }
         return;
       }
@@ -1095,6 +1238,9 @@ export class WorldStateManager {
       units: Array.from(s.units.values()),
       weapons: Array.from(s.weapons.values()),
       lasers: Array.from(s.lasers.values()),
+      drawings: s.drawings,
+      weatherGrid: s.weatherGrid,
+      detections: this.freshDetections(s),
       airbases: Array.from(s.airbases.values()),
       marks: Array.from(s.marks.values()),
       events: s.events,
@@ -1111,7 +1257,13 @@ export class WorldStateManager {
       units: Array.from(s.units.values()),
       weapons: Array.from(s.weapons.values()),
       jtacs: s.foothold?.active ? s.foothold.jtacs : [],
+      detections: this.freshDetections(s),
     };
+  }
+
+  /** Detections, or undefined when the hook sends none (older hook): fog of war then estimates by range. */
+  private freshDetections(s: InternalServerState): Detection[] | undefined {
+    return Date.now() - s.detectionsAt < 30_000 ? s.detections : undefined;
   }
 
   public flushDelta(serverId: string): ServerDelta | undefined {
@@ -1144,6 +1296,9 @@ export class WorldStateManager {
       s.marksDirty ||
       s.playersDirty ||
       shouldSendFoothold ||
+      s.drawingsDirty ||
+      s.weatherGridDirty ||
+      s.detectionsDirty ||
       s.weapons.size > 0 ||
       s.lasers.size > 0;
 
@@ -1161,6 +1316,9 @@ export class WorldStateManager {
       unitsRemoved,
       weapons: Array.from(s.weapons.values()),
       lasers: Array.from(s.lasers.values()),
+      drawings: s.drawingsDirty ? s.drawings : undefined,
+      weatherGrid: s.weatherGridDirty ? s.weatherGrid : undefined,
+      detections: s.detectionsDirty ? (this.freshDetections(s) ?? []) : undefined,
       airbases: s.airbasesDirty ? Array.from(s.airbases.values()) : undefined,
       marks: s.marksDirty ? Array.from(s.marks.values()) : undefined,
       newEvents,
@@ -1177,6 +1335,7 @@ export class WorldStateManager {
     s.playersDirty = false;
     s.weaponsDirty = false;
     s.footholdDirty = false;
+    s.drawingsDirty = s.weatherGridDirty = s.detectionsDirty = false;
     if (shouldSendFoothold) s.lastFootholdBroadcast = now;
 
     return delta;

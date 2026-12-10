@@ -1,6 +1,23 @@
 import { useState, type ReactNode } from 'react';
 import { Box, ChevronLeft, ChevronRight, Layers, Ruler } from 'lucide-react';
-import { BasemapMode, LayerFilters } from '../types';
+import { BasemapMode, LayerFilters, WeatherGrid } from '../types';
+
+export const WIND_LEVELS = ['SFC', '10k', '20k', '30k'];
+
+/** One line: clouds, fog, visibility. */
+function weatherSummary(w: WeatherGrid): string {
+  const parts: string[] = [];
+  if (w.cloudDensity > 0 || w.cloudPreset) {
+    parts.push(`Clouds ${Math.round(w.cloudBaseFt / 100) * 100}–${Math.round(w.cloudTopFt / 100) * 100} ft`);
+  } else {
+    parts.push('No cloud');
+  }
+  if (w.precip > 0) parts.push(w.precip >= 2 ? 'storms' : 'rain');
+  if (w.fog) parts.push(`fog to ${Math.round(w.fogTopFt / 100) * 100} ft, ${(w.fogVisM / 1000).toFixed(1)} km vis`);
+  if (w.dust) parts.push('dust');
+  if (w.visibilityM > 0 && !w.fog) parts.push(`vis ${Math.round(w.visibilityM / 1000)} km`);
+  return parts.join(' · ');
+}
 
 interface LayerPanelProps {
   basemap: BasemapMode;
@@ -14,6 +31,10 @@ interface LayerPanelProps {
   onChangeBasemap: (mode: BasemapMode) => void;
   onToggleFilter: (key: keyof LayerFilters) => void;
   onToggleRuler: () => void;
+  /** Wind arrows: which altitude (index into WIND_LEVELS) */
+  windLevel: number;
+  onWindLevel: (level: number) => void;
+  weatherGrid?: WeatherGrid;
 }
 
 export function LayerPanel({
@@ -27,6 +48,9 @@ export function LayerPanel({
   onChangeBasemap,
   onToggleFilter,
   onToggleRuler,
+  windLevel,
+  onWindLevel,
+  weatherGrid,
 }: LayerPanelProps) {
   const [collapsed, setCollapsed] = useState(false);
 
@@ -173,6 +197,41 @@ export function LayerPanel({
           {toggleBtn('grid', 'MGRS grid', 'bg-slate-300')}
           {toggleBtn('locks', 'Targets', 'bg-yellow-300')}
         </>
+      )}
+
+      {section(
+        'Mission',
+        <>
+          {toggleBtn('drawings', 'Drawings', 'bg-sky-300')}
+          {toggleBtn('triggerZones', 'Trigger zones', 'bg-orange-300')}
+          {toggleBtn('wind', 'Wind & weather', 'bg-cyan-300')}
+          {toggleBtn('sensors', 'Sensors', 'bg-fuchsia-300')}
+        </>
+      )}
+      {filters.wind && (
+        <div className="-mt-1.5 mb-3 space-y-1.5">
+          <div className="flex rounded-md bg-slate-900 p-0.5 ring-1 ring-slate-800">
+            {WIND_LEVELS.map((lv, i) => (
+              <button
+                key={lv}
+                onClick={() => onWindLevel(i)}
+                className={`flex-1 rounded px-1 py-0.5 text-[11px] ${
+                  windLevel === i ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {lv}
+              </button>
+            ))}
+          </div>
+          {weatherGrid && <p className="px-0.5 text-[11px] leading-snug text-slate-400">{weatherSummary(weatherGrid)}</p>}
+          {!weatherGrid && <p className="px-0.5 text-[11px] text-slate-500">No wind data from this server yet.</p>}
+        </div>
+      )}
+      {filters.sensors && (
+        <p className="-mt-1.5 mb-3 px-0.5 text-[11px] leading-snug text-slate-400">
+          Rings mark units the other side has detected: <span className="text-sky-300">blue</span> = seen by blue,{' '}
+          <span className="text-red-300">red</span> = seen by red.
+        </p>
       )}
 
       {isFoothold &&

@@ -2,6 +2,8 @@ import {
   Coalition,
   MapMark,
   MissionEvent,
+  Detection,
+  MapDrawing,
   ServerDelta,
   ServerSnapshot,
   ServerSummary,
@@ -87,6 +89,11 @@ export interface FogInputs {
   weapons: WeaponState[];
   /** Foothold JTAC positions (always the players' side) */
   jtacs: Array<{ lat: number; lon: number }>;
+  /**
+   * What DCS says each side has detected. When present, AI sensors are taken from it instead of being
+   * estimated by range; player-flown aircraft (whose sensors DCS does not report) are still estimated.
+   */
+  detections?: Detection[];
 }
 
 const isAir = (u: UnitState) => u.cat === 'plane' || u.cat === 'heli';
@@ -134,9 +141,15 @@ export function detectUnits(inputs: FogInputs, hidden: Coalition): Set<string> {
   const viewer: Coalition = hidden === 'red' ? 'blue' : 'red';
   const observers: Observer[] = [];
   const targets: UnitState[] = [];
+  const real = inputs.detections;
   for (const u of inputs.units) {
-    if (u.coalition === viewer) observers.push(observerFor(u));
-    else if (u.coalition === hidden) targets.push(u);
+    if (u.coalition === viewer) {
+      if (!real || u.player) observers.push(observerFor(u));
+    } else if (u.coalition === hidden) targets.push(u);
+  }
+  const sensed = new Set<string>();
+  for (const d of real ?? []) {
+    if (d.side === viewer) sensed.add(d.tgt);
   }
 
   // Units that fired a weapon still in flight give their position away
@@ -153,7 +166,7 @@ export function detectUnits(inputs: FogInputs, hidden: Coalition): Set<string> {
 
   const detected = new Set<string>();
   for (const t of targets) {
-    if (locked.has(t.id) || launchers.has(t.name) || (t.player && launchers.has(t.player))) {
+    if (sensed.has(t.id) || locked.has(t.id) || launchers.has(t.name) || (t.player && launchers.has(t.player))) {
       detected.add(t.id);
       continue;
     }
@@ -323,6 +336,8 @@ export class FogOfWar {
       units: this.shownUnits(serverId),
       weapons: filterWeapons(snap.weapons, inputs.units, hidden),
       lasers: snap.lasers?.filter((l) => l.coalition !== hidden),
+      drawings: snap.drawings && filterDrawings(snap.drawings, hidden),
+      detections: snap.detections?.filter((d) => d.side !== hidden && this.isLive(serverId, d.tgt)),
       marks: filterMarks(snap.marks, hidden),
       events: snap.events.map((e) => stripEventPosition(e, hidden)),
       trails,
@@ -346,6 +361,8 @@ export class FogOfWar {
       unitsRemoved: fog.removed,
       weapons: filterWeapons(delta.weapons, inputs.units, hidden),
       lasers: delta.lasers?.filter((l) => l.coalition !== hidden),
+      drawings: delta.drawings && filterDrawings(delta.drawings, hidden),
+      detections: delta.detections?.filter((d) => d.side !== hidden && this.isLive(serverId, d.tgt)),
       marks: delta.marks ? filterMarks(delta.marks, hidden) : undefined,
       newEvents: delta.newEvents.map((e) => stripEventPosition(e, hidden)),
       trailAppends,
@@ -361,6 +378,15 @@ export function filterWeapons(weapons: WeaponState[], units: UnitState[], hidden
       w.coalition !== hidden ||
       friendly.some((u) => distM(u.lat, u.lon, w.lat, w.lon) <= FOG_RANGES.weaponNearFriendly)
   );
+}
+
+/**
+ * The hidden side's editor layer is its private briefing, and trigger zones (spawn and AI zones) would
+ * give away where its forces appear.
+ */
+export function filterDrawings(drawings: MapDrawing[], hidden: Coalition): MapDrawing[] {
+  const hiddenLayer = hidden === 'red' ? 'red' : 'blue';
+  return drawings.filter((d) => d.kind !== 'zone' && d.layer.toLowerCase() !== hiddenLayer);
 }
 
 /** The hidden side's own F10 marks are its private planning. */
