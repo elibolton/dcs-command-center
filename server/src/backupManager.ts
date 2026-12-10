@@ -1,0 +1,139 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { BackupRecord, ManagedServerConfig } from './types.js';
+
+const execFileAsync = promisify(execFile);
+
+export class BackupManager {
+  private timer?: NodeJS.Timeout;
+  private maxBackups = 14;
+
+  constructor(
+    private readonly backupsDir: string,
+    private readonly dbPath: string,
+    private readonly getServerConfigs: () => ManagedServerConfig[]
+  ) {
+    fs.mkdirSync(this.backupsDir, { recursive: true });
+  }
+
+  public startScheduled(intervalHours = 6): void {
+    if (this.timer || intervalHours <= 0) return;
+    this.timer = setInterval(() => {
+      void this.createBackup().catch((err) => console.error('[Backup] Scheduled backup failed:', err));
+    }, intervalHours * 3600_000);
+  }
+
+  private resolveSavedGamesPath(cfg: ManagedServerConfig): string | null {
+    if (cfg.savedGamesPath && fs.existsSync(cfg.savedGamesPath)) return cfg.savedGamesPath;
+    if (cfg.savedGamesName) {
+      const candidate = path.join(os.homedir(), 'Saved Games', cfg.savedGamesName);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  public async createBackup(): Promise<BackupRecord> {
+    fs.mkdirSync(this.backupsDir, { recursive: true });
+    const now = new Date();
+    const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const stageDir = path.join(this.backupsDir, `_stage_${stamp}`);
+    fs.mkdirSync(stageDir, { recursive: true });
+
+    const itemsIncluded: string[] = [];
+
+    try {
+      // 1. Copy SQLite database
+      if (this.dbPath !== ':memory:' && fs.existsSync(this.dbPath)) {
+        fs.copyFileSync(this.dbPath, path.join(stageDir, path.basename(this.dbPath)));
+        itemsIncluded.push('dcs-command.db');
+      }
+
+      // 2. Copy Foothold Missions/Saves/*.lua + Foothold_Ranks.lua for each DCS server
+      for (const cfg of this.getServerConfigs()) {
+        const sgPath = this.resolveSavedGamesPath(cfg);
+        if (!sgPath) continue;
+        const savesDir = path.join(sgPath, 'Missions', 'Saves');
+        if (fs.existsSync(savesDir)) {
+          const destSaves = path.join(stageDir, 'saves', cfg.serverId);
+          fs.mkdirSync(destSaves, { recursive: true });
+          const files = fs.readdirSync(savesDir).filter((f) => f.endsWith('.lua') || f.endsWith('.json'));
+          for (const f of files) {
+            fs.copyFileSync(path.join(savesDir, f), path.join(destSaves, f));
+          }
+          if (files.length > 0) {
+            itemsIncluded.push(`${cfg.serverId} (${files.length} saves)`);
+          }
+        }
+      }
+
+      // Write manifest
+      const manifest = {
+        createdAt: now.toISOString(),
+        hostname: os.hostname(),
+        itemsIncluded,
+      };
+      fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+      if (itemsIncluded.length === 0) itemsIncluded.push('manifest.json');
+
+      const filename = `dcs-backup-${stamp}.tar.gz`;
+      const archivePath = path.join(this.backupsDir, filename);
+
+      // Both macOS and Windows Server 2025 ship with native bsdtar (`tar`)
+      await execFileAsync('tar', ['-czf', archivePath, '-C', stageDir, '.']);
+      const stat = fs.statSync(archivePath);
+
+      this.pruneOldBackups();
+
+      return {
+        id: stamp,
+        filename,
+        createdAt: now.getTime(),
+        sizeBytes: stat.size,
+        itemsIncluded,
+      };
+    } finally {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+
+  private pruneOldBackups(): void {
+    const list = this.listBackups();
+    for (const old of list.slice(this.maxBackups)) {
+      const p = path.join(this.backupsDir, old.filename);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
+  }
+
+  public listBackups(): BackupRecord[] {
+    if (!fs.existsSync(this.backupsDir)) return [];
+    const files = fs
+      .readdirSync(this.backupsDir)
+      .filter((f) => f.endsWith('.tar.gz') && !f.startsWith('_stage_'));
+    return files
+      .map((filename) => {
+        const stat = fs.statSync(path.join(this.backupsDir, filename));
+        return {
+          id: filename.replace(/^dcs-backup-/, '').replace(/\.tar\.gz$/, ''),
+          filename,
+          createdAt: stat.mtimeMs,
+          sizeBytes: stat.size,
+          itemsIncluded: ['dcs-command.db', 'Foothold Saves'],
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public getBackupPath(filename: string): string | null {
+    const safe = path.basename(filename);
+    if (!safe.endsWith('.tar.gz')) return null;
+    const full = path.join(this.backupsDir, safe);
+    return fs.existsSync(full) ? full : null;
+  }
+
+  public close(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+}

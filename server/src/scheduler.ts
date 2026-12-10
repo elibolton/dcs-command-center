@@ -1,0 +1,230 @@
+import { DcsCommandBridge } from './commandBridge.js';
+import { DcsServerManager } from './serverManager.js';
+import { ManagedServerConfig, ScheduleConfig, ScheduleStatus } from './types.js';
+import { WorldStateManager } from './worldState.js';
+
+interface ServerScheduleRuntime {
+  config: ScheduleConfig;
+  nextRestartAt: number | null;
+  pendingRestart: boolean;
+  waitingForEmpty: boolean;
+  warned5m: boolean;
+  warned1m: boolean;
+}
+
+export class ServerScheduler {
+  private schedules = new Map<string, ServerScheduleRuntime>();
+  private timer?: NodeJS.Timeout;
+  private lastAutoUpdateDay = '';
+  private autoUpdateHourUtc: number | null = null;
+  private onNotify?: (title: string, detail: string) => void;
+
+  constructor(
+    private readonly worldState: WorldStateManager,
+    private readonly commandBridge: DcsCommandBridge,
+    private readonly serverManager: DcsServerManager
+  ) {}
+
+  public setNotifier(cb: (title: string, detail: string) => void): void {
+    this.onNotify = cb;
+  }
+
+  public initFromConfigs(configs: ManagedServerConfig[]): void {
+    const now = Date.now();
+    for (const c of configs) {
+      const hours = Number(c.restartIntervalHours ?? 0);
+      const waitUntilEmpty = c.waitUntilEmpty !== false;
+      if (typeof c.autoUpdateHourUtc === 'number') {
+        this.autoUpdateHourUtc = c.autoUpdateHourUtc;
+      }
+      this.schedules.set(c.serverId, {
+        config: {
+          restartIntervalHours: hours,
+          waitUntilEmpty,
+          autoUpdateHourUtc: this.autoUpdateHourUtc,
+        },
+        nextRestartAt: hours > 0 ? now + hours * 3600_000 : null,
+        pendingRestart: false,
+        waitingForEmpty: false,
+        warned5m: false,
+        warned1m: false,
+      });
+    }
+  }
+
+  public start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => void this.tick(), 15_000);
+  }
+
+  public updateSchedule(serverId: string, patch: Partial<ScheduleConfig>): ScheduleStatus | null {
+    let rt = this.schedules.get(serverId);
+    if (!rt) {
+      rt = {
+        config: { restartIntervalHours: 0, waitUntilEmpty: true, autoUpdateHourUtc: this.autoUpdateHourUtc },
+        nextRestartAt: null,
+        pendingRestart: false,
+        waitingForEmpty: false,
+        warned5m: false,
+        warned1m: false,
+      };
+      this.schedules.set(serverId, rt);
+    }
+
+    if (typeof patch.restartIntervalHours === 'number') {
+      rt.config.restartIntervalHours = Math.max(0, Math.min(168, patch.restartIntervalHours));
+      rt.nextRestartAt =
+        rt.config.restartIntervalHours > 0
+          ? Date.now() + rt.config.restartIntervalHours * 3600_000
+          : null;
+      rt.warned5m = false;
+      rt.warned1m = false;
+    }
+    if (typeof patch.waitUntilEmpty === 'boolean') {
+      rt.config.waitUntilEmpty = patch.waitUntilEmpty;
+    }
+    if (patch.autoUpdateHourUtc !== undefined) {
+      this.autoUpdateHourUtc =
+        patch.autoUpdateHourUtc === null
+          ? null
+          : Math.max(0, Math.min(23, Math.floor(patch.autoUpdateHourUtc)));
+      for (const s of this.schedules.values()) {
+        s.config.autoUpdateHourUtc = this.autoUpdateHourUtc;
+      }
+    }
+
+    return this.getStatus(serverId);
+  }
+
+  public queueRestartWhenEmpty(serverId: string): ScheduleStatus | null {
+    const rt = this.schedules.get(serverId);
+    if (!rt) return null;
+    rt.pendingRestart = true;
+    rt.waitingForEmpty = true;
+    const players = this.worldState.getSummary(serverId)?.playerCount ?? 0;
+    if (players === 0) {
+      void this.executeRestart(serverId, rt, 'Queued empty-server restart executing now');
+    } else {
+      this.commandBridge.sendCommand(serverId, {
+        action: 'broadcast',
+        message: '[Scheduler] Server restart queued — will restart automatically once all pilots disconnect.',
+        duration: 15,
+      });
+    }
+    return this.getStatus(serverId);
+  }
+
+  public cancelPendingRestart(serverId: string): ScheduleStatus | null {
+    const rt = this.schedules.get(serverId);
+    if (!rt) return null;
+    rt.pendingRestart = false;
+    rt.waitingForEmpty = false;
+    return this.getStatus(serverId);
+  }
+
+  public getStatus(serverId: string): ScheduleStatus | null {
+    const rt = this.schedules.get(serverId);
+    if (!rt) return null;
+    return {
+      serverId,
+      restartIntervalHours: rt.config.restartIntervalHours,
+      waitUntilEmpty: rt.config.waitUntilEmpty,
+      autoUpdateHourUtc: this.autoUpdateHourUtc,
+      nextRestartAt: rt.nextRestartAt,
+      pendingRestart: rt.pendingRestart,
+      waitingForEmpty: rt.waitingForEmpty,
+    };
+  }
+
+  public listStatuses(): ScheduleStatus[] {
+    return Array.from(this.schedules.keys())
+      .map((id) => this.getStatus(id)!)
+      .filter(Boolean);
+  }
+
+  private async executeRestart(serverId: string, rt: ServerScheduleRuntime, reason: string): Promise<void> {
+    rt.pendingRestart = false;
+    rt.waitingForEmpty = false;
+    rt.warned5m = false;
+    rt.warned1m = false;
+    rt.nextRestartAt =
+      rt.config.restartIntervalHours > 0
+        ? Date.now() + rt.config.restartIntervalHours * 3600_000
+        : null;
+
+    this.onNotify?.(`⏰ Scheduled Restart: ${serverId}`, reason);
+    await this.serverManager.restartServer(serverId, false);
+  }
+
+  private async tick(): Promise<void> {
+    const now = Date.now();
+
+    for (const [serverId, rt] of this.schedules.entries()) {
+      const summary = this.worldState.getSummary(serverId);
+      const playerCount = summary?.playerCount ?? 0;
+
+      // Handle queued empty-server restart
+      if (rt.pendingRestart && rt.waitingForEmpty) {
+        if (playerCount === 0) {
+          await this.executeRestart(serverId, rt, 'Server became empty — running queued restart.');
+        }
+        continue;
+      }
+
+      if (!rt.nextRestartAt) continue;
+      const remainingMs = rt.nextRestartAt - now;
+
+      if (!rt.config.waitUntilEmpty) {
+        if (remainingMs <= 300_000 && remainingMs > 60_000 && !rt.warned5m) {
+          rt.warned5m = true;
+          this.commandBridge.sendCommand(serverId, {
+            action: 'broadcast',
+            message: '[Scheduler] Scheduled server restart in 5 minutes — RTB and land to bank Foothold credits!',
+            duration: 20,
+          });
+        }
+        if (remainingMs <= 60_000 && remainingMs > 0 && !rt.warned1m) {
+          rt.warned1m = true;
+          this.commandBridge.sendCommand(serverId, {
+            action: 'broadcast',
+            message: '[Scheduler] Scheduled server restart in 1 minute!',
+            duration: 20,
+          });
+        }
+      }
+
+      if (remainingMs <= 0) {
+        if (rt.config.waitUntilEmpty && playerCount > 0) {
+          rt.pendingRestart = true;
+          rt.waitingForEmpty = true;
+        } else {
+          await this.executeRestart(
+            serverId,
+            rt,
+            `Scheduled ${rt.config.restartIntervalHours}h maintenance restart.`
+          );
+        }
+      }
+    }
+
+    // Daily unattended DCS auto-update check when all servers are empty
+    if (this.autoUpdateHourUtc !== null) {
+      const d = new Date(now);
+      const dayKey = d.toISOString().slice(0, 10);
+      if (d.getUTCHours() === this.autoUpdateHourUtc && this.lastAutoUpdateDay !== dayKey) {
+        const totalPlayers = this.worldState
+          .getAllSummaries()
+          .reduce((sum, s) => sum + s.playerCount, 0);
+        if (totalPlayers === 0) {
+          this.lastAutoUpdateDay = dayKey;
+          this.onNotify?.('🔄 Scheduled DCS Auto-Update', 'All servers empty — running DCS_updater.exe check.');
+          void this.serverManager.runDcsUpdater();
+        }
+      }
+    }
+  }
+
+  public close(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+}

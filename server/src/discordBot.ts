@@ -1,0 +1,742 @@
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChatInputCommandInteraction,
+  Client,
+  EmbedBuilder,
+  GatewayIntentBits,
+  GuildMember,
+  Message,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  TextChannel,
+} from 'discord.js';
+import { BackupManager } from './backupManager.js';
+import { DcsCommandBridge } from './commandBridge.js';
+import { CommandDatabase, LeaderboardMetric } from './database.js';
+import { MissionManager } from './missionManager.js';
+import { ModerationEngine } from './moderationEngine.js';
+import { DcsServerManager } from './serverManager.js';
+import { ChatMessage, Coalition, FootholdZone, ServerSnapshot } from './types.js';
+import { WorldStateManager } from './worldState.js';
+
+export interface DiscordBotConfig {
+  token: string;
+  clientId: string;
+  guildId?: string;
+  adminRoleId?: string;
+  statusChannelId?: string;
+  alertsChannelId?: string;
+  chatChannelId?: string;
+  publicMapUrl: string;
+}
+
+export function formatProgressBar(blue: number, total: number, width = 12): string {
+  if (total <= 0) return '░'.repeat(width);
+  const filled = Math.round((blue / total) * width);
+  return '█'.repeat(Math.max(0, Math.min(width, filled))) + '░'.repeat(Math.max(0, width - filled));
+}
+
+function formatDdm(value: number, isLat: boolean): string {
+  const hemi = isLat ? (value >= 0 ? 'N' : 'S') : value >= 0 ? 'E' : 'W';
+  const abs = Math.abs(value);
+  const d = Math.floor(abs);
+  const mins = (abs - d) * 60;
+  return `${hemi}${String(d).padStart(isLat ? 2 : 3, '0')}°${mins.toFixed(3).padStart(6, '0')}'`;
+}
+
+function formatMissionClock(startSec: number, elapsedSec: number): string {
+  const total = Math.floor((startSec + elapsedSec) % 86400);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')} L`;
+}
+
+export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: string): EmbedBuilder {
+  const s = snap.summary;
+  const fh = snap.foothold;
+  const embed = new EmbedBuilder()
+    .setTitle(`${s.online ? '🟢' : '🔴'} ${s.serverName}`)
+    .setColor(s.online ? 0x38bdf8 : 0xef4444)
+    .setDescription(
+      `**${s.missionName}** · Theater: \`${s.theatre}\` · Clock: \`${formatMissionClock(s.startTime, s.missionTime)}\``
+    )
+    .addFields(
+      {
+        name: 'Online Pilots',
+        value:
+          snap.players.length > 0
+            ? snap.players
+                .slice(0, 12)
+                .map((p) => `• **${p.name}** (${p.slot || p.coalition})`)
+                .join('\n')
+            : '*No pilots airborne*',
+        inline: true,
+      },
+      {
+        name: 'Force Count',
+        value: `✈️ Air: **${s.airCount}**\n🛡️ Ground/Sea: **${s.groundCount}**\n🚀 Weapons: **${s.weaponCount}**`,
+        inline: true,
+      }
+    )
+    .setFooter({ text: `Live F10 Map: ${publicMapUrl}` })
+    .setTimestamp(new Date());
+
+  if (snap.weather) {
+    const w = snap.weather;
+    embed.addFields({
+      name: 'Weather ATIS',
+      value: `Wind \`${String(Math.round(w.windDir)).padStart(3, '0')}°/${Math.round(w.windKts)}kt\` · Temp \`${w.tempC}°C\` · QNH \`${w.qnhInHg.toFixed(2)}\``,
+      inline: false,
+    });
+  }
+
+  if (fh?.active) {
+    const pct = fh.totalZones > 0 ? Math.round((fh.blueZones / fh.totalZones) * 100) : 0;
+    const bar = formatProgressBar(fh.blueZones, fh.totalZones);
+    const lines = [
+      `\`${bar}\` **${fh.blueZones}/${fh.totalZones} Blue (${pct}%)** · ${fh.neutralZones} Neutral · ${fh.redZones} Red`,
+      `💰 Blue Bank: **${fh.blueCredits.toLocaleString()} cr** · Red: ${fh.redCredits.toLocaleString()} cr`,
+    ];
+    if (fh.jtacs.length > 0) {
+      lines.push(
+        `🎯 JTAC: ${fh.jtacs.map((j) => `**${j.laserCode}** (${j.targetName})`).join(', ')}`
+      );
+    }
+    if (fh.csars.length > 0) {
+      lines.push(`🚑 CSAR: ${fh.csars.map((c) => `${c.pilotName} (${c.freq})`).join(', ')}`);
+    }
+    if (fh.sideMissions.length > 0) {
+      lines.push(`📌 Missions: ${fh.sideMissions.map((m) => m.title).join(' · ')}`);
+    }
+    embed.addFields({ name: "Leka's Foothold Campaign", value: lines.join('\n'), inline: false });
+  }
+
+  return embed;
+}
+
+export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string): EmbedBuilder {
+  const elevFt = Math.round(zone.altM * 3.28084);
+  const color = zone.side === 'blue' ? 0x38bdf8 : zone.side === 'red' ? 0xf87171 : 0xfbbf24;
+  return new EmbedBuilder()
+    .setTitle(`🎯 Strike Brief: ${zone.name} (${zone.side.toUpperCase()})`)
+    .setColor(color)
+    .setDescription(zone.flavorText || `${serverName} Foothold Zone`)
+    .addFields(
+      { name: 'Upgrade Level', value: `L${zone.level}/${zone.maxLevel}`, inline: true },
+      { name: 'Elevation', value: `${elevFt.toLocaleString()} ft MSL`, inline: true },
+      {
+        name: 'Critical Infra',
+        value: zone.criticalTotal > 0 ? `${zone.criticalAlive}/${zone.criticalTotal}` : 'N/A',
+        inline: true,
+      },
+      {
+        name: 'UFC / CDU Coords (DDM)',
+        value: `\`${formatDdm(zone.lat, true)} ${formatDdm(zone.lon, false)}\``,
+        inline: false,
+      },
+      {
+        name: `Garrison Defenders (${zone.defenders.total})`,
+        value: `SAM: **${zone.defenders.sam}** · Armor: **${zone.defenders.armor}** · Inf: **${zone.defenders.infantry}** · Heli: **${zone.defenders.air}**`,
+        inline: false,
+      }
+    )
+    .setTimestamp(new Date());
+}
+
+export class DcsDiscordBot {
+  private client: Client | null = null;
+  private ready = false;
+  private botTag: string | null = null;
+  private statusTimer?: NodeJS.Timeout;
+  private statusMessageIds = new Map<string, string>();
+
+  constructor(
+    private readonly cfg: DiscordBotConfig,
+    private readonly worldState: WorldStateManager,
+    private readonly db: CommandDatabase,
+    private readonly commandBridge: DcsCommandBridge,
+    private readonly serverManager: DcsServerManager,
+    private readonly moderation: ModerationEngine,
+    private readonly missionManager: MissionManager,
+    private readonly backupManager: BackupManager
+  ) {}
+
+  public getStatus() {
+    return {
+      configured: Boolean(this.cfg.token && this.cfg.clientId),
+      ready: this.ready,
+      botTag: this.botTag,
+    };
+  }
+
+  public async start(): Promise<void> {
+    if (!this.cfg.token || !this.cfg.clientId) {
+      console.log('[Discord] DISCORD_TOKEN / DISCORD_CLIENT_ID not set — bot disabled (set in .env to enable).');
+      return;
+    }
+
+    await this.registerSlashCommands();
+
+    const client = new Client({
+      intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+      ],
+    });
+
+    client.once('ready', () => {
+      this.ready = true;
+      this.botTag = client.user?.tag ?? 'DCS Bot';
+      console.log(`[Discord] Logged in as ${this.botTag}`);
+      this.statusTimer = setInterval(() => void this.updateStatusBoard(), 30_000);
+      void this.updateStatusBoard();
+    });
+
+    client.on('interactionCreate', (interaction) => {
+      if (interaction.isChatInputCommand()) {
+        void this.handleCommand(interaction);
+      }
+    });
+
+    client.on('messageCreate', (msg) => {
+      void this.handleDiscordChatMessage(msg);
+    });
+
+    this.client = client;
+    await client.login(this.cfg.token);
+  }
+
+  private async registerSlashCommands(): Promise<void> {
+    const commands = [
+      new SlashCommandBuilder()
+        .setName('status')
+        .setDescription('Live DCS server & Foothold status card')
+        .addStringOption((o) => o.setName('server').setDescription('Server ID (optional)')),
+      new SlashCommandBuilder()
+        .setName('map')
+        .setDescription('Get a direct link to the Live F10 Map (optionally focused on a Foothold zone)')
+        .addStringOption((o) => o.setName('zone').setDescription('Zone name to focus (e.g. Tarinkot)')),
+      new SlashCommandBuilder()
+        .setName('brief')
+        .setDescription('Get UFC/CDU coordinates & defender breakdown for a Foothold zone')
+        .addStringOption((o) => o.setName('zone').setDescription('Zone name').setRequired(true)),
+      new SlashCommandBuilder()
+        .setName('pilots')
+        .setDescription('Show online pilots, airframes, ranks, and unbanked credits'),
+      new SlashCommandBuilder()
+        .setName('leaderboard')
+        .setDescription('Top career DCS pilots from persistent SQLite stats')
+        .addStringOption((o) =>
+          o
+            .setName('metric')
+            .setDescription('Ranking metric')
+            .addChoices(
+              { name: 'Total Kills', value: 'total_kills' },
+              { name: 'Flight Hours', value: 'flight_sec' },
+              { name: 'Air-to-Air Kills', value: 'kills_air' },
+              { name: 'SAM Kills', value: 'kills_sam' },
+              { name: 'Ground Kills', value: 'kills_ground' },
+              { name: 'Landings', value: 'landings' }
+            )
+        ),
+      new SlashCommandBuilder()
+        .setName('stats')
+        .setDescription('Look up career stats for a specific pilot')
+        .addStringOption((o) => o.setName('pilot').setDescription('Pilot callsign or UCID').setRequired(true)),
+      new SlashCommandBuilder()
+        .setName('server')
+        .setDescription('[Admin] Control Windows Server 2025 DCS server instances')
+        .addStringOption((o) =>
+          o
+            .setName('action')
+            .setDescription('Action to run')
+            .setRequired(true)
+            .addChoices(
+              { name: 'Start Server', value: 'start' },
+              { name: 'Stop Server', value: 'stop' },
+              { name: 'Restart Server', value: 'restart' },
+              { name: 'Restart Current Mission', value: 'restart_mission' },
+              { name: 'Run DCS Auto-Updater', value: 'update' }
+            )
+        )
+        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID')),
+      new SlashCommandBuilder()
+        .setName('kick')
+        .setDescription('[Admin] Kick a player from a DCS server')
+        .addStringOption((o) => o.setName('pilot').setDescription('Callsign or UCID').setRequired(true))
+        .addStringOption((o) => o.setName('reason').setDescription('Kick reason')),
+      new SlashCommandBuilder()
+        .setName('ban')
+        .setDescription('[Admin] Ban a player UCID across all servers (permanent or temporary)')
+        .addStringOption((o) => o.setName('target').setDescription('Pilot callsign or UCID').setRequired(true))
+        .addStringOption((o) => o.setName('reason').setDescription('Ban reason').setRequired(true))
+        .addNumberOption((o) => o.setName('duration_hours').setDescription('Temp ban hours (leave blank for permanent)')),
+      new SlashCommandBuilder()
+        .setName('unban')
+        .setDescription('[Admin] Remove a UCID ban')
+        .addStringOption((o) => o.setName('ucid').setDescription('Player UCID').setRequired(true)),
+      new SlashCommandBuilder()
+        .setName('linkme')
+        .setDescription('Link your Discord account to your in-game DCS profile (UCID)'),
+      new SlashCommandBuilder()
+        .setName('watch')
+        .setDescription('[Admin] Manage the player watchlist (alerts Discord when player joins)')
+        .addStringOption((o) =>
+          o
+            .setName('action')
+            .setDescription('Action')
+            .setRequired(true)
+            .addChoices(
+              { name: 'Add to Watchlist', value: 'add' },
+              { name: 'Remove from Watchlist', value: 'remove' },
+              { name: 'List Watchlist', value: 'list' }
+            )
+        )
+        .addStringOption((o) => o.setName('target').setDescription('Pilot callsign or UCID'))
+        .addStringOption((o) => o.setName('note').setDescription('Watch note')),
+      new SlashCommandBuilder()
+        .setName('missions')
+        .setDescription('[Admin] List available .miz missions on a server')
+        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID')),
+      new SlashCommandBuilder()
+        .setName('loadmission')
+        .setDescription('[Admin] Load a .miz mission file on a server')
+        .addStringOption((o) => o.setName('filename').setDescription('.miz filename').setRequired(true))
+        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID')),
+      new SlashCommandBuilder()
+        .setName('backup')
+        .setDescription('[Admin] Run an immediate backup of Foothold saves + SQLite DB'),
+      new SlashCommandBuilder()
+        .setName('say')
+        .setDescription('[Admin] Broadcast a message into DCS in-game chat')
+        .addStringOption((o) => o.setName('message').setDescription('Message text').setRequired(true))
+        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID (optional)')),
+    ].map((c) => c.toJSON());
+
+    const rest = new REST({ version: '10' }).setToken(this.cfg.token);
+    try {
+      if (this.cfg.guildId) {
+        await rest.put(Routes.applicationGuildCommands(this.cfg.clientId, this.cfg.guildId), {
+          body: commands,
+        });
+      } else {
+        await rest.put(Routes.applicationCommands(this.cfg.clientId), { body: commands });
+      }
+      console.log(`[Discord] Registered ${commands.length} slash commands.`);
+    } catch (err) {
+      console.error('[Discord] Slash command registration failed:', err);
+    }
+  }
+
+  private isAdmin(interaction: ChatInputCommandInteraction): boolean {
+    if (!this.cfg.adminRoleId) return true;
+    const member = interaction.member as GuildMember | null;
+    return Boolean(member?.roles?.cache?.has(this.cfg.adminRoleId));
+  }
+
+  private resolveSnapshot(serverIdOpt?: string | null): ServerSnapshot | undefined {
+    const all = this.worldState.getAllSummaries();
+    const targetId = serverIdOpt || all.find((s) => s.online)?.serverId || all[0]?.serverId;
+    return targetId ? this.worldState.getSnapshot(targetId) : undefined;
+  }
+
+  private async handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    const name = interaction.commandName;
+
+    if (name === 'status') {
+      const snap = this.resolveSnapshot(interaction.options.getString('server'));
+      if (!snap) {
+        await interaction.reply({ content: 'No DCS servers connected yet.', ephemeral: true });
+        return;
+      }
+      const embed = buildServerStatusEmbed(snap, this.cfg.publicMapUrl);
+      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setLabel('Open Live F10 Map')
+          .setStyle(ButtonStyle.Link)
+          .setURL(`${this.cfg.publicMapUrl}/?server=${encodeURIComponent(snap.summary.serverId)}`)
+      );
+      await interaction.reply({ embeds: [embed], components: [row] });
+      return;
+    }
+
+    if (name === 'map') {
+      const zone = interaction.options.getString('zone');
+      const snap = this.resolveSnapshot();
+      const params = new URLSearchParams();
+      if (snap) params.set('server', snap.summary.serverId);
+      if (zone) params.set('zone', zone);
+      const url = `${this.cfg.publicMapUrl}/${params.toString() ? `?${params.toString()}` : ''}`;
+      await interaction.reply({
+        content: zone ? `🗺️ **Live F10 Map → ${zone}**: ${url}` : `🗺️ **Live F10 Map**: ${url}`,
+      });
+      return;
+    }
+
+    if (name === 'brief') {
+      const q = interaction.options.getString('zone', true).toLowerCase();
+      for (const s of this.worldState.getAllSummaries()) {
+        const snap = this.worldState.getSnapshot(s.serverId);
+        const zone = snap?.foothold?.zones.find((z) => z.name.toLowerCase().includes(q));
+        if (zone && snap) {
+          const embed = buildZoneBriefEmbed(zone, snap.summary.serverName);
+          const url = `${this.cfg.publicMapUrl}/?server=${encodeURIComponent(s.serverId)}&zone=${encodeURIComponent(zone.name)}`;
+          const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder().setLabel(`View ${zone.name} on Map`).setStyle(ButtonStyle.Link).setURL(url)
+          );
+          await interaction.reply({ embeds: [embed], components: [row] });
+          return;
+        }
+      }
+      await interaction.reply({ content: `No Foothold zone matching "${q}" found.`, ephemeral: true });
+      return;
+    }
+
+    if (name === 'pilots') {
+      const lines: string[] = [];
+      for (const s of this.worldState.getAllSummaries()) {
+        const snap = this.worldState.getSnapshot(s.serverId);
+        if (!snap) continue;
+        lines.push(`**${s.serverName}** (${snap.players.length} online)`);
+        if (snap.players.length === 0) {
+          lines.push('  *None*');
+        } else {
+          for (const p of snap.players) {
+            const contrib = snap.foothold?.playerContributions[p.name];
+            const extra = [
+              contrib?.rank && `[${contrib.rank}]`,
+              contrib && contrib.credits > 0 && `+${contrib.credits} cr unbanked`,
+            ]
+              .filter(Boolean)
+              .join(' ');
+            lines.push(`• **${p.name}** (${p.slot || p.coalition}) ${extra}`);
+          }
+        }
+      }
+      await interaction.reply({ content: lines.join('\n') || 'No servers online.' });
+      return;
+    }
+
+    if (name === 'leaderboard') {
+      const metric = (interaction.options.getString('metric') || 'total_kills') as LeaderboardMetric;
+      const top = this.db.getLeaderboard(metric, 10);
+      const text =
+        top.length === 0
+          ? 'No pilot stats recorded yet.'
+          : top
+              .map(
+                (p, i) =>
+                  `**${i + 1}. ${p.lastName}** ${p.footholdRank ? `*(${p.footholdRank})* ` : ''}— Kills: **${p.totalKills}** (A/A ${p.killsAir} · SAM ${p.killsSam} · Gnd ${p.killsGround}) · **${(p.flightSec / 3600).toFixed(1)}h**`
+              )
+              .join('\n');
+      const embed = new EmbedBuilder()
+        .setTitle(`🏆 DCS Pilot Leaderboard (${metric.replace('_', ' ').toUpperCase()})`)
+        .setColor(0xfbbf24)
+        .setDescription(text);
+      await interaction.reply({ embeds: [embed] });
+      return;
+    }
+
+    if (name === 'stats') {
+      const q = interaction.options.getString('pilot', true);
+      const p = this.db.findPilot(q);
+      if (!p) {
+        await interaction.reply({ content: `No stats found for "${q}".`, ephemeral: true });
+        return;
+      }
+      const kd = p.deaths > 0 ? (p.totalKills / p.deaths).toFixed(2) : String(p.totalKills);
+      const embed = new EmbedBuilder()
+        .setTitle(`✈️ Pilot Profile: ${p.lastName}`)
+        .setColor(0x38bdf8)
+        .addFields(
+          { name: 'Rank', value: p.footholdRank || 'Pilot', inline: true },
+          { name: 'Flight Hours', value: `${(p.flightSec / 3600).toFixed(1)} hrs`, inline: true },
+          { name: 'K/D Ratio', value: kd, inline: true },
+          {
+            name: 'Kills Breakdown',
+            value: `Air: **${p.killsAir}** · SAM: **${p.killsSam}** · Ground: **${p.killsGround}** · Ship: **${p.killsShip}**`,
+            inline: false,
+          },
+          {
+            name: 'Sorties',
+            value: `Takeoffs: ${p.takeoffs} · Landings: ${p.landings} · Ejects: ${p.ejections} · Deaths: ${p.deaths}`,
+            inline: false,
+          }
+        );
+      await interaction.reply({ embeds: [embed] });
+      return;
+    }
+
+    if (name === 'linkme') {
+      const code = this.moderation.createLinkCode(interaction.user.id, interaction.user.username);
+      await interaction.reply({
+        ephemeral: true,
+        content: `🔗 Your one-time DCS link code is **\`${code}\`** (expires in 10 minutes).\nJoin any server and type **\`-linkme ${code}\`** in DCS chat (it is hidden from other players).`,
+      });
+      return;
+    }
+
+    // Admin commands
+    if (!this.isAdmin(interaction)) {
+      await interaction.reply({ content: '⛔ You need the DCS Admin role for this command.', ephemeral: true });
+      return;
+    }
+
+    if (name === 'server') {
+      const action = interaction.options.getString('action', true);
+      const serverId =
+        interaction.options.getString('server_id') || this.serverManager.listStatuses()[0]?.serverId;
+
+      if (action === 'update') {
+        const res = await this.serverManager.runDcsUpdater();
+        await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
+        return;
+      }
+      if (!serverId) {
+        await interaction.reply({ content: 'No managed servers configured.', ephemeral: true });
+        return;
+      }
+      if (action === 'restart_mission') {
+        const res = this.commandBridge.sendCommand(serverId, { action: 'restart_mission' });
+        await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
+        return;
+      }
+      const res =
+        action === 'start'
+          ? await this.serverManager.startServer(serverId)
+          : action === 'stop'
+            ? await this.serverManager.stopServer(serverId)
+            : await this.serverManager.restartServer(serverId);
+      await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
+      return;
+    }
+
+    if (name === 'kick') {
+      const pilot = interaction.options.getString('pilot', true);
+      const reason = interaction.options.getString('reason') || 'Kicked via Discord';
+      this.commandBridge.broadcastToAll({ action: 'kick', target: pilot, reason });
+      await interaction.reply({ content: `👢 Dispatched kick for **${pilot}** (${reason}).` });
+      return;
+    }
+
+    if (name === 'ban') {
+      const target = interaction.options.getString('target', true);
+      const reason = interaction.options.getString('reason', true);
+      const durationHours = interaction.options.getNumber('duration_hours');
+      const pilot = this.db.findPilot(target);
+      const ucid = pilot?.ucid ?? target;
+      const pName = pilot?.lastName ?? target;
+      this.db.addBan(ucid, pName, reason, interaction.user.username, durationHours);
+      this.commandBridge.broadcastToAll({ action: 'ban_ucid', ucid, reason });
+      const durLabel = durationHours ? ` for **${durationHours}h**` : ' **permanently**';
+      await interaction.reply({ content: `🔨 Banned **${pName}** (\`${ucid}\`)${durLabel}: ${reason}` });
+      return;
+    }
+
+    if (name === 'unban') {
+      const ucid = interaction.options.getString('ucid', true);
+      const removed = this.db.removeBan(ucid);
+      this.commandBridge.broadcastToAll({ action: 'unban_ucid', ucid });
+      await interaction.reply({
+        content: removed ? `✅ Unbanned \`${ucid}\`.` : `No ban found for \`${ucid}\`.`,
+      });
+      return;
+    }
+
+    if (name === 'watch') {
+      const action = interaction.options.getString('action', true);
+      if (action === 'list') {
+        const list = this.db.listWatchlist();
+        const text =
+          list.length === 0
+            ? 'Watchlist is empty.'
+            : list.map((w) => `• **${w.playerName || w.ucid}** (\`${w.ucid}\`) — ${w.note || 'No note'}`).join('\n');
+        await interaction.reply({ content: `👁️ **Player Watchlist (${list.length})**\n${text}`, ephemeral: true });
+        return;
+      }
+      const target = interaction.options.getString('target') || '';
+      const pilot = this.db.findPilot(target);
+      const ucid = pilot?.ucid ?? target;
+      if (!ucid) {
+        await interaction.reply({ content: 'Specify a pilot callsign or UCID.', ephemeral: true });
+        return;
+      }
+      if (action === 'add') {
+        const note = interaction.options.getString('note') || 'Flagged via Discord';
+        this.db.addWatch(ucid, pilot?.lastName ?? target, note, interaction.user.username);
+        await interaction.reply({ content: `👁️ Added **${pilot?.lastName ?? target}** (\`${ucid}\`) to Watchlist.` });
+      } else {
+        const removed = this.db.removeWatch(ucid);
+        await interaction.reply({ content: removed ? `✅ Removed \`${ucid}\` from Watchlist.` : `Not found on Watchlist.` });
+      }
+      return;
+    }
+
+    if (name === 'missions') {
+      const serverId =
+        interaction.options.getString('server_id') || this.serverManager.listStatuses()[0]?.serverId;
+      if (!serverId) {
+        await interaction.reply({ content: 'No managed servers configured.', ephemeral: true });
+        return;
+      }
+      const files = this.missionManager.listMissions(serverId);
+      const text =
+        files.length === 0
+          ? 'No .miz files found.'
+          : files.map((f) => `• \`${f.name}\` (${(f.sizeBytes / 1024).toFixed(0)} KB)`).join('\n');
+      await interaction.reply({ content: `📁 **Missions on ${serverId}**\n${text}` });
+      return;
+    }
+
+    if (name === 'loadmission') {
+      const filename = interaction.options.getString('filename', true);
+      const serverId =
+        interaction.options.getString('server_id') || this.serverManager.listStatuses()[0]?.serverId;
+      if (!serverId) {
+        await interaction.reply({ content: 'No managed servers configured.', ephemeral: true });
+        return;
+      }
+      const match = this.missionManager
+        .listMissions(serverId)
+        .find((m) => m.name.toLowerCase() === filename.toLowerCase() || m.name.toLowerCase().includes(filename.toLowerCase()));
+      if (!match) {
+        await interaction.reply({ content: `Mission \`${filename}\` not found on ${serverId}.`, ephemeral: true });
+        return;
+      }
+      const res = this.commandBridge.sendCommand(serverId, { action: 'load_mission', missionPath: match.fullPath });
+      await interaction.reply({ content: `${res.ok ? '✅' : '❌'} Loading \`${match.name}\` on **${serverId}**` });
+      return;
+    }
+
+    if (name === 'backup') {
+      await interaction.deferReply();
+      const rec = await this.backupManager.createBackup();
+      await interaction.editReply({
+        content: `💾 Backup created: \`${rec.filename}\` (${(rec.sizeBytes / 1024).toFixed(1)} KB) — ${rec.itemsIncluded.join(', ')}`,
+      });
+      return;
+    }
+
+    if (name === 'say') {
+      const message = interaction.options.getString('message', true);
+      const serverId =
+        interaction.options.getString('server_id') || this.worldState.getAllSummaries()[0]?.serverId;
+      if (!serverId) {
+        await interaction.reply({ content: 'No active servers.', ephemeral: true });
+        return;
+      }
+      const formatted = `[Discord] ${interaction.user.username}: ${message}`;
+      this.commandBridge.sendCommand(serverId, { action: 'broadcast', message: formatted, duration: 15 });
+      this.db.addChatMessage({
+        serverId,
+        source: 'discord',
+        author: interaction.user.username,
+        coalition: 'blue',
+        message,
+      });
+      await interaction.reply({ content: `📢 Sent to **${serverId}**: ${message}` });
+    }
+  }
+
+  private async handleDiscordChatMessage(msg: Message): Promise<void> {
+    if (msg.author.bot || !this.cfg.chatChannelId || msg.channelId !== this.cfg.chatChannelId) return;
+    if (!msg.content.trim()) return;
+    const targetServer = this.worldState.getAllSummaries()[0]?.serverId;
+    if (!targetServer) return;
+
+    const text = `[Discord] ${msg.author.displayName || msg.author.username}: ${msg.content.trim()}`;
+    this.commandBridge.sendCommand(targetServer, { action: 'send_chat', message: text });
+    this.db.addChatMessage({
+      serverId: targetServer,
+      source: 'discord',
+      author: msg.author.displayName || msg.author.username,
+      coalition: 'blue',
+      message: msg.content.trim(),
+    });
+  }
+
+  public async forwardDcsChatToDiscord(chat: ChatMessage): Promise<void> {
+    if (!this.ready || !this.client || !this.cfg.chatChannelId) return;
+    if (chat.source !== 'dcs') return;
+    try {
+      const ch = await this.client.channels.fetch(this.cfg.chatChannelId);
+      if (ch?.isTextBased()) {
+        const srv = this.worldState.getSummary(chat.serverId)?.serverName ?? chat.serverId;
+        await (ch as TextChannel).send(`**[${srv}]** \`${chat.author}\`: ${chat.message}`);
+      }
+    } catch {
+      // ignore Discord channel send failures
+    }
+  }
+
+  public async sendAlert(title: string, detail: string, color = 0xf59e0b): Promise<void> {
+    if (!this.ready || !this.client || !this.cfg.alertsChannelId) return;
+    try {
+      const ch = await this.client.channels.fetch(this.cfg.alertsChannelId);
+      if (ch?.isTextBased()) {
+        const embed = new EmbedBuilder().setTitle(title).setDescription(detail).setColor(color).setTimestamp(new Date());
+        await (ch as TextChannel).send({ embeds: [embed] });
+      }
+    } catch {
+      // ignore Discord alert failures
+    }
+  }
+
+  public async notifyZoneFlip(serverName: string, zoneName: string, fromSide: Coalition, toSide: Coalition): Promise<void> {
+    const color = toSide === 'blue' ? 0x38bdf8 : toSide === 'red' ? 0xf87171 : 0xfbbf24;
+    const title =
+      toSide === 'neutral'
+        ? `⚡ ${zoneName} is now NEUTRAL!`
+        : `🚩 ${zoneName} captured by ${toSide.toUpperCase()}!`;
+    const detail =
+      toSide === 'neutral'
+        ? `**${serverName}** — All defenders cleared (was ${fromSide.toUpperCase()}). Drop a supply crate to capture!`
+        : `**${serverName}** — Zone flipped from ${fromSide.toUpperCase()} to ${toSide.toUpperCase()}.`;
+    await this.sendAlert(title, detail, color);
+  }
+
+  private async updateStatusBoard(): Promise<void> {
+    if (!this.ready || !this.client || !this.cfg.statusChannelId) return;
+    try {
+      const ch = await this.client.channels.fetch(this.cfg.statusChannelId);
+      if (!ch?.isTextBased()) return;
+      const textCh = ch as TextChannel;
+
+      for (const summary of this.worldState.getAllSummaries()) {
+        const snap = this.worldState.getSnapshot(summary.serverId);
+        if (!snap) continue;
+        const embed = buildServerStatusEmbed(snap, this.cfg.publicMapUrl);
+        const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setLabel('Open Live F10 Map')
+            .setStyle(ButtonStyle.Link)
+            .setURL(`${this.cfg.publicMapUrl}/?server=${encodeURIComponent(summary.serverId)}`)
+        );
+
+        const existingId = this.statusMessageIds.get(summary.serverId);
+        if (existingId) {
+          try {
+            const msg = await textCh.messages.fetch(existingId);
+            await msg.edit({ embeds: [embed], components: [row] });
+            continue;
+          } catch {
+            this.statusMessageIds.delete(summary.serverId);
+          }
+        }
+        const sent = await textCh.send({ embeds: [embed], components: [row] });
+        this.statusMessageIds.set(summary.serverId, sent.id);
+      }
+    } catch {
+      // ignore transient Discord API errors
+    }
+  }
+
+  public close(): void {
+    if (this.statusTimer) clearInterval(this.statusTimer);
+    this.client?.destroy();
+  }
+}

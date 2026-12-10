@@ -1,0 +1,1020 @@
+import {
+  AirbaseState,
+  ChatMessage,
+  Coalition,
+  CtldCrate,
+  FootholdAlert,
+  FootholdConnection,
+  FootholdCsar,
+  FootholdJtac,
+  FootholdSideMission,
+  FootholdState,
+  FootholdZone,
+  LatLon,
+  MapMark,
+  MissionEvent,
+  MissionEventKind,
+  PlayerContribution,
+  PlayerInfo,
+  ServerDelta,
+  ServerSnapshot,
+  ServerSummary,
+  SupportAsset,
+  UdpBasePacket,
+  UnitCategory,
+  UnitState,
+  WeaponState,
+  WeatherInfo,
+} from './types.js';
+
+interface BatchBuffer {
+  batchId: number;
+  total: number;
+  received: Set<number>;
+  items: unknown[];
+  createdAt: number;
+}
+
+interface RawFootholdZone {
+  name: string;
+  lat: number;
+  lon: number;
+  altM: number;
+  radiusM: number;
+  side: Coalition;
+  level: number;
+  maxLevel: number;
+  active: boolean;
+  criticalAlive: number;
+  criticalTotal: number;
+  flavorText?: string;
+}
+
+interface InternalFoothold {
+  active: boolean;
+  blueCredits: number;
+  redCredits: number;
+  zones: Map<string, RawFootholdZone>;
+  connections: FootholdConnection[];
+  playerContributions: Record<string, PlayerContribution>;
+  jtacs: FootholdJtac[];
+  csars: FootholdCsar[];
+  sideMissions: FootholdSideMission[];
+  ctldCrates: CtldCrate[];
+  supportHints: Record<string, { tacan?: string; freq?: string; icls?: string }>;
+}
+
+interface InternalServerState {
+  serverId: string;
+  serverName: string;
+  online: boolean;
+  simulated: boolean;
+  theatre: string;
+  missionName: string;
+  missionTime: number;
+  startTime: number;
+  lastSeen: number;
+  simFps?: number;
+  weather?: WeatherInfo;
+  blueBullseye?: LatLon;
+  redBullseye?: LatLon;
+  players: PlayerInfo[];
+  units: Map<string, UnitState>;
+  weapons: Map<string, WeaponState>;
+  airbases: Map<string, AirbaseState>;
+  marks: Map<string, MapMark>;
+  events: MissionEvent[];
+  trails: Map<string, Array<[number, number]>>;
+  batches: Map<string, BatchBuffer>;
+  foothold?: InternalFoothold;
+  // Stationary tracker for convoy stall watchdog: unitId -> timestamp ms first observed stationary
+  stationarySince: Map<string, number>;
+  // Dirty buffers for next WebSocket delta flush
+  dirtyUnits: Set<string>;
+  removedUnits: Set<string>;
+  pendingEvents: MissionEvent[];
+  pendingTrailAppends: Map<string, [number, number]>;
+  airbasesDirty: boolean;
+  marksDirty: boolean;
+  playersDirty: boolean;
+  weaponsDirty: boolean;
+  footholdDirty: boolean;
+  lastFootholdBroadcast: number;
+}
+
+const MAX_EVENTS = 150;
+const MAX_TRAIL_POINTS = 75;
+const SERVER_OFFLINE_MS = 18_000;
+const STALE_AIR_MS = 12_000;
+const STALE_GROUND_MS = 30_000;
+const STALE_WEAPON_MS = 5_000;
+const STALL_CONVOY_MS = 90_000; // 90s stationary for a named convoy/supply ground unit triggers watchdog
+
+const SAM_PATTERN = /S-300|40B6|5P85|Patriot|S-200|SNR_75|S_75|SA-11|Buk|9A310|Hawk|NASAMS|Kub|1S91|2P25|S-125|5p73|Tor|9A331|Osa|9A33|2S6|Tunguska|Roland|Rapier|Strela|Gepard|Shilka|ZSU-23|Igla|Stinger/i;
+const INFANTRY_PATTERN = /Soldier|Infantry|Paratrooper|MANPADS|Insurgent|RPG/i;
+const TANKER_PATTERN = /KC-135|KC130|IL-78|S-3B Tanker|Tanker/i;
+const AWACS_PATTERN = /E-3A|E-2C|E-2D|A-50|KJ-2000|AWACS/i;
+const CARRIER_PATTERN = /CVN_|Stennis|LHA_Tarawa|KUZNECOW|Forrestal/i;
+const CONVOY_NAME_PATTERN = /convoy|supply|logi|truck|ural|kamaz|m-818/i;
+
+function normalizeCoalition(c: unknown): Coalition {
+  if (c === 'blue' || c === 2) return 'blue';
+  if (c === 'red' || c === 1) return 'red';
+  return 'neutral';
+}
+
+function normalizeUnitCategory(cat: unknown): UnitCategory {
+  if (cat === 'plane' || cat === 'heli' || cat === 'ground' || cat === 'ship') return cat;
+  return 'ground';
+}
+
+function isAirCategory(cat: UnitCategory): boolean {
+  return cat === 'plane' || cat === 'heli';
+}
+
+function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6_371_000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export interface WorldStateHooks {
+  onChat?: (msg: Omit<ChatMessage, 'id'> & { ucid?: string; isCommand?: boolean }) => void;
+  onMissionEvent?: (
+    serverId: string,
+    serverName: string,
+    ev: MissionEvent,
+    ucidLookup: (name: string) => string | undefined
+  ) => void;
+  onPlayersHeartbeat?: (
+    serverId: string,
+    players: PlayerInfo[],
+    ranks: Record<string, string>,
+    deltaSec: number
+  ) => void;
+  onZoneFlipped?: (serverId: string, serverName: string, zoneName: string, fromSide: Coalition, toSide: Coalition) => void;
+}
+
+export class WorldStateManager {
+  private servers = new Map<string, InternalServerState>();
+  private eventCounter = 0;
+  private hooks: WorldStateHooks = {};
+  private lastPlayerTrackAt = new Map<string, number>();
+
+  public setHooks(hooks: WorldStateHooks): void {
+    this.hooks = hooks;
+  }
+
+  private getOrCreate(serverId: string, serverName?: string, simulated = false): InternalServerState {
+    let s = this.servers.get(serverId);
+    if (!s) {
+      s = {
+        serverId,
+        serverName: serverName || serverId,
+        online: true,
+        simulated,
+        theatre: 'Caucasus',
+        missionName: 'Connecting...',
+        missionTime: 0,
+        startTime: 0,
+        lastSeen: Date.now(),
+        players: [],
+        units: new Map(),
+        weapons: new Map(),
+        airbases: new Map(),
+        marks: new Map(),
+        events: [],
+        trails: new Map(),
+        batches: new Map(),
+        stationarySince: new Map(),
+        dirtyUnits: new Set(),
+        removedUnits: new Set(),
+        pendingEvents: [],
+        pendingTrailAppends: new Map(),
+        airbasesDirty: false,
+        marksDirty: false,
+        playersDirty: false,
+        weaponsDirty: false,
+        footholdDirty: false,
+        lastFootholdBroadcast: 0,
+      };
+      this.servers.set(serverId, s);
+    }
+    if (serverName) s.serverName = serverName;
+    if (simulated) s.simulated = true;
+    return s;
+  }
+
+  private ensureFoothold(s: InternalServerState): InternalFoothold {
+    if (!s.foothold) {
+      s.foothold = {
+        active: true,
+        blueCredits: 0,
+        redCredits: 0,
+        zones: new Map(),
+        connections: [],
+        playerContributions: {},
+        jtacs: [],
+        csars: [],
+        sideMissions: [],
+        ctldCrates: [],
+        supportHints: {},
+      };
+    }
+    return s.foothold;
+  }
+
+  public ingestPacket(pkt: UdpBasePacket, simulated = false): void {
+    if (!pkt || typeof pkt.serverId !== 'string' || !pkt.serverId) return;
+    const now = Date.now();
+    const s = this.getOrCreate(pkt.serverId, pkt.serverName, simulated);
+    s.lastSeen = now;
+    s.online = pkt.type !== 'server_offline';
+
+    switch (pkt.type) {
+      case 'server_offline': {
+        s.online = false;
+        s.weapons.clear();
+        s.weaponsDirty = true;
+        return;
+      }
+
+      case 'mission_reset': {
+        if (pkt.missionName) s.missionName = pkt.missionName;
+        for (const id of s.units.keys()) s.removedUnits.add(id);
+        s.units.clear();
+        s.weapons.clear();
+        s.airbases.clear();
+        s.marks.clear();
+        s.trails.clear();
+        s.batches.clear();
+        s.stationarySince.clear();
+        s.foothold = undefined;
+        s.dirtyUnits.clear();
+        s.pendingTrailAppends.clear();
+        s.airbasesDirty = true;
+        s.marksDirty = true;
+        s.weaponsDirty = true;
+        s.footholdDirty = true;
+        return;
+      }
+
+      case 'meta': {
+        if (pkt.serverName) s.serverName = pkt.serverName;
+        if (pkt.missionName) s.missionName = pkt.missionName;
+        if (pkt.theatre) s.theatre = pkt.theatre;
+        if (typeof pkt.missionTime === 'number') s.missionTime = pkt.missionTime;
+        if (typeof pkt.startTime === 'number') s.startTime = pkt.startTime;
+        if (typeof pkt.simFps === 'number' && Number.isFinite(pkt.simFps)) s.simFps = pkt.simFps;
+        if (pkt.weather) s.weather = pkt.weather;
+        if (pkt.blueBullseye) s.blueBullseye = pkt.blueBullseye;
+        if (pkt.redBullseye) s.redBullseye = pkt.redBullseye;
+        if (Array.isArray(pkt.players)) {
+          s.players = pkt.players;
+          s.playersDirty = true;
+          const prevTrack = this.lastPlayerTrackAt.get(s.serverId);
+          const deltaSec = prevTrack ? Math.min(10, Math.max(0, (now - prevTrack) / 1000)) : 0;
+          this.lastPlayerTrackAt.set(s.serverId, now);
+          if (this.hooks.onPlayersHeartbeat && s.players.length > 0) {
+            const ranks: Record<string, string> = {};
+            if (s.foothold) {
+              for (const [pn, c] of Object.entries(s.foothold.playerContributions)) {
+                if (c.rank) ranks[pn] = c.rank;
+              }
+            }
+            this.hooks.onPlayersHeartbeat(s.serverId, s.players, ranks, deltaSec);
+          }
+        }
+        return;
+      }
+
+      case 'chat': {
+        if (pkt.message && this.hooks.onChat) {
+          this.hooks.onChat({
+            ts: now,
+            serverId: s.serverId,
+            source: 'dcs',
+            author: pkt.author || 'Pilot',
+            ucid: pkt.ucid ? String(pkt.ucid) : undefined,
+            isCommand: Boolean(pkt.isCommand),
+            coalition: normalizeCoalition(pkt.coalition),
+            message: String(pkt.message),
+          });
+        }
+        return;
+      }
+
+      case 'foothold_meta': {
+        const fh = this.ensureFoothold(s);
+        fh.active = true;
+        if (typeof pkt.blueCredits === 'number') fh.blueCredits = pkt.blueCredits;
+        if (typeof pkt.redCredits === 'number') fh.redCredits = pkt.redCredits;
+        if (Array.isArray(pkt.connections)) fh.connections = pkt.connections;
+        if (pkt.playerContributions && typeof pkt.playerContributions === 'object') {
+          fh.playerContributions = pkt.playerContributions;
+        }
+        if (Array.isArray(pkt.jtacs)) fh.jtacs = pkt.jtacs;
+        if (Array.isArray(pkt.csars)) fh.csars = pkt.csars;
+        if (Array.isArray(pkt.sideMissions)) fh.sideMissions = pkt.sideMissions;
+        if (Array.isArray(pkt.ctldCrates)) fh.ctldCrates = pkt.ctldCrates;
+        if (pkt.supportHints && typeof pkt.supportHints === 'object') {
+          fh.supportHints = pkt.supportHints;
+        }
+        s.footholdDirty = true;
+        return;
+      }
+
+      case 'foothold_zones': {
+        const items = this.collectBatch(s, 'foothold_zones', pkt);
+        if (items !== null) {
+          this.applyFootholdZones(s, items);
+        }
+        return;
+      }
+
+      case 'units': {
+        const scope = pkt.scope === 'ground' ? 'ground' : 'air';
+        const items = this.collectBatch(s, `units:${scope}`, pkt);
+        if (items !== null) {
+          this.applyUnits(s, scope, items, now);
+        }
+        return;
+      }
+
+      case 'weapons': {
+        const items = this.collectBatch(s, 'weapons', pkt);
+        if (items !== null) {
+          this.applyWeapons(s, items, now);
+        }
+        return;
+      }
+
+      case 'airbases': {
+        const items = this.collectBatch(s, 'airbases', pkt);
+        if (items !== null) {
+          this.applyAirbases(s, items);
+        }
+        return;
+      }
+
+      case 'marks': {
+        const items = this.collectBatch(s, 'marks', pkt);
+        if (items !== null) {
+          this.applyMarks(s, items);
+        }
+        return;
+      }
+
+      case 'events': {
+        const items = Array.isArray(pkt.items) ? pkt.items : [];
+        this.applyEvents(s, items, now);
+        return;
+      }
+    }
+  }
+
+  private collectBatch(s: InternalServerState, key: string, pkt: UdpBasePacket): unknown[] | null {
+    const items = Array.isArray(pkt.items) ? pkt.items : [];
+    const total = pkt.batchTotal ?? 1;
+    const index = pkt.batchIndex ?? 1;
+    const batchId = pkt.batchId ?? pkt.seq;
+
+    if (total <= 1) return items;
+
+    let buf = s.batches.get(key);
+    if (!buf || buf.batchId !== batchId) {
+      buf = {
+        batchId,
+        total,
+        received: new Set(),
+        items: [],
+        createdAt: Date.now(),
+      };
+      s.batches.set(key, buf);
+    }
+
+    if (!buf.received.has(index)) {
+      buf.received.add(index);
+      buf.items.push(...items);
+    }
+
+    if (buf.received.size >= buf.total) {
+      s.batches.delete(key);
+      return buf.items;
+    }
+    return null;
+  }
+
+  private applyFootholdZones(s: InternalServerState, rawItems: unknown[]): void {
+    const fh = this.ensureFoothold(s);
+    const prevSides = new Map<string, Coalition>();
+    for (const [k, z] of fh.zones.entries()) prevSides.set(k, z.side);
+
+    fh.zones.clear();
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const name = String(r.name ?? '');
+      const lat = Number(r.lat);
+      const lon = Number(r.lon);
+      if (!name || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      const newSide = normalizeCoalition(r.side);
+      const prevSide = prevSides.get(name);
+      if (prevSide && prevSide !== newSide && this.hooks.onZoneFlipped) {
+        this.hooks.onZoneFlipped(s.serverId, s.serverName, name, prevSide, newSide);
+      }
+      fh.zones.set(name, {
+        name,
+        lat,
+        lon,
+        altM: Number(r.altM) || 0,
+        radiusM: Math.max(500, Number(r.radiusM) || 2500),
+        side: newSide,
+        level: Number(r.level) || 0,
+        maxLevel: Math.max(1, Number(r.maxLevel) || 3),
+        active: r.active !== false,
+        criticalAlive: Number(r.criticalAlive) || 0,
+        criticalTotal: Number(r.criticalTotal) || 0,
+        flavorText: r.flavorText ? String(r.flavorText) : undefined,
+      });
+    }
+    s.footholdDirty = true;
+  }
+
+  private applyUnits(s: InternalServerState, scope: 'air' | 'ground', rawItems: unknown[], now: number): void {
+    const seenIds = new Set<string>();
+
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const id = String(r.id ?? '');
+      if (!id) continue;
+
+      const lat = Number(r.lat);
+      const lon = Number(r.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
+      const cat = normalizeUnitCategory(r.cat);
+      const unit: UnitState = {
+        id,
+        name: String(r.name ?? id),
+        group: String(r.group ?? ''),
+        type: String(r.type ?? 'Unknown'),
+        player: String(r.player ?? ''),
+        coalition: normalizeCoalition(r.coalition),
+        cat,
+        lat,
+        lon,
+        alt: Number(r.alt) || 0,
+        hdg: ((Number(r.hdg) || 0) % 360 + 360) % 360,
+        spd: Number(r.spd) || 0,
+        vs: Number(r.vs) || 0,
+        fuel: typeof r.fuel === 'number' ? r.fuel : -1,
+        life: typeof r.life === 'number' ? r.life : 1,
+        radar: Boolean(r.radar),
+        updatedAt: now,
+      };
+
+      seenIds.add(id);
+      s.units.set(id, unit);
+      s.dirtyUnits.add(id);
+      s.removedUnits.delete(id);
+
+      // Track stalled ground convoys for Foothold watchdog
+      if (cat === 'ground' && CONVOY_NAME_PATTERN.test(`${unit.name} ${unit.group} ${unit.type}`)) {
+        if (unit.spd < 0.5) {
+          if (!s.stationarySince.has(id)) {
+            s.stationarySince.set(id, now);
+          }
+        } else {
+          s.stationarySince.delete(id);
+        }
+      }
+
+      // Append trail point for flying air units
+      if (isAirCategory(cat) && unit.spd > 8) {
+        let trail = s.trails.get(id);
+        if (!trail) {
+          trail = [];
+          s.trails.set(id, trail);
+        }
+        const last = trail[trail.length - 1];
+        const movedEnough =
+          !last || Math.abs(last[0] - lon) > 0.0012 || Math.abs(last[1] - lat) > 0.0012;
+        if (movedEnough) {
+          const pt: [number, number] = [lon, lat];
+          trail.push(pt);
+          if (trail.length > MAX_TRAIL_POINTS) {
+            trail.shift();
+          }
+          s.pendingTrailAppends.set(id, pt);
+        }
+      }
+    }
+
+    // Remove units in this scope that were not present in the completed batch
+    for (const [id, existing] of s.units.entries()) {
+      const inScope = scope === 'air' ? isAirCategory(existing.cat) : !isAirCategory(existing.cat);
+      if (inScope && !seenIds.has(id)) {
+        s.units.delete(id);
+        s.trails.delete(id);
+        s.stationarySince.delete(id);
+        s.dirtyUnits.delete(id);
+        s.removedUnits.add(id);
+      }
+    }
+  }
+
+  private applyWeapons(s: InternalServerState, rawItems: unknown[], now: number): void {
+    s.weapons.clear();
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const id = String(r.id ?? '');
+      const lat = Number(r.lat);
+      const lon = Number(r.lon);
+      if (!id || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      s.weapons.set(id, {
+        id,
+        type: String(r.type ?? 'Weapon'),
+        coalition: normalizeCoalition(r.coalition),
+        launcher: String(r.launcher ?? ''),
+        lat,
+        lon,
+        alt: Number(r.alt) || 0,
+        hdg: ((Number(r.hdg) || 0) % 360 + 360) % 360,
+        spd: Number(r.spd) || 0,
+        updatedAt: now,
+      });
+    }
+    s.weaponsDirty = true;
+  }
+
+  private applyAirbases(s: InternalServerState, rawItems: unknown[]): void {
+    s.airbases.clear();
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const id = String(r.id ?? r.name ?? '');
+      const lat = Number(r.lat);
+      const lon = Number(r.lon);
+      if (!id || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      const cat = r.cat === 'helipad' || r.cat === 'ship' ? r.cat : 'airdrome';
+      s.airbases.set(id, {
+        id,
+        name: String(r.name ?? id),
+        coalition: normalizeCoalition(r.coalition),
+        cat,
+        lat,
+        lon,
+        alt: Number(r.alt) || 0,
+      });
+    }
+    s.airbasesDirty = true;
+  }
+
+  private applyMarks(s: InternalServerState, rawItems: unknown[]): void {
+    s.marks.clear();
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const id = String(r.id ?? '');
+      const lat = Number(r.lat);
+      const lon = Number(r.lon);
+      if (!id || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      s.marks.set(id, {
+        id,
+        coalition: normalizeCoalition(r.coalition),
+        author: String(r.author ?? ''),
+        text: String(r.text ?? ''),
+        lat,
+        lon,
+      });
+    }
+    s.marksDirty = true;
+  }
+
+  private applyEvents(s: InternalServerState, rawItems: unknown[], now: number): void {
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const kind = String(r.kind ?? '') as MissionEventKind;
+      if (!kind) continue;
+
+      this.eventCounter += 1;
+      const ev: MissionEvent = {
+        id: `${s.serverId}-${this.eventCounter}`,
+        t: Number(r.t) || s.missionTime,
+        receivedAt: now,
+        kind,
+        actor: String(r.actor ?? ''),
+        actorType: r.actorType ? String(r.actorType) : undefined,
+        actorCoalition: normalizeCoalition(r.actorCoalition),
+        target: r.target ? String(r.target) : undefined,
+        targetType: r.targetType ? String(r.targetType) : undefined,
+        targetCoalition: r.targetCoalition ? normalizeCoalition(r.targetCoalition) : undefined,
+        weapon: r.weapon ? String(r.weapon) : undefined,
+        lat: typeof r.lat === 'number' && Number.isFinite(r.lat) ? r.lat : undefined,
+        lon: typeof r.lon === 'number' && Number.isFinite(r.lon) ? r.lon : undefined,
+      };
+
+      s.events.push(ev);
+      if (s.events.length > MAX_EVENTS) {
+        s.events.shift();
+      }
+      s.pendingEvents.push(ev);
+
+      if (this.hooks.onMissionEvent) {
+        this.hooks.onMissionEvent(s.serverId, s.serverName, ev, (playerName) => {
+          const found = s.players.find((p) => p.name.toLowerCase() === playerName.toLowerCase());
+          return found?.ucid;
+        });
+      }
+    }
+  }
+
+  private buildSupportAssets(s: InternalServerState): SupportAsset[] {
+    const hints = s.foothold?.supportHints ?? {};
+    const assets: SupportAsset[] = [];
+
+    for (const u of s.units.values()) {
+      let role: SupportAsset['role'] | null = null;
+      if (u.cat === 'plane' && TANKER_PATTERN.test(`${u.type} ${u.group} ${u.name}`)) {
+        role = 'tanker';
+      } else if (u.cat === 'plane' && AWACS_PATTERN.test(`${u.type} ${u.group} ${u.name}`)) {
+        role = 'awacs';
+      } else if (u.cat === 'ship' && CARRIER_PATTERN.test(`${u.type} ${u.name}`)) {
+        role = 'carrier';
+      }
+      if (!role) continue;
+
+      const hint =
+        hints[u.id] ??
+        hints[u.name] ??
+        hints[u.name.split(' ')[0]?.toLowerCase() ?? ''] ??
+        (role === 'tanker' ? hints.texaco ?? hints.arco ?? hints.shell : undefined) ??
+        {};
+      assets.push({
+        unitId: u.id,
+        name: u.name,
+        role,
+        type: u.type,
+        coalition: u.coalition,
+        tacan: hint.tacan,
+        freq: hint.freq,
+        icls: hint.icls,
+        brc: role === 'carrier' ? Math.round(u.hdg) : undefined,
+        altFt: Math.round(u.alt * 3.28084),
+        lat: u.lat,
+        lon: u.lon,
+      });
+    }
+    return assets;
+  }
+
+  private buildFootholdState(s: InternalServerState, now = Date.now()): FootholdState | undefined {
+    const fh = s.foothold;
+    if (!fh || !fh.active) return undefined;
+
+    // Build adjacency map for frontline detection
+    const adj = new Map<string, Set<string>>();
+    for (const c of fh.connections) {
+      if (!adj.has(c.from)) adj.set(c.from, new Set());
+      if (!adj.has(c.to)) adj.set(c.to, new Set());
+      adj.get(c.from)!.add(c.to);
+      adj.get(c.to)!.add(c.from);
+    }
+
+    const zones: FootholdZone[] = [];
+    const alerts: FootholdAlert[] = [];
+    let blueZones = 0;
+    let redZones = 0;
+    let neutralZones = 0;
+
+    for (const z of fh.zones.values()) {
+      if (z.side === 'blue') blueZones++;
+      else if (z.side === 'red') redZones++;
+      else neutralZones++;
+
+      const neighbors = adj.get(z.name);
+      let isFrontline = false;
+      if (neighbors) {
+        for (const nName of neighbors) {
+          const nz = fh.zones.get(nName);
+          if (nz && nz.side !== z.side) {
+            isFrontline = true;
+            break;
+          }
+        }
+      }
+
+      // Compute defending units inside zone radius
+      const defenders = { total: 0, sam: 0, armor: 0, infantry: 0, air: 0, unitIds: [] as string[] };
+      for (const u of s.units.values()) {
+        if (z.side !== 'neutral' && u.coalition !== z.side) continue;
+        if (u.cat === 'plane') continue; // fast movers aren't zone garrison defenders
+        const dist = distanceMeters(z.lat, z.lon, u.lat, u.lon);
+        if (dist <= Math.max(z.radiusM * 1.15, 2500)) {
+          defenders.total++;
+          defenders.unitIds.push(u.id);
+          if (u.cat === 'heli') defenders.air++;
+          else if (SAM_PATTERN.test(u.type)) defenders.sam++;
+          else if (INFANTRY_PATTERN.test(u.type)) defenders.infantry++;
+          else defenders.armor++;
+        }
+      }
+
+      const needsCapture = z.side === 'neutral';
+      const needsRepair = z.side === 'blue' && z.level < z.maxLevel;
+
+      zones.push({
+        ...z,
+        isFrontline,
+        needsCapture,
+        needsRepair,
+        defenders,
+      });
+
+      // Admin & Pilot Watchdog Alerts
+      if (needsCapture) {
+        alerts.push({
+          id: `capture-${z.name}`,
+          severity: 'warn',
+          kind: 'neutral_capture',
+          title: `${z.name} ready to capture`,
+          detail: 'Zone is NEUTRAL — drop a supply crate / troops to flip Blue.',
+          lat: z.lat,
+          lon: z.lon,
+          zoneName: z.name,
+        });
+      } else if (z.side === 'red' && isFrontline && defenders.total > 0 && defenders.total <= 2) {
+        alerts.push({
+          id: `lone-${z.name}`,
+          severity: 'info',
+          kind: 'lone_defender',
+          title: `${z.name}: only ${defenders.total} defender${defenders.total === 1 ? '' : 's'} left`,
+          detail: 'Frontline Red zone is nearly cleared and ready to neutralize.',
+          lat: z.lat,
+          lon: z.lon,
+          zoneName: z.name,
+        });
+      }
+
+      if (z.criticalTotal > 0 && z.criticalAlive < z.criticalTotal) {
+        alerts.push({
+          id: `crit-${z.name}`,
+          severity: z.side === 'blue' ? 'critical' : 'info',
+          kind: 'critical_damaged',
+          title: `${z.name} infrastructure degraded (${z.criticalAlive}/${z.criticalTotal})`,
+          detail:
+            z.side === 'blue'
+              ? 'Friendly critical asset destroyed — deliver repair crate.'
+              : 'Enemy critical asset hit — zone production degraded.',
+          lat: z.lat,
+          lon: z.lon,
+          zoneName: z.name,
+        });
+      }
+    }
+
+    // CSAR alerts
+    for (const c of fh.csars) {
+      alerts.push({
+        id: `csar-${c.id}`,
+        severity: 'warn',
+        kind: 'csar_active',
+        title: `CSAR: ${c.pilotName}`,
+        detail: `Beacon ${c.freq}${c.zoneName ? ` near ${c.zoneName}` : ''} — awaiting rescue.`,
+        lat: c.lat,
+        lon: c.lon,
+      });
+    }
+
+    // Stalled convoy watchdog
+    for (const [unitId, since] of s.stationarySince.entries()) {
+      const u = s.units.get(unitId);
+      if (!u) continue;
+      const stuckSec = Math.floor((now - since) / 1000);
+      if (now - since >= STALL_CONVOY_MS || (s.simulated && stuckSec >= 1)) {
+        alerts.push({
+          id: `stall-${unitId}`,
+          severity: 'warn',
+          kind: 'stalled_convoy',
+          title: `Stalled convoy: ${u.name}`,
+          detail: `${u.group || u.type} stationary at 0 kt — check bridge/pathfinding.`,
+          lat: u.lat,
+          lon: u.lon,
+          unitId: u.id,
+        });
+      }
+    }
+
+    zones.sort((a, b) => {
+      if (a.needsCapture !== b.needsCapture) return a.needsCapture ? -1 : 1;
+      if (a.isFrontline !== b.isFrontline) return a.isFrontline ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    return {
+      active: true,
+      blueCredits: fh.blueCredits,
+      redCredits: fh.redCredits,
+      blueZones,
+      redZones,
+      neutralZones,
+      totalZones: zones.length,
+      zones,
+      connections: fh.connections,
+      playerContributions: fh.playerContributions,
+      jtacs: fh.jtacs,
+      csars: fh.csars,
+      sideMissions: fh.sideMissions,
+      ctldCrates: fh.ctldCrates,
+      supportAssets: this.buildSupportAssets(s),
+      alerts,
+    };
+  }
+
+  public pruneStale(now = Date.now()): void {
+    for (const s of this.servers.values()) {
+      if (s.online && now - s.lastSeen > SERVER_OFFLINE_MS) {
+        s.online = false;
+      }
+      for (const [id, u] of s.units.entries()) {
+        const limit = isAirCategory(u.cat) ? STALE_AIR_MS : STALE_GROUND_MS;
+        if (now - u.updatedAt > limit) {
+          s.units.delete(id);
+          s.trails.delete(id);
+          s.stationarySince.delete(id);
+          s.removedUnits.add(id);
+        }
+      }
+      for (const [id, w] of s.weapons.entries()) {
+        if (now - w.updatedAt > STALE_WEAPON_MS) {
+          s.weapons.delete(id);
+          s.weaponsDirty = true;
+        }
+      }
+      for (const [key, buf] of s.batches.entries()) {
+        if (now - buf.createdAt > 5_000) {
+          s.batches.delete(key);
+        }
+      }
+    }
+  }
+
+  public getSummary(serverId: string): ServerSummary | undefined {
+    const s = this.servers.get(serverId);
+    if (!s) return undefined;
+    return this.buildSummary(s);
+  }
+
+  private buildSummary(s: InternalServerState): ServerSummary {
+    let airCount = 0;
+    let groundCount = 0;
+    for (const u of s.units.values()) {
+      if (isAirCategory(u.cat)) airCount++;
+      else groundCount++;
+    }
+
+    let footholdProgress: ServerSummary['footholdProgress'];
+    if (s.foothold?.active) {
+      let blue = 0;
+      let red = 0;
+      let neutral = 0;
+      for (const z of s.foothold.zones.values()) {
+        if (z.side === 'blue') blue++;
+        else if (z.side === 'red') red++;
+        else neutral++;
+      }
+      footholdProgress = {
+        blue,
+        red,
+        neutral,
+        total: s.foothold.zones.size,
+        blueCredits: s.foothold.blueCredits,
+      };
+    }
+
+    return {
+      serverId: s.serverId,
+      serverName: s.serverName,
+      online: s.online,
+      theatre: s.theatre,
+      missionName: s.missionName,
+      missionTime: s.missionTime,
+      startTime: s.startTime,
+      playerCount: s.players.length,
+      unitCount: s.units.size,
+      airCount,
+      groundCount,
+      weaponCount: s.weapons.size,
+      lastSeen: s.lastSeen,
+      simFps: s.simFps,
+      simulated: s.simulated,
+      isFoothold: Boolean(s.foothold?.active),
+      footholdProgress,
+    };
+  }
+
+  public getAllSummaries(): ServerSummary[] {
+    return Array.from(this.servers.values())
+      .map((s) => this.buildSummary(s))
+      .sort((a, b) => a.serverName.localeCompare(b.serverName));
+  }
+
+  public getSnapshot(serverId: string): ServerSnapshot | undefined {
+    const s = this.servers.get(serverId);
+    if (!s) return undefined;
+    const trails: Record<string, Array<[number, number]>> = {};
+    for (const [id, pts] of s.trails.entries()) {
+      trails[id] = pts;
+    }
+    return {
+      summary: this.buildSummary(s),
+      weather: s.weather,
+      blueBullseye: s.blueBullseye,
+      redBullseye: s.redBullseye,
+      players: s.players,
+      units: Array.from(s.units.values()),
+      weapons: Array.from(s.weapons.values()),
+      airbases: Array.from(s.airbases.values()),
+      marks: Array.from(s.marks.values()),
+      events: s.events,
+      trails,
+      foothold: this.buildFootholdState(s),
+    };
+  }
+
+  public flushDelta(serverId: string): ServerDelta | undefined {
+    const s = this.servers.get(serverId);
+    if (!s) return undefined;
+
+    const now = Date.now();
+    const unitsUpserted: UnitState[] = [];
+    for (const id of s.dirtyUnits) {
+      const u = s.units.get(id);
+      if (u) unitsUpserted.push(u);
+    }
+    const unitsRemoved = Array.from(s.removedUnits);
+    const newEvents = s.pendingEvents;
+    const trailAppends: Record<string, [number, number]> = {};
+    for (const [id, pt] of s.pendingTrailAppends.entries()) {
+      trailAppends[id] = pt;
+    }
+
+    const shouldSendFoothold =
+      Boolean(s.foothold?.active) &&
+      (s.footholdDirty || now - s.lastFootholdBroadcast >= 3000);
+
+    const hasChanges =
+      unitsUpserted.length > 0 ||
+      unitsRemoved.length > 0 ||
+      newEvents.length > 0 ||
+      s.weaponsDirty ||
+      s.airbasesDirty ||
+      s.marksDirty ||
+      s.playersDirty ||
+      shouldSendFoothold ||
+      s.weapons.size > 0;
+
+    if (!hasChanges) return undefined;
+
+    const delta: ServerDelta = {
+      serverId: s.serverId,
+      timestamp: now,
+      summary: this.buildSummary(s),
+      weather: s.weather,
+      blueBullseye: s.blueBullseye,
+      redBullseye: s.redBullseye,
+      players: s.playersDirty ? s.players : undefined,
+      unitsUpserted,
+      unitsRemoved,
+      weapons: Array.from(s.weapons.values()),
+      airbases: s.airbasesDirty ? Array.from(s.airbases.values()) : undefined,
+      marks: s.marksDirty ? Array.from(s.marks.values()) : undefined,
+      newEvents,
+      trailAppends,
+      foothold: shouldSendFoothold ? this.buildFootholdState(s, now) : undefined,
+    };
+
+    s.dirtyUnits.clear();
+    s.removedUnits.clear();
+    s.pendingEvents = [];
+    s.pendingTrailAppends.clear();
+    s.airbasesDirty = false;
+    s.marksDirty = false;
+    s.playersDirty = false;
+    s.weaponsDirty = false;
+    s.footholdDirty = false;
+    if (shouldSendFoothold) s.lastFootholdBroadcast = now;
+
+    return delta;
+  }
+}

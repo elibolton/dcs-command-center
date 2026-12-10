@@ -1,0 +1,380 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AdminConsole } from './components/AdminConsole';
+import { CockpitStrip } from './components/CockpitStrip';
+import { CoordBar } from './components/CoordBar';
+import { EventFeed } from './components/EventFeed';
+import { FootholdPanel } from './components/FootholdPanel';
+import { LayerPanel } from './components/LayerPanel';
+import { SetupWizard } from './components/SetupWizard';
+import { StatsView } from './components/StatsView';
+import { RulerState, TacticalMap } from './components/TacticalMap';
+import { TopBar } from './components/TopBar';
+import { UnitInspector } from './components/UnitInspector';
+import { ZoneStrikeBrief } from './components/ZoneStrikeBrief';
+import { useTelemetry } from './hooks/useTelemetry';
+import { AppView, BasemapMode, FootholdZone, LatLon, LayerFilters, UnitState } from './types';
+
+const DEFAULT_FILTERS: LayerFilters = {
+  blue: true,
+  red: true,
+  neutral: true,
+  plane: true,
+  heli: true,
+  ground: true,
+  ship: true,
+  weapons: true,
+  labels: true,
+  trails: true,
+  samRings: true,
+  airbases: true,
+  bullseye: true,
+  marks: true,
+  zones: true,
+  supplyLines: true,
+  jtacCsar: true,
+};
+
+export function App() {
+  const telemetry = useTelemetry();
+  const [activeView, setActiveView] = useState<AppView>('map');
+  const [basemap, setBasemap] = useState<BasemapMode>('dark');
+  const [filters, setFilters] = useState<LayerFilters>(DEFAULT_FILTERS);
+  const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
+  const [selectedZoneName, setSelectedZoneName] = useState<string | null>(null);
+  const [myUnitId, setMyUnitId] = useState<string | null>(null);
+  const [footholdPanelOpen, setFootholdPanelOpen] = useState(false);
+  const [followUnit, setFollowUnit] = useState(false);
+  const [cursor, setCursor] = useState<LatLon | null>(null);
+  const [flyToTarget, setFlyToTarget] = useState<{
+    lat: number;
+    lon: number;
+    zoom?: number;
+    ts: number;
+  } | null>(null);
+  const [ruler, setRuler] = useState<RulerState>({
+    active: false,
+    start: null,
+    end: null,
+    liveCursor: null,
+  });
+
+  // Handle Discord deep links (?server=...&zone=...&view=...)
+  const deepLinkAppliedRef = useRef({ server: false, zone: false });
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const viewParam = params.get('view');
+    if (viewParam === 'stats' || viewParam === 'admin' || viewParam === 'setup') {
+      setActiveView(viewParam);
+    }
+
+    const serverParam = params.get('server');
+    if (
+      serverParam &&
+      !deepLinkAppliedRef.current.server &&
+      telemetry.connected &&
+      telemetry.servers.some((s) => s.serverId === serverParam)
+    ) {
+      deepLinkAppliedRef.current.server = true;
+      if (telemetry.activeServerId !== serverParam) {
+        telemetry.subscribe(serverParam);
+      }
+    }
+
+    const zoneParam = params.get('zone');
+    if (zoneParam && !deepLinkAppliedRef.current.zone && telemetry.foothold?.zones.length) {
+      const match = telemetry.foothold.zones.find(
+        (z) => z.name.toLowerCase() === zoneParam.toLowerCase() || z.name.toLowerCase().includes(zoneParam.toLowerCase())
+      );
+      if (match) {
+        deepLinkAppliedRef.current.zone = true;
+        setSelectedZoneName(match.name);
+        setFlyToTarget({ lat: match.lat, lon: match.lon, zoom: 9.8, ts: Date.now() });
+      }
+    }
+  }, [telemetry]);
+
+  // Keyboard shortcuts: R = toggle BRAA ruler, Escape = exit ruler / close drawers
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (activeView !== 'map') return;
+      if (e.key === 'r' || e.key === 'R') {
+        setRuler((prev) => ({
+          active: !prev.active,
+          start: null,
+          end: null,
+          liveCursor: null,
+        }));
+      } else if (e.key === 'Escape') {
+        setRuler({ active: false, start: null, end: null, liveCursor: null });
+        setSelectedUnitId(null);
+        setSelectedZoneName(null);
+        setFootholdPanelOpen(false);
+        setFollowUnit(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeView]);
+
+  const handleToggleFilter = useCallback((key: keyof LayerFilters) => {
+    setFilters((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleSelectServer = useCallback(
+    (serverId: string) => {
+      setSelectedUnitId(null);
+      setSelectedZoneName(null);
+      setMyUnitId(null);
+      setFootholdPanelOpen(false);
+      setFollowUnit(false);
+      telemetry.subscribe(serverId);
+    },
+    [telemetry]
+  );
+
+  const handleJumpToUnit = useCallback((unit: UnitState) => {
+    setActiveView('map');
+    setSelectedZoneName(null);
+    setFootholdPanelOpen(false);
+    setSelectedUnitId(unit.id);
+    setFlyToTarget({ lat: unit.lat, lon: unit.lon, zoom: 9.5, ts: Date.now() });
+  }, []);
+
+  const handleSelectZoneFromPanel = useCallback((zone: FootholdZone) => {
+    setActiveView('map');
+    setSelectedUnitId(null);
+    setFollowUnit(false);
+    setFootholdPanelOpen(false);
+    setSelectedZoneName(zone.name);
+    setFlyToTarget({ lat: zone.lat, lon: zone.lon, zoom: 9.6, ts: Date.now() });
+  }, []);
+
+  const handleSelectUnitId = useCallback(
+    (id: string | null) => {
+      if (id) {
+        setActiveView('map');
+        setSelectedZoneName(null);
+        setFootholdPanelOpen(false);
+        const u = telemetry.units.get(id);
+        if (u) {
+          setFlyToTarget({ lat: u.lat, lon: u.lon, zoom: 9.5, ts: Date.now() });
+        }
+      } else {
+        setFollowUnit(false);
+      }
+      setSelectedUnitId(id);
+    },
+    [telemetry.units]
+  );
+
+  const handleCursorMove = useCallback((pos: LatLon | null) => {
+    setCursor(pos);
+    setRuler((prev) => (prev.active && prev.start && !prev.end ? { ...prev, liveCursor: pos } : prev));
+  }, []);
+
+  const handleRulerClick = useCallback((pos: LatLon) => {
+    setRuler((prev) => {
+      if (!prev.start || prev.end) {
+        return { active: true, start: pos, end: null, liveCursor: pos };
+      }
+      return { ...prev, end: pos };
+    });
+  }, []);
+
+  const selectedUnit = selectedUnitId ? telemetry.units.get(selectedUnitId) ?? null : null;
+  const myUnit = myUnitId ? telemetry.units.get(myUnitId) ?? null : null;
+  const selectedZone =
+    selectedZoneName && telemetry.foothold
+      ? telemetry.foothold.zones.find((z) => z.name === selectedZoneName) ?? null
+      : null;
+
+  const followedUnitId = followUnit ? selectedUnitId ?? myUnitId : null;
+
+  return (
+    <main className="relative h-screen w-screen overflow-hidden bg-slate-950">
+      {/* Map stays mounted so WebGL state & tiles never flicker when switching views */}
+      <TacticalMap
+        serverId={telemetry.activeServerId}
+        theatre={telemetry.summary?.theatre}
+        basemap={basemap}
+        filters={filters}
+        units={telemetry.units}
+        weapons={telemetry.weapons}
+        airbases={telemetry.airbases}
+        marks={telemetry.marks}
+        trails={telemetry.trails}
+        blueBullseye={telemetry.blueBullseye}
+        redBullseye={telemetry.redBullseye}
+        foothold={telemetry.foothold}
+        selectedUnitId={followedUnitId ?? selectedUnitId ?? myUnitId}
+        selectedZoneName={selectedZoneName}
+        followUnit={followUnit}
+        ruler={ruler}
+        flyToTarget={flyToTarget}
+        onSelectUnit={(id) => {
+          setSelectedUnitId(id);
+          if (id) {
+            setSelectedZoneName(null);
+            setFootholdPanelOpen(false);
+          } else {
+            setFollowUnit(false);
+          }
+        }}
+        onSelectZone={(zName) => {
+          setSelectedZoneName(zName);
+          if (zName) {
+            setSelectedUnitId(null);
+            setFootholdPanelOpen(false);
+            setFollowUnit(false);
+          }
+        }}
+        onStopFollow={() => setFollowUnit(false)}
+        onCursorMove={handleCursorMove}
+        onRulerClick={handleRulerClick}
+      />
+
+      <TopBar
+        activeView={activeView}
+        onChangeView={setActiveView}
+        connected={telemetry.connected}
+        servers={telemetry.servers}
+        activeServerId={telemetry.activeServerId}
+        summary={telemetry.summary}
+        weather={telemetry.weather}
+        foothold={telemetry.foothold}
+        footholdPanelOpen={footholdPanelOpen}
+        units={telemetry.units}
+        revision={telemetry.revision}
+        onSelectServer={handleSelectServer}
+        onJumpToUnit={handleJumpToUnit}
+        onToggleFootholdPanel={() => {
+          setActiveView('map');
+          setFootholdPanelOpen((open) => {
+            if (!open) {
+              setSelectedUnitId(null);
+              setSelectedZoneName(null);
+            }
+            return !open;
+          });
+        }}
+      />
+
+      {activeView === 'map' && (
+        <>
+          <CockpitStrip
+            myUnit={myUnit}
+            units={telemetry.units}
+            blueBullseye={telemetry.blueBullseye}
+            foothold={telemetry.foothold}
+            following={followUnit && followedUnitId === myUnitId}
+            onToggleFollow={() => {
+              if (myUnitId) {
+                setSelectedUnitId(myUnitId);
+                setFollowUnit((f) => !f);
+              }
+            }}
+            onJumpToThreat={handleJumpToUnit}
+            onExit={() => {
+              setMyUnitId(null);
+              setFollowUnit(false);
+            }}
+          />
+
+          <LayerPanel
+            basemap={basemap}
+            filters={filters}
+            isFoothold={Boolean(telemetry.foothold?.active)}
+            rulerActive={ruler.active}
+            onChangeBasemap={setBasemap}
+            onToggleFilter={handleToggleFilter}
+            onToggleRuler={() =>
+              setRuler((prev) => ({
+                active: !prev.active,
+                start: null,
+                end: null,
+                liveCursor: null,
+              }))
+            }
+          />
+
+          {footholdPanelOpen && telemetry.foothold ? (
+            <FootholdPanel
+              open={footholdPanelOpen}
+              foothold={telemetry.foothold}
+              players={telemetry.players}
+              units={telemetry.units}
+              myUnitId={myUnitId}
+              onClose={() => setFootholdPanelOpen(false)}
+              onSelectZone={handleSelectZoneFromPanel}
+              onJumpToLocation={(lat, lon, zoom) =>
+                setFlyToTarget({ lat, lon, zoom: zoom ?? 9.8, ts: Date.now() })
+              }
+              onSelectUnit={handleSelectUnitId}
+              onSetMyUnit={(id) => setMyUnitId(id)}
+            />
+          ) : selectedZone ? (
+            <ZoneStrikeBrief
+              zone={selectedZone}
+              units={telemetry.units}
+              blueBullseye={telemetry.blueBullseye}
+              onSelectUnit={handleSelectUnitId}
+              onClose={() => setSelectedZoneName(null)}
+            />
+          ) : (
+            <UnitInspector
+              unit={selectedUnit}
+              blueBullseye={telemetry.blueBullseye}
+              foothold={telemetry.foothold}
+              followUnit={followUnit}
+              isMyUnit={Boolean(selectedUnit && selectedUnit.id === myUnitId)}
+              onToggleFollow={() => setFollowUnit((f) => !f)}
+              onToggleMyUnit={() => {
+                if (!selectedUnit) return;
+                setMyUnitId((prev) => (prev === selectedUnit.id ? null : selectedUnit.id));
+              }}
+              onClose={() => {
+                setSelectedUnitId(null);
+                setFollowUnit(false);
+              }}
+            />
+          )}
+
+          <EventFeed
+            events={telemetry.events}
+            startTime={telemetry.summary?.startTime ?? 0}
+            onSelectLocation={(lat, lon) =>
+              setFlyToTarget({ lat, lon, zoom: 9.5, ts: Date.now() })
+            }
+          />
+
+          <CoordBar
+            cursor={cursor}
+            blueBullseye={telemetry.blueBullseye}
+            ruler={ruler}
+            onClearRuler={() => setRuler({ active: false, start: null, end: null, liveCursor: null })}
+          />
+        </>
+      )}
+
+      {activeView === 'stats' && <StatsView />}
+
+      {activeView === 'admin' && (
+        <AdminConsole
+          activeServerId={telemetry.activeServerId}
+          onlinePlayers={telemetry.players}
+        />
+      )}
+
+      {activeView === 'setup' && (
+        <SetupWizard
+          liveServers={telemetry.servers}
+          onFinishToMap={() => setActiveView('map')}
+          onFinishToAdmin={() => setActiveView('admin')}
+        />
+      )}
+    </main>
+  );
+}
+
+export default App;

@@ -1,0 +1,6 @@
+# Replace with your domain pointing to your Windows Server 2025 public IP
+# Caddy automatically provisions free Let's Encrypt HTTPS + WebSocket (wss://)
+map.yourdomain.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8080
+}

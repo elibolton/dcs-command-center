@@ -1,0 +1,501 @@
+export type Coalition = 'blue' | 'red' | 'neutral';
+export type UnitCategory = 'plane' | 'heli' | 'ground' | 'ship';
+export type AirbaseCategory = 'airdrome' | 'helipad' | 'ship';
+
+export interface LatLon {
+  lat: number;
+  lon: number;
+}
+
+export interface WeatherInfo {
+  windDir: number; // meteorological "from" degrees true
+  windKts: number;
+  tempC: number;
+  qnhHpa: number;
+  qnhInHg: number;
+  cloudBaseFt: number;
+}
+
+export interface PlayerInfo {
+  id: number | string;
+  ucid?: string;
+  name: string;
+  coalition: Coalition;
+  slot?: string;
+  ping?: number;
+}
+
+export interface UnitState {
+  id: string;
+  name: string;
+  group: string;
+  type: string;
+  player: string;
+  coalition: Coalition;
+  cat: UnitCategory;
+  lat: number;
+  lon: number;
+  alt: number; // meters MSL
+  hdg: number; // degrees true 0-360
+  spd: number; // ground speed m/s
+  vs: number; // vertical speed m/s
+  fuel: number; // 0..1+ or -1 if N/A
+  life: number; // 0..1
+  radar: boolean;
+  updatedAt: number; // ms epoch
+}
+
+export interface WeaponState {
+  id: string;
+  type: string;
+  coalition: Coalition;
+  launcher: string;
+  lat: number;
+  lon: number;
+  alt: number;
+  hdg: number;
+  spd: number;
+  updatedAt: number;
+}
+
+export interface AirbaseState {
+  id: string;
+  name: string;
+  coalition: Coalition;
+  cat: AirbaseCategory;
+  lat: number;
+  lon: number;
+  alt: number;
+}
+
+export interface MapMark {
+  id: string;
+  coalition: Coalition;
+  author: string;
+  text: string;
+  lat: number;
+  lon: number;
+}
+
+export interface FootholdZoneDefenders {
+  total: number;
+  sam: number;
+  armor: number;
+  infantry: number;
+  air: number;
+  unitIds: string[];
+}
+
+export interface FootholdZone {
+  name: string;
+  lat: number;
+  lon: number;
+  altM: number;
+  radiusM: number;
+  side: Coalition;
+  level: number;
+  maxLevel: number;
+  active: boolean;
+  criticalAlive: number;
+  criticalTotal: number;
+  flavorText?: string;
+  isFrontline: boolean;
+  needsCapture: boolean;
+  needsRepair: boolean;
+  defenders: FootholdZoneDefenders;
+}
+
+export interface FootholdConnection {
+  from: string;
+  to: string;
+}
+
+export interface PlayerContribution {
+  credits: number;
+  rank?: string;
+}
+
+export interface FootholdJtac {
+  id: string;
+  name: string;
+  laserCode: string;
+  targetName: string;
+  targetType?: string;
+  lat: number;
+  lon: number;
+  alt: number;
+}
+
+export interface FootholdCsar {
+  id: string;
+  pilotName: string;
+  freq: string;
+  lat: number;
+  lon: number;
+  zoneName?: string;
+}
+
+export interface FootholdSideMission {
+  id: string;
+  title: string;
+  kind: string;
+  reward: number;
+  zoneName?: string;
+  lat?: number;
+  lon?: number;
+}
+
+export interface CtldCrate {
+  id: string;
+  name: string;
+  coalition: Coalition;
+  lat: number;
+  lon: number;
+}
+
+export interface ChatMessage {
+  id: number;
+  ts: number;
+  serverId: string;
+  source: 'dcs' | 'discord' | 'web';
+  author: string;
+  coalition?: Coalition;
+  message: string;
+}
+
+export interface PilotRecord {
+  ucid: string;
+  lastName: string;
+  discordId: string;
+  firstSeen: number;
+  lastSeen: number;
+  flightSec: number;
+  killsAir: number;
+  killsGround: number;
+  killsSam: number;
+  killsShip: number;
+  totalKills: number;
+  deaths: number;
+  ejections: number;
+  takeoffs: number;
+  landings: number;
+  tkPoints: number;
+  footholdRank: string;
+}
+
+export interface CombatLogEntry {
+  id: number;
+  ts: number;
+  serverId: string;
+  serverName: string;
+  kind: string;
+  actor: string;
+  actorType: string;
+  target: string;
+  targetType: string;
+  weapon: string;
+}
+
+export interface BanRecord {
+  ucid: string;
+  playerName: string;
+  reason: string;
+  bannedBy: string;
+  createdAt: number;
+  expiresAt: number | null; // null = permanent
+}
+
+export interface WatchlistRecord {
+  ucid: string;
+  playerName: string;
+  note: string;
+  addedBy: string;
+  createdAt: number;
+}
+
+export interface InfractionRecord {
+  id: number;
+  ts: number;
+  serverId: string;
+  kind: 'tk' | '911' | 'watchlist';
+  actor: string;
+  actorUcid: string;
+  target: string;
+  detail: string;
+  forgiven: boolean;
+}
+
+export interface ScheduleConfig {
+  restartIntervalHours: number; // 0 = disabled
+  waitUntilEmpty: boolean;
+  autoUpdateHourUtc: number | null; // 0..23 or null
+}
+
+export interface ScheduleStatus extends ScheduleConfig {
+  serverId: string;
+  nextRestartAt: number | null;
+  pendingRestart: boolean;
+  waitingForEmpty: boolean;
+}
+
+export interface MissionFileInfo {
+  name: string;
+  fullPath: string;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
+export interface BackupRecord {
+  id: string;
+  filename: string;
+  createdAt: number;
+  sizeBytes: number;
+  itemsIncluded: string[];
+}
+
+export interface LogLineEntry {
+  lineNo: number;
+  level: 'INFO' | 'WARN' | 'ERROR' | 'SCRIPTING';
+  text: string;
+}
+
+export interface ManagedServerConfig {
+  serverId: string;
+  serverName: string;
+  commandHost: string;
+  commandPort: number;
+  savedGamesName?: string;
+  savedGamesPath?: string;
+  dcsExePath?: string;
+  updaterExePath?: string;
+  missionsDir?: string;
+  autoRestart?: boolean;
+  restartIntervalHours?: number;
+  waitUntilEmpty?: boolean;
+  autoUpdateHourUtc?: number | null;
+  discordStatusChannelId?: string;
+  discordChatChannelId?: string;
+  simulated?: boolean;
+}
+
+export interface ManagedServerStatus {
+  serverId: string;
+  serverName: string;
+  state: 'running' | 'stopped' | 'starting' | 'updating' | 'crashed';
+  pid: number | null;
+  startedAt: number | null;
+  restarts: number;
+  autoRestart: boolean;
+  simulated: boolean;
+  commandPort: number;
+  lastError?: string;
+}
+
+export interface HostTelemetry {
+  platform: string;
+  hostname: string;
+  cpuLoadPct: number;
+  memUsedPct: number;
+  memTotalGb: number;
+  uptimeSec: number;
+  dcsUpdating: boolean;
+}
+
+export interface SupportAsset {
+  unitId: string;
+  name: string;
+  role: 'tanker' | 'awacs' | 'carrier';
+  type: string;
+  coalition: Coalition;
+  tacan?: string;
+  freq?: string;
+  icls?: string;
+  brc?: number;
+  altFt: number;
+  lat: number;
+  lon: number;
+}
+
+export type FootholdAlertKind =
+  | 'neutral_capture'
+  | 'lone_defender'
+  | 'critical_damaged'
+  | 'stalled_convoy'
+  | 'csar_active';
+
+export interface FootholdAlert {
+  id: string;
+  severity: 'info' | 'warn' | 'critical';
+  kind: FootholdAlertKind;
+  title: string;
+  detail: string;
+  lat?: number;
+  lon?: number;
+  zoneName?: string;
+  unitId?: string;
+}
+
+export interface FootholdState {
+  active: boolean;
+  blueCredits: number;
+  redCredits: number;
+  blueZones: number;
+  redZones: number;
+  neutralZones: number;
+  totalZones: number;
+  zones: FootholdZone[];
+  connections: FootholdConnection[];
+  playerContributions: Record<string, PlayerContribution>;
+  jtacs: FootholdJtac[];
+  csars: FootholdCsar[];
+  sideMissions: FootholdSideMission[];
+  ctldCrates: CtldCrate[];
+  supportAssets: SupportAsset[];
+  alerts: FootholdAlert[];
+}
+
+export type MissionEventKind =
+  | 'shot'
+  | 'hit'
+  | 'kill'
+  | 'crash'
+  | 'dead'
+  | 'eject'
+  | 'takeoff'
+  | 'land'
+  | 'pilot_dead'
+  | 'base_captured'
+  | 'player_join'
+  | 'player_leave';
+
+export interface MissionEvent {
+  id: string;
+  t: number; // DCS mission time seconds
+  receivedAt: number; // ms epoch
+  kind: MissionEventKind;
+  actor: string;
+  actorType?: string;
+  actorCoalition: Coalition;
+  target?: string;
+  targetType?: string;
+  targetCoalition?: Coalition;
+  weapon?: string;
+  lat?: number;
+  lon?: number;
+}
+
+export interface ServerSummary {
+  serverId: string;
+  serverName: string;
+  online: boolean;
+  theatre: string;
+  missionName: string;
+  missionTime: number;
+  startTime: number;
+  playerCount: number;
+  unitCount: number;
+  airCount: number;
+  groundCount: number;
+  weaponCount: number;
+  lastSeen: number;
+  simFps?: number;
+  simulated?: boolean;
+  isFoothold?: boolean;
+  footholdProgress?: { blue: number; red: number; neutral: number; total: number; blueCredits: number };
+}
+
+export interface ServerSnapshot {
+  summary: ServerSummary;
+  weather?: WeatherInfo;
+  blueBullseye?: LatLon;
+  redBullseye?: LatLon;
+  players: PlayerInfo[];
+  units: UnitState[];
+  weapons: WeaponState[];
+  airbases: AirbaseState[];
+  marks: MapMark[];
+  events: MissionEvent[];
+  trails: Record<string, Array<[number, number]>>;
+  foothold?: FootholdState;
+}
+
+export interface ServerDelta {
+  serverId: string;
+  timestamp: number;
+  summary: ServerSummary;
+  weather?: WeatherInfo;
+  blueBullseye?: LatLon;
+  redBullseye?: LatLon;
+  players?: PlayerInfo[];
+  unitsUpserted: UnitState[];
+  unitsRemoved: string[];
+  weapons: WeaponState[];
+  airbases?: AirbaseState[];
+  marks?: MapMark[];
+  newEvents: MissionEvent[];
+  trailAppends: Record<string, [number, number]>;
+  foothold?: FootholdState;
+}
+
+// Incoming UDP packet shapes from dcs-moving-map-hook.lua
+export interface UdpBasePacket {
+  v: number;
+  serverId: string;
+  token?: string;
+  type:
+    | 'meta'
+    | 'units'
+    | 'weapons'
+    | 'airbases'
+    | 'marks'
+    | 'events'
+    | 'chat'
+    | 'foothold_meta'
+    | 'foothold_zones'
+    | 'mission_reset'
+    | 'server_offline';
+  seq: number;
+  batchId?: number;
+  batchIndex?: number;
+  batchTotal?: number;
+  scope?: 'air' | 'ground';
+  serverName?: string;
+  missionName?: string;
+  theatre?: string;
+  missionTime?: number;
+  startTime?: number;
+  simFps?: number;
+  weather?: WeatherInfo;
+  blueBullseye?: LatLon;
+  redBullseye?: LatLon;
+  players?: PlayerInfo[];
+  items?: unknown[];
+  // Foothold meta fields
+  blueCredits?: number;
+  redCredits?: number;
+  connections?: FootholdConnection[];
+  playerContributions?: Record<string, PlayerContribution>;
+  jtacs?: FootholdJtac[];
+  csars?: FootholdCsar[];
+  sideMissions?: FootholdSideMission[];
+  ctldCrates?: CtldCrate[];
+  supportHints?: Record<string, { tacan?: string; freq?: string; icls?: string }>;
+  // Chat packet fields
+  author?: string;
+  ucid?: string;
+  coalition?: Coalition;
+  all?: boolean;
+  isCommand?: boolean;
+  message?: string;
+}
+
+// WebSocket messages
+export type WsClientMessage =
+  | { type: 'subscribe'; serverId: string }
+  | { type: 'ping' };
+
+export type WsServerMessage =
+  | { type: 'servers'; servers: ServerSummary[] }
+  | { type: 'snapshot'; data: ServerSnapshot }
+  | { type: 'delta'; data: ServerDelta }
+  | { type: 'pong'; ts: number };

@@ -1,0 +1,28 @@
+[
+  {
+    "serverId": "foothold-afghanistan",
+    "serverName": "Foothold Afghanistan",
+    "commandHost": "127.0.0.1",
+    "commandPort": 41235,
+    "savedGamesName": "DCS.server_afghanistan",
+    "dcsExePath": "C:\\Program Files\\Eagle Dynamics\\DCS World OpenBeta Server\\bin\\DCS_server.exe",
+    "updaterExePath": "C:\\Program Files\\Eagle Dynamics\\DCS World OpenBeta Server\\bin\\DCS_updater.exe",
+    "autoRestart": true,
+    "restartIntervalHours": 8,
+    "waitUntilEmpty": true,
+    "autoUpdateHourUtc": 9
+  },
+  {
+    "serverId": "foothold-syria",
+    "serverName": "Foothold Syria",
+    "commandHost": "127.0.0.1",
+    "commandPort": 41236,
+    "savedGamesName": "DCS.server_syria",
+    "dcsExePath": "C:\\Program Files\\Eagle Dynamics\\DCS World OpenBeta Server\\bin\\DCS_server.exe",
+    "updaterExePath": "C:\\Program Files\\Eagle Dynamics\\DCS World OpenBeta Server\\bin\\DCS_updater.exe",
+    "autoRestart": true,
+    "restartIntervalHours": 12,
+    "waitUntilEmpty": true,
+    "autoUpdateHourUtc": 9
+  }
+]

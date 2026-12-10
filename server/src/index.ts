@@ -1,0 +1,666 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Auto-load root .env if present (built into Node 24+)
+try {
+  const envPath = path.resolve(__dirname, '../../.env');
+  if (fs.existsSync(envPath) && typeof process.loadEnvFile === 'function') {
+    process.loadEnvFile(envPath);
+  }
+} catch {
+  // ignore missing or malformed .env
+}
+
+import { BackupManager } from './backupManager.js';
+import { DcsCommandBridge } from './commandBridge.js';
+import { CommandDatabase, LeaderboardMetric } from './database.js';
+import { DcsDiscordBot } from './discordBot.js';
+import { DcsLogTailer } from './logTailer.js';
+import { MissionManager } from './missionManager.js';
+import { MockDcsSimulator } from './mockSimulator.js';
+import { ModerationEngine } from './moderationEngine.js';
+import { ServerScheduler } from './scheduler.js';
+import { DcsServerManager } from './serverManager.js';
+import { SetupApplyPayload, SetupManager } from './setupManager.js';
+import { ManagedServerConfig } from './types.js';
+import { UdpIngestServer } from './udpIngest.js';
+import { WorldStateManager } from './worldState.js';
+import { WsBroadcastHub } from './wsHub.js';
+
+const HTTP_PORT = Number(process.env.PORT ?? 8080);
+const UDP_PORT = Number(process.env.UDP_PORT ?? 41234);
+const INGEST_TOKEN = process.env.INGEST_TOKEN ?? '';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? '';
+const ENABLE_MOCK = (process.env.MOCK_DCS ?? 'false').toLowerCase() === 'true';
+const DB_PATH = process.env.DB_PATH ?? path.resolve(__dirname, '../../data/dcs-command.db');
+const BACKUPS_DIR = process.env.BACKUPS_DIR ?? path.resolve(__dirname, '../../data/backups');
+const MISSIONS_FALLBACK_DIR = path.resolve(__dirname, '../../data/missions');
+const SERVERS_CONFIG_PATH =
+  process.env.SERVERS_CONFIG ?? path.resolve(__dirname, '../../servers.json');
+const PUBLIC_MAP_URL = process.env.PUBLIC_MAP_URL ?? `http://localhost:${HTTP_PORT}`;
+
+const webDistDir = path.resolve(__dirname, '../../web/dist');
+const hasWebDist = fs.existsSync(path.join(webDistDir, 'index.html'));
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+const adminSessions = new Set<string>();
+
+function isAdminAuthorized(req: http.IncomingMessage): boolean {
+  if (!ADMIN_PASSWORD) return true;
+  const auth = req.headers.authorization ?? '';
+  if (auth.startsWith('Bearer ')) {
+    const token = auth.slice(7).trim();
+    if (adminSessions.has(token) || token === ADMIN_PASSWORD) return true;
+  }
+  if (req.headers['x-admin-password'] === ADMIN_PASSWORD) return true;
+  return false;
+}
+
+function readRawBody(req: http.IncomingMessage, maxBytes = 150 * 1024 * 1024): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (c: Buffer) => {
+      total += c.length;
+      if (total > maxBytes) {
+        reject(new Error('Payload exceeds limit'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  try {
+    const buf = await readRawBody(req, 2 * 1024 * 1024);
+    const parsed = JSON.parse(buf.toString('utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+// Core subsystems
+const state = new WorldStateManager();
+const db = new CommandDatabase(DB_PATH);
+const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
+const serverManager = new DcsServerManager(state);
+const scheduler = new ServerScheduler(state, commandBridge, serverManager);
+const missionManager = new MissionManager(MISSIONS_FALLBACK_DIR, () => serverManager.getConfigs());
+const backupManager = new BackupManager(BACKUPS_DIR, DB_PATH, () => serverManager.getConfigs());
+const logTailer = new DcsLogTailer(() => serverManager.getConfigs());
+const setupManager = new SetupManager(path.resolve(__dirname, '../..'), ENABLE_MOCK);
+const udpIngest = new UdpIngestServer(state, { port: UDP_PORT, token: INGEST_TOKEN || undefined });
+
+let discordBot: DcsDiscordBot;
+
+const moderation = new ModerationEngine(db, commandBridge, {
+  onAlert: (title, detail, color) => {
+    void discordBot?.sendAlert(title, detail, color);
+  },
+});
+
+discordBot = new DcsDiscordBot(
+  {
+    token: process.env.DISCORD_TOKEN ?? '',
+    clientId: process.env.DISCORD_CLIENT_ID ?? '',
+    guildId: process.env.DISCORD_GUILD_ID,
+    adminRoleId: process.env.DISCORD_ADMIN_ROLE_ID,
+    statusChannelId: process.env.DISCORD_STATUS_CHANNEL_ID,
+    alertsChannelId: process.env.DISCORD_ALERTS_CHANNEL_ID,
+    chatChannelId: process.env.DISCORD_CHAT_CHANNEL_ID,
+    publicMapUrl: PUBLIC_MAP_URL,
+  },
+  state,
+  db,
+  commandBridge,
+  serverManager,
+  moderation,
+  missionManager,
+  backupManager
+);
+
+// Load managed servers config (or mock servers in dev mode)
+let managedConfigs: ManagedServerConfig[] = DcsServerManager.readConfigFile(SERVERS_CONFIG_PATH);
+if (managedConfigs.length === 0 && ENABLE_MOCK) {
+  managedConfigs = [
+    {
+      serverId: 'foothold-afghanistan',
+      serverName: "Leka's Foothold — Afghanistan (Sim)",
+      commandHost: '127.0.0.1',
+      commandPort: 41235,
+      autoRestart: true,
+      restartIntervalHours: 8,
+      waitUntilEmpty: true,
+      autoUpdateHourUtc: 9,
+      simulated: true,
+    },
+    {
+      serverId: 'syria-ops',
+      serverName: "Leka's Foothold — Syria (Sim)",
+      commandHost: '127.0.0.1',
+      commandPort: 41236,
+      autoRestart: true,
+      restartIntervalHours: 12,
+      waitUntilEmpty: true,
+      autoUpdateHourUtc: 9,
+      simulated: true,
+    },
+    {
+      serverId: 'caucasus-training',
+      serverName: 'Caucasus Training Range (Sim)',
+      commandHost: '127.0.0.1',
+      commandPort: 41237,
+      autoRestart: true,
+      restartIntervalHours: 0,
+      waitUntilEmpty: true,
+      autoUpdateHourUtc: 9,
+      simulated: true,
+    },
+  ];
+}
+serverManager.loadConfigs(managedConfigs);
+scheduler.initFromConfigs(managedConfigs);
+for (const cfg of managedConfigs) {
+  commandBridge.registerTarget(cfg);
+}
+
+if (ENABLE_MOCK) {
+  db.seedMockDataIfEmpty();
+  missionManager.seedMockMissionsIfEmpty();
+}
+
+// Wire WorldState -> SQLite + Moderation + Discord
+state.setHooks({
+  onChat: (chat) => {
+    const srvName = state.getSummary(chat.serverId)?.serverName ?? chat.serverId;
+    if (chat.isCommand || chat.message.trim().startsWith('-')) {
+      const handled = moderation.handleInGameCommand(
+        chat.serverId,
+        srvName,
+        chat.author,
+        chat.ucid,
+        chat.message
+      );
+      // Do not persist or echo private -linkme tokens to public chat logs
+      if (handled && chat.message.trim().toLowerCase().startsWith('-linkme')) {
+        return;
+      }
+    }
+    const saved = db.addChatMessage(chat);
+    void discordBot.forwardDcsChatToDiscord(saved);
+  },
+  onMissionEvent: (serverId, serverName, ev, ucidLookup) => {
+    db.recordEvent(serverId, serverName, ev, ucidLookup);
+    if (ev.kind === 'player_join') {
+      moderation.handlePlayerJoin(serverId, serverName, ev.actor, ev.actorType || ucidLookup(ev.actor));
+    } else if (ev.kind === 'kill') {
+      moderation.handlePotentialTeamkill(serverId, serverName, ev, ucidLookup);
+    }
+  },
+  onPlayersHeartbeat: (_serverId, players, ranks, deltaSec) => {
+    for (const p of players) {
+      if (p.ucid) {
+        db.upsertPlayerSeen(p.ucid, p.name, deltaSec, ranks[p.name]);
+      }
+    }
+  },
+  onZoneFlipped: (_serverId, serverName, zoneName, fromSide, toSide) => {
+    void discordBot.notifyZoneFlip(serverName, zoneName, fromSide, toSide);
+  },
+});
+
+scheduler.setNotifier((title, detail) => {
+  void discordBot.sendAlert(title, detail, 0x38bdf8);
+});
+
+serverManager.onLifecycleEvent((ev) => {
+  const color =
+    ev.action === 'crashed'
+      ? 0xef4444
+      : ev.action === 'recovered' || ev.action === 'updated'
+        ? 0x22c55e
+        : 0x38bdf8;
+  void discordBot.sendAlert(`🖥️ ${ev.serverName} — ${ev.action.toUpperCase()}`, ev.detail, color);
+});
+
+// Periodically purge expired temp-bans & sync active bans to all live DCS servers
+const banSyncTimer = setInterval(() => {
+  const bans = db.getBanMap();
+  commandBridge.broadcastToAll({ action: 'sync_bans', bans });
+}, 30_000);
+
+const httpServer = http.createServer(async (req, res) => {
+  const method = req.method ?? 'GET';
+  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  const p = url.pathname;
+
+  // --- Public APIs ---
+  if (p === '/api/health' && method === 'GET') {
+    return sendJson(res, 200, {
+      ok: true,
+      udpPort: UDP_PORT,
+      mockEnabled: ENABLE_MOCK,
+      servers: state.getAllSummaries().length,
+      wsClients: wsHub.getClientCount(),
+      discord: discordBot.getStatus(),
+      udpStats: udpIngest.getStats(),
+    });
+  }
+
+  if (p === '/api/servers' && method === 'GET') {
+    return sendJson(res, 200, { servers: state.getAllSummaries() });
+  }
+
+  if (p === '/api/stats/leaderboard' && method === 'GET') {
+    const metric = (url.searchParams.get('metric') || 'total_kills') as LeaderboardMetric;
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 25)));
+    return sendJson(res, 200, { metric, pilots: db.getLeaderboard(metric, limit) });
+  }
+
+  if (p === '/api/stats/pilot' && method === 'GET') {
+    const q = url.searchParams.get('q') || '';
+    return sendJson(res, 200, { pilot: db.findPilot(q) });
+  }
+
+  if (p === '/api/stats/combat' && method === 'GET') {
+    const limit = Math.min(150, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+    const serverId = url.searchParams.get('serverId') || undefined;
+    return sendJson(res, 200, { entries: db.getRecentCombat(limit, serverId) });
+  }
+
+  // --- Guided Setup Wizard APIs ---
+  // Accessible on first run (when ADMIN_PASSWORD is not set) or once authenticated as Admin.
+  if (p.startsWith('/api/setup/')) {
+    if (!isAdminAuthorized(req)) {
+      return sendJson(res, 401, { ok: false, error: 'Admin authentication required to re-run setup' });
+    }
+
+    if (p === '/api/setup/discover' && method === 'GET') {
+      return sendJson(res, 200, {
+        ...setupManager.discover(),
+        suggestedToken: setupManager.generateToken(),
+        liveConnectedServers: state.getAllSummaries(),
+      });
+    }
+
+    if (p === '/api/setup/backup-now' && method === 'POST') {
+      try {
+        const backup = await backupManager.createBackup();
+        return sendJson(res, 200, { ok: true, backup });
+      } catch (err) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Backup failed',
+        });
+      }
+    }
+
+    if (p === '/api/setup/apply' && method === 'POST') {
+      try {
+        const body = (await readJsonBody(req)) as unknown as SetupApplyPayload;
+        const result = setupManager.applySetup(body);
+        // Hot-register newly configured servers into serverManager, scheduler, and commandBridge
+        if (!ENABLE_MOCK && result.managedConfigs.length > 0) {
+          serverManager.loadConfigs(result.managedConfigs);
+          scheduler.initFromConfigs(result.managedConfigs);
+          for (const cfg of result.managedConfigs) {
+            commandBridge.registerTarget(cfg);
+          }
+        }
+        return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Setup apply failed',
+        });
+      }
+    }
+  }
+
+  // --- Admin Auth ---
+  if (p === '/api/admin/auth-status' && method === 'GET') {
+    return sendJson(res, 200, {
+      authRequired: Boolean(ADMIN_PASSWORD),
+      authorized: isAdminAuthorized(req),
+    });
+  }
+
+  if (p === '/api/admin/login' && method === 'POST') {
+    const body = await readJsonBody(req);
+    if (!ADMIN_PASSWORD || body.password === ADMIN_PASSWORD) {
+      const token = crypto.randomBytes(24).toString('hex');
+      adminSessions.add(token);
+      return sendJson(res, 200, { ok: true, token });
+    }
+    return sendJson(res, 401, { ok: false, error: 'Invalid admin password' });
+  }
+
+  // --- Protected Admin APIs ---
+  if (p.startsWith('/api/admin/')) {
+    if (!isAdminAuthorized(req)) {
+      return sendJson(res, 401, { ok: false, error: 'Admin authentication required' });
+    }
+
+    if (p === '/api/admin/overview' && method === 'GET') {
+      const serverId = url.searchParams.get('serverId') || undefined;
+      const simFpsByServer: Record<string, number> = {};
+      for (const s of state.getAllSummaries()) {
+        if (typeof s.simFps === 'number') simFpsByServer[s.serverId] = s.simFps;
+      }
+      return sendJson(res, 200, {
+        host: serverManager.getHostTelemetry(),
+        managedServers: serverManager.listStatuses(),
+        simFpsByServer,
+        schedules: scheduler.listStatuses(),
+        discord: discordBot.getStatus(),
+        bans: db.listBans(),
+        watchlist: db.listWatchlist(),
+        infractions: db.listInfractions(40),
+        backups: backupManager.listBackups(),
+        chat: db.getRecentChat(80, serverId),
+      });
+    }
+
+    // Server lifecycle actions
+    const serverActionMatch = /^\/api\/admin\/servers\/([^/]+)\/action$/.exec(p);
+    if (serverActionMatch && method === 'POST') {
+      const serverId = decodeURIComponent(serverActionMatch[1]);
+      const body = await readJsonBody(req);
+      const action = String(body.action ?? '');
+
+      if (action === 'start') return sendJson(res, 200, await serverManager.startServer(serverId));
+      if (action === 'stop') return sendJson(res, 200, await serverManager.stopServer(serverId));
+      if (action === 'restart') return sendJson(res, 200, await serverManager.restartServer(serverId));
+      if (action === 'toggle_autorestart') {
+        const ok = serverManager.setAutoRestart(serverId, Boolean(body.value));
+        return sendJson(res, 200, { ok, detail: `Auto-restart set to ${Boolean(body.value)}` });
+      }
+      if (action === 'restart_mission') {
+        return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'restart_mission' }));
+      }
+      if (action === 'load_mission') {
+        return sendJson(
+          res,
+          200,
+          commandBridge.sendCommand(serverId, {
+            action: 'load_mission',
+            missionPath: String(body.missionPath ?? ''),
+          })
+        );
+      }
+      if (action === 'pause' || action === 'unpause') {
+        return sendJson(
+          res,
+          200,
+          commandBridge.sendCommand(serverId, { action: 'set_pause', paused: action === 'pause' })
+        );
+      }
+      return sendJson(res, 400, { ok: false, detail: `Unsupported action: ${action}` });
+    }
+
+    // Scheduler APIs
+    const schedMatch = /^\/api\/admin\/scheduler\/([^/]+)(?:\/([^/]+))?$/.exec(p);
+    if (schedMatch && method === 'POST') {
+      const serverId = decodeURIComponent(schedMatch[1]);
+      const sub = schedMatch[2];
+      if (sub === 'queue-empty-restart') {
+        return sendJson(res, 200, { ok: true, schedule: scheduler.queueRestartWhenEmpty(serverId) });
+      }
+      if (sub === 'cancel-restart') {
+        return sendJson(res, 200, { ok: true, schedule: scheduler.cancelPendingRestart(serverId) });
+      }
+      const body = await readJsonBody(req);
+      const updated = scheduler.updateSchedule(serverId, {
+        restartIntervalHours:
+          typeof body.restartIntervalHours === 'number' ? body.restartIntervalHours : undefined,
+        waitUntilEmpty: typeof body.waitUntilEmpty === 'boolean' ? body.waitUntilEmpty : undefined,
+        autoUpdateHourUtc:
+          body.autoUpdateHourUtc === null || typeof body.autoUpdateHourUtc === 'number'
+            ? (body.autoUpdateHourUtc as number | null)
+            : undefined,
+      });
+      return sendJson(res, 200, { ok: Boolean(updated), schedule: updated });
+    }
+
+    // Mission Browser & .miz Upload APIs
+    const missionMatch = /^\/api\/admin\/missions\/([^/]+)(?:\/([^/]+))?$/.exec(p);
+    if (missionMatch) {
+      const serverId = decodeURIComponent(missionMatch[1]);
+      const sub = missionMatch[2];
+      if (!sub && method === 'GET') {
+        return sendJson(res, 200, {
+          serverId,
+          dir: missionManager.resolveMissionsDir(serverId),
+          missions: missionManager.listMissions(serverId),
+        });
+      }
+      if (sub === 'upload' && method === 'POST') {
+        const filename = url.searchParams.get('filename') || '';
+        try {
+          const raw = await readRawBody(req, 150 * 1024 * 1024);
+          const info = missionManager.saveUploadedMission(serverId, filename, raw);
+          return sendJson(res, 200, { ok: true, mission: info });
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Upload failed',
+          });
+        }
+      }
+      if (sub === 'load' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const filename = String(body.filename ?? '');
+        const match = missionManager.listMissions(serverId).find((m) => m.name === filename);
+        if (!match) return sendJson(res, 404, { ok: false, error: 'Mission file not found' });
+        const cmdRes = commandBridge.sendCommand(serverId, {
+          action: 'load_mission',
+          missionPath: match.fullPath,
+        });
+        return sendJson(res, 200, { ok: cmdRes.ok, detail: `Loading ${match.name} (${cmdRes.detail})` });
+      }
+    }
+
+    // Backup APIs
+    if (p === '/api/admin/backups' && method === 'GET') {
+      return sendJson(res, 200, { backups: backupManager.listBackups() });
+    }
+    if (p === '/api/admin/backups' && method === 'POST') {
+      try {
+        const backup = await backupManager.createBackup();
+        return sendJson(res, 200, { ok: true, backup });
+      } catch (err) {
+        return sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Backup failed',
+        });
+      }
+    }
+    const backupDlMatch = /^\/api\/admin\/backups\/([^/]+)$/.exec(p);
+    if (backupDlMatch && method === 'GET') {
+      const filename = decodeURIComponent(backupDlMatch[1]);
+      const fullPath = backupManager.getBackupPath(filename);
+      if (!fullPath) return sendJson(res, 404, { ok: false, error: 'Backup not found' });
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': `attachment; filename="${path.basename(fullPath)}"`,
+      });
+      fs.createReadStream(fullPath).pipe(res);
+      return;
+    }
+
+    // Live dcs.log Tailer API
+    const logMatch = /^\/api\/admin\/logs\/([^/]+)$/.exec(p);
+    if (logMatch && method === 'GET') {
+      const serverId = decodeURIComponent(logMatch[1]);
+      const lines = Math.min(400, Math.max(20, Number(url.searchParams.get('lines') || 180)));
+      return sendJson(res, 200, logTailer.getTail(serverId, lines));
+    }
+
+    if (p === '/api/admin/dcs-update' && method === 'POST') {
+      return sendJson(res, 200, await serverManager.runDcsUpdater());
+    }
+
+    if (p === '/api/admin/chat' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const serverId = String(body.serverId ?? '');
+      const message = String(body.message ?? '').trim();
+      const author = String(body.author ?? 'Admin');
+      const broadcast = Boolean(body.broadcast);
+      if (!serverId || !message) {
+        return sendJson(res, 400, { ok: false, error: 'serverId and message required' });
+      }
+      const formatted = `[Admin] ${author}: ${message}`;
+      const resCmd = commandBridge.sendCommand(serverId, {
+        action: broadcast ? 'broadcast' : 'send_chat',
+        message: formatted,
+        duration: 15,
+      });
+      const saved = db.addChatMessage({
+        serverId,
+        source: 'web',
+        author,
+        coalition: 'blue',
+        message,
+      });
+      return sendJson(res, 200, { ok: resCmd.ok, detail: resCmd.detail, message: saved });
+    }
+
+    if (p === '/api/admin/kick' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const serverId = String(body.serverId ?? '');
+      const target = String(body.target ?? '');
+      const reason = String(body.reason ?? 'Kicked by server admin');
+      return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'kick', target, reason }));
+    }
+
+    if (p === '/api/admin/spectate' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const serverId = String(body.serverId ?? '');
+      const target = String(body.target ?? '');
+      return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'spectate', target }));
+    }
+
+    // Bans (Permanent & Temporary)
+    if (p === '/api/admin/bans' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const ucid = String(body.ucid ?? '').trim();
+      const playerName = String(body.playerName ?? '').trim();
+      const reason = String(body.reason ?? 'Banned by admin').trim();
+      const durationHours =
+        typeof body.durationHours === 'number' && body.durationHours > 0 ? body.durationHours : null;
+      if (!ucid) return sendJson(res, 400, { ok: false, error: 'ucid required' });
+      const ban = db.addBan(ucid, playerName, reason, 'WebAdmin', durationHours);
+      commandBridge.broadcastToAll({ action: 'ban_ucid', ucid, reason });
+      return sendJson(res, 200, { ok: true, ban });
+    }
+
+    const unbanMatch = /^\/api\/admin\/bans\/([^/]+)$/.exec(p);
+    if (unbanMatch && method === 'DELETE') {
+      const ucid = decodeURIComponent(unbanMatch[1]);
+      const removed = db.removeBan(ucid);
+      commandBridge.broadcastToAll({ action: 'unban_ucid', ucid });
+      return sendJson(res, 200, { ok: removed });
+    }
+
+    // Watchlist APIs
+    if (p === '/api/admin/watchlist' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const ucid = String(body.ucid ?? '').trim();
+      const playerName = String(body.playerName ?? '').trim();
+      const note = String(body.note ?? 'Flagged via Web Admin').trim();
+      if (!ucid) return sendJson(res, 400, { ok: false, error: 'ucid required' });
+      const record = db.addWatch(ucid, playerName, note, 'WebAdmin');
+      return sendJson(res, 200, { ok: true, record });
+    }
+
+    const watchDelMatch = /^\/api\/admin\/watchlist\/([^/]+)$/.exec(p);
+    if (watchDelMatch && method === 'DELETE') {
+      const ucid = decodeURIComponent(watchDelMatch[1]);
+      return sendJson(res, 200, { ok: db.removeWatch(ucid) });
+    }
+
+    return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' });
+  }
+
+  // --- Static Built Frontend ---
+  if (hasWebDist) {
+    const safeRelPath = path.normalize(p).replace(/^(\.\.[/\\])+/, '');
+    let filePath = path.join(webDistDir, safeRelPath === '/' ? 'index.html' : safeRelPath);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(webDistDir, 'index.html');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream' });
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  sendJson(res, 200, {
+    service: 'dcs-command-center',
+    message: 'API & WebSocket relay running. Start web dev server on :5173 or run npm run build.',
+  });
+});
+
+const wsHub = new WsBroadcastHub(httpServer, state);
+const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
+
+async function main() {
+  await udpIngest.start();
+  serverManager.startWatchdog();
+  scheduler.start();
+  backupManager.startScheduled(Number(process.env.BACKUP_INTERVAL_HOURS ?? 6));
+  if (mockSim) {
+    mockSim.start();
+  }
+  await discordBot.start();
+  httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
+    console.log(
+      `[HTTP/WS] DCS Command Center listening on http://0.0.0.0:${HTTP_PORT} (static UI: ${hasWebDist ? 'enabled' : 'dev proxy'})`
+    );
+    if (INGEST_TOKEN) console.log('[UDP Ingest] Shared token authentication enabled.');
+    if (ADMIN_PASSWORD) console.log('[Admin API] Password protection enabled.');
+  });
+}
+
+process.on('SIGINT', async () => {
+  clearInterval(banSyncTimer);
+  mockSim?.stop();
+  scheduler.close();
+  backupManager.close();
+  serverManager.close();
+  discordBot.close();
+  commandBridge.close();
+  wsHub.close();
+  db.close();
+  await udpIngest.close();
+  httpServer.close(() => process.exit(0));
+});
+
+main().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

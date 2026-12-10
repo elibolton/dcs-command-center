@@ -1,0 +1,1390 @@
+-- =============================================================================
+-- DCS Live Moving Map — Dedicated Server Hook (Pure Lua, Zero External DLLs)
+-- =============================================================================
+-- Drop this file and dcs-moving-map-config.lua into:
+--   %USERPROFILE%\Saved Games\<DCS.server>\Scripts\Hooks\
+--
+-- Features:
+--   * No edits to MissionScripting.lua required (survives DCS updates)
+--   * No edits to .miz files required (works automatically on any mission)
+--   * Works even when allow_object_export = false
+--   * Non-blocking batched UDP via DCS's built-in LuaSocket
+-- =============================================================================
+
+local lfs = require("lfs")
+
+local LOG_PREFIX = "[DCSMovingMap] "
+local PROTOCOL_VERSION = 1
+
+-- Default configuration (overridden by dcs-moving-map-config.lua)
+local cfg = {
+    enabled          = true,
+    serverId         = "dcs-server-1",
+    serverName       = "DCS Server #1",
+    host             = "127.0.0.1",
+    port             = 41234,
+    commandHost      = "127.0.0.1",
+    commandPort      = 41235,
+    token            = "",
+    airInterval      = 1.0,
+    weaponInterval   = 0.5,
+    groundInterval   = 5.0,
+    metaInterval     = 2.0,
+    staticInterval   = 10.0,
+    footholdInterval = 4.0,
+    eventInterval    = 0.5,
+    batchSize        = 20,
+    debug            = false,
+}
+
+local function logInfo(msg)
+    net.log(LOG_PREFIX .. tostring(msg))
+end
+
+local function logDebug(msg)
+    if cfg.debug then
+        net.log(LOG_PREFIX .. "[DEBUG] " .. tostring(msg))
+    end
+end
+
+-- Load user configuration
+local function loadConfig()
+    local candidates = {
+        lfs.writedir() .. "Scripts\\Hooks\\dcs-moving-map-config.lua",
+        lfs.writedir() .. "Config\\dcs-moving-map-config.lua",
+    }
+    for _, path in ipairs(candidates) do
+        local f = io.open(path, "r")
+        if f then
+            f:close()
+            local ok, userCfg = pcall(dofile, path)
+            if ok and type(userCfg) == "table" then
+                for k, v in pairs(userCfg) do
+                    cfg[k] = v
+                end
+                logInfo("Loaded config from " .. path .. " (serverId=" .. tostring(cfg.serverId) .. ")")
+                return
+            else
+                logInfo("ERROR loading config " .. path .. ": " .. tostring(userCfg))
+            end
+        end
+    end
+    logInfo("Using default config (no dcs-moving-map-config.lua found).")
+end
+
+loadConfig()
+
+if not cfg.enabled then
+    logInfo("Disabled via configuration.")
+    return
+end
+
+-- Load DCS built-in LuaSocket
+package.path  = package.path  .. ";.\\LuaSocket\\?.lua;" .. lfs.writedir() .. "Scripts\\LuaSocket\\?.lua;"
+package.cpath = package.cpath .. ";.\\LuaSocket\\?.dll;" .. lfs.writedir() .. "Scripts\\LuaSocket\\?.dll;"
+
+local sockOk, socket = pcall(require, "socket")
+if not sockOk or not socket then
+    logInfo("ERROR: Could not load LuaSocket: " .. tostring(socket))
+    return
+end
+
+local udp = nil
+local cmdUdp = nil
+local bannedUcids = {} -- [ucid] = reason
+
+local function initUdp()
+    if udp then
+        pcall(function() udp:close() end)
+    end
+    local s, err = socket.udp()
+    if not s then
+        logInfo("ERROR creating UDP socket: " .. tostring(err))
+        return false
+    end
+    s:settimeout(0) -- strictly non-blocking so DCS never stalls
+    local ok, perr = s:setpeername(cfg.host, cfg.port)
+    if not ok then
+        logInfo("ERROR setting UDP peer " .. tostring(cfg.host) .. ":" .. tostring(cfg.port) .. " - " .. tostring(perr))
+        pcall(function() s:close() end)
+        return false
+    end
+    udp = s
+    logInfo("UDP telemetry ready -> " .. tostring(cfg.host) .. ":" .. tostring(cfg.port))
+
+    -- Non-blocking local UDP command receiver (chat bridge, kick/ban sync, mission control)
+    if cmdUdp then
+        pcall(function() cmdUdp:close() end)
+    end
+    local cs, cerr = socket.udp()
+    if cs then
+        cs:settimeout(0)
+        local bindOk, bindErr = cs:setsockname(cfg.commandHost or "127.0.0.1", tonumber(cfg.commandPort) or 41235)
+        if bindOk then
+            cmdUdp = cs
+            logInfo("UDP command receiver listening on " .. tostring(cfg.commandHost) .. ":" .. tostring(cfg.commandPort))
+        else
+            logInfo("WARN: Could not bind command port " .. tostring(cfg.commandPort) .. ": " .. tostring(bindErr))
+            pcall(function() cs:close() end)
+        end
+    else
+        logInfo("WARN: Could not create command UDP socket: " .. tostring(cerr))
+    end
+    return true
+end
+
+initUdp()
+
+local seq = 0
+local function nextSeq()
+    seq = seq + 1
+    return seq
+end
+
+local function sendJsonPacket(packetTable)
+    if not udp then return end
+    packetTable.v = PROTOCOL_VERSION
+    packetTable.serverId = cfg.serverId
+    packetTable.seq = nextSeq()
+    if cfg.token and cfg.token ~= "" then
+        packetTable.token = cfg.token
+    end
+    local ok, encoded = pcall(net.lua2json, packetTable)
+    if ok and encoded then
+        pcall(function() udp:send(encoded) end)
+    end
+end
+
+-- Send pre-encoded JSON lines produced by the mission collector
+local function sendRawBatchLines(msgType, rawLines, extraFields)
+    if not udp or not rawLines or rawLines == "" then return end
+    local batchId = nextSeq()
+    local chunks = {}
+    for line in string.gmatch(rawLines, "[^\n]+") do
+        if line ~= "" then
+            chunks[#chunks + 1] = line
+        end
+    end
+    local total = #chunks
+    if total == 0 then return end
+
+    local tokenPart = ""
+    if cfg.token and cfg.token ~= "" then
+        tokenPart = ',"token":' .. net.lua2json(cfg.token)
+    end
+    local extraPart = ""
+    if extraFields then
+        for k, v in pairs(extraFields) do
+            extraPart = extraPart .. ',"' .. k .. '":' .. net.lua2json(v)
+        end
+    end
+
+    for idx, itemsJson in ipairs(chunks) do
+        local payload = string.format(
+            '{"v":%d,"serverId":%s%s,"type":%s,"seq":%d,"batchId":%d,"batchIndex":%d,"batchTotal":%d%s,"items":%s}',
+            PROTOCOL_VERSION,
+            net.lua2json(cfg.serverId),
+            tokenPart,
+            net.lua2json(msgType),
+            nextSeq(),
+            batchId,
+            idx,
+            total,
+            extraPart,
+            itemsJson
+        )
+        pcall(function() udp:send(payload) end)
+    end
+end
+
+-- =============================================================================
+-- Mission Scripting Environment (SSE) Collector — Injected via net.dostring_in
+-- Pure Lua, zero io/os/lfs usage, safe under default MissionScripting.lua
+-- =============================================================================
+local MISSION_COLLECTOR_LUA = [=[
+if not _G.__DCSMovingMap then
+    local M = {}
+    _G.__DCSMovingMap = M
+
+    M.weapons = {}
+    M.events = {}
+    M.eventSeq = 0
+    M.maxWeapons = 250
+    M.maxEvents = 120
+
+    local function escStr(s)
+        s = tostring(s or "")
+        s = s:gsub('\\', '\\\\')
+             :gsub('"', '\\"')
+             :gsub('\n', '\\n')
+             :gsub('\r', '\\r')
+             :gsub('\t', '\\t')
+        return '"' .. s .. '"'
+    end
+
+    local function numVal(n, decimals)
+        if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
+            return "0"
+        end
+        if decimals then
+            return string.format("%." .. decimals .. "f", n)
+        end
+        return tostring(n)
+    end
+
+    local function toLL(pt)
+        if not pt then return nil, nil, nil end
+        local ok, lat, lon, alt = pcall(coord.LOtoLL, pt)
+        if not ok or not lat or not lon then return nil, nil, nil end
+        return lat, lon, alt or pt.y or 0
+    end
+
+    local function calcHeadingDeg(pos)
+        if not pos or not pos.x then return 0 end
+        local h = math.deg(math.atan2(pos.x.z, pos.x.x))
+        if h < 0 then h = h + 360 end
+        return h
+    end
+
+    local function calcSpeeds(vel)
+        if not vel then return 0, 0 end
+        local gs = math.sqrt((vel.x or 0)^2 + (vel.z or 0)^2)
+        return gs, (vel.y or 0)
+    end
+
+    local function coalitionStr(c)
+        if c == 1 then return "red"
+        elseif c == 2 then return "blue"
+        else return "neutral" end
+    end
+
+    local function pushEvent(ev)
+        M.eventSeq = M.eventSeq + 1
+        ev.id = M.eventSeq
+        if #M.events >= M.maxEvents then
+            table.remove(M.events, 1)
+        end
+        M.events[#M.events + 1] = ev
+    end
+
+    local function safeUnitInfo(obj)
+        if not obj then return nil, nil, nil, nil, nil, nil end
+        local okExist, exists = pcall(function() return obj:isExist() end)
+        if not okExist or not exists then return nil, nil, nil, nil, nil, nil end
+        local name, uType, coal, lat, lon, alt
+        pcall(function()
+            if obj.getPlayerName then
+                local pn = obj:getPlayerName()
+                if pn and pn ~= "" then name = pn end
+            end
+            if not name and obj.getName then name = obj:getName() end
+            if obj.getTypeName then uType = obj:getTypeName() end
+            if obj.getCoalition then coal = coalitionStr(obj:getCoalition()) end
+            if obj.getPoint then
+                lat, lon, alt = toLL(obj:getPoint())
+            end
+        end)
+        return name, uType, coal, lat, lon, alt
+    end
+
+    local function trackWeapon(wpn, launcherName, coal)
+        if not wpn then return end
+        local okId, wId = pcall(function() return wpn.id_ or tostring(wpn) end)
+        if not okId or not wId then return end
+        -- Count active weapons
+        local count = 0
+        for _ in pairs(M.weapons) do count = count + 1 end
+        if count >= M.maxWeapons then return end
+
+        local wType = "Weapon"
+        local wCat = 0
+        pcall(function()
+            wType = wpn:getTypeName() or "Weapon"
+            local desc = wpn:getDesc()
+            if desc and desc.category then wCat = desc.category end
+        end)
+        -- Skip gun shells (category 0 = SHELL); track missiles (1), rockets (2), bombs (3)
+        if wCat == 0 then return end
+
+        M.weapons[tostring(wId)] = {
+            obj = wpn,
+            type = wType,
+            cat = wCat,
+            launcher = launcherName or "",
+            coalition = coal or "neutral",
+            created = timer.getTime(),
+        }
+    end
+
+    local EVENT_MAP = {}
+    if world and world.event then
+        EVENT_MAP[world.event.S_EVENT_SHOT]          = "shot"
+        EVENT_MAP[world.event.S_EVENT_HIT]           = "hit"
+        EVENT_MAP[world.event.S_EVENT_KILL]          = "kill"
+        EVENT_MAP[world.event.S_EVENT_CRASH]         = "crash"
+        EVENT_MAP[world.event.S_EVENT_DEAD]          = "dead"
+        EVENT_MAP[world.event.S_EVENT_EJECTION]      = "eject"
+        EVENT_MAP[world.event.S_EVENT_TAKEOFF]       = "takeoff"
+        EVENT_MAP[world.event.S_EVENT_LAND]          = "land"
+        EVENT_MAP[world.event.S_EVENT_PILOT_DEAD]    = "pilot_dead"
+        EVENT_MAP[world.event.S_EVENT_BASE_CAPTURED] = "base_captured"
+    end
+
+    local handler = {}
+    function handler:onEvent(event)
+        if not event or not event.id then return end
+        local kind = EVENT_MAP[event.id]
+        if not kind then return end
+
+        local actor, actorType, actorCoal, alat, alon, aalt = safeUnitInfo(event.initiator)
+        local target, targetType, targetCoal, tlat, tlon, talt = safeUnitInfo(event.target)
+        local weaponName = nil
+        if event.weapon then
+            pcall(function() weaponName = event.weapon:getTypeName() end)
+        end
+
+        if kind == "shot" and event.weapon then
+            trackWeapon(event.weapon, actor, actorCoal)
+        end
+
+        -- Avoid spamming "dead" events for minor scenery; only keep named units or kills
+        if kind == "dead" and not actor then return end
+
+        local lat = tlat or alat
+        local lon = tlon or alon
+        local alt = talt or aalt
+        if event.place and not lat then
+            pcall(function()
+                local pl, pn, pa = toLL(event.place:getPoint())
+                lat, lon, alt = pl, pn, pa
+                if not target and event.place.getName then
+                    target = event.place:getName()
+                end
+            end)
+        end
+
+        pushEvent({
+            t = event.time or timer.getTime(),
+            kind = kind,
+            actor = actor or "",
+            actorType = actorType or "",
+            actorCoalition = actorCoal or "neutral",
+            target = target or "",
+            targetType = targetType or "",
+            targetCoalition = targetCoal or "neutral",
+            weapon = weaponName or "",
+            lat = lat,
+            lon = lon,
+            alt = alt,
+        })
+    end
+
+    world.addEventHandler(handler)
+
+    function M.getMeta()
+        local theatre = (env and env.mission and env.mission.theatre) or "Caucasus"
+        local startTime = (env and env.mission and env.mission.start_time) or 0
+        local mTime = timer.getTime() or 0
+        local bLat, bLon = nil, nil
+        local rLat, rLon = nil, nil
+        pcall(function()
+            local bp = coalition.getMainRefPoint(coalition.side.BLUE)
+            if bp then bLat, bLon = toLL(bp) end
+        end)
+        pcall(function()
+            local rp = coalition.getMainRefPoint(coalition.side.RED)
+            if rp then rLat, rLon = toLL(rp) end
+        end)
+
+        local weatherJson = nil
+        pcall(function()
+            local w = env and env.mission and env.mission.weather
+            if w then
+                local wind = (w.wind and w.wind.atGround) or {}
+                local windSpd = wind.speed or 0
+                local windDir = ((wind.dir or 0) + 180) % 360 -- DCS wind.dir is "to", convert to meteorological "from"
+                local tempC = (w.season and w.season.temperature) or 20
+                local qnhMm = w.qnh or 760
+                local qnhHpa = qnhMm * 1.33322
+                local qnhInHg = qnhMm / 25.4
+                local cloudBaseM = (w.clouds and w.clouds.base) or 0
+                weatherJson = '{"windDir":' .. numVal(windDir, 0)
+                    .. ',"windKts":' .. numVal(windSpd * 1.94384, 0)
+                    .. ',"tempC":' .. numVal(tempC, 1)
+                    .. ',"qnhHpa":' .. numVal(qnhHpa, 0)
+                    .. ',"qnhInHg":' .. numVal(qnhInHg, 2)
+                    .. ',"cloudBaseFt":' .. numVal(cloudBaseM * 3.28084, 0)
+                    .. '}'
+            end
+        end)
+
+        local parts = {
+            '"theatre":' .. escStr(theatre),
+            '"missionTime":' .. numVal(mTime, 1),
+            '"startTime":' .. numVal(startTime, 0),
+        }
+        if bLat and bLon then
+            parts[#parts + 1] = '"blueBullseye":{"lat":' .. numVal(bLat, 5) .. ',"lon":' .. numVal(bLon, 5) .. '}'
+        end
+        if rLat and rLon then
+            parts[#parts + 1] = '"redBullseye":{"lat":' .. numVal(rLat, 5) .. ',"lon":' .. numVal(rLon, 5) .. '}'
+        end
+        if weatherJson then
+            parts[#parts + 1] = '"weather":' .. weatherJson
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+
+    local function encodeUnitsForCategories(categories, batchSize)
+        batchSize = batchSize or 20
+        local batches = {}
+        local current = {}
+
+        local sides = { coalition.side.BLUE, coalition.side.RED, coalition.side.NEUTRAL }
+        for _, side in ipairs(sides) do
+            local coal = coalitionStr(side)
+            for _, catEntry in ipairs(categories) do
+                local okG, groups = pcall(coalition.getGroups, side, catEntry.id)
+                if okG and groups then
+                    for _, grp in ipairs(groups) do
+                        local okGrp, gName = pcall(function() return grp:getName() end)
+                        local okUnits, units = pcall(function() return grp:getUnits() end)
+                        if okGrp and okUnits and units then
+                            for _, u in ipairs(units) do
+                                local okU, exists = pcall(function() return u:isExist() and u:isActive() end)
+                                if okU and exists then
+                                    local okData, itemJson = pcall(function()
+                                        local pt = u:getPoint()
+                                        local lat, lon, alt = toLL(pt)
+                                        if not lat or not lon then return nil end
+                                        local pos = u:getPosition()
+                                        local vel = u:getVelocity()
+                                        local hdg = calcHeadingDeg(pos)
+                                        local gs, vs = calcSpeeds(vel)
+                                        local uId = tostring(u:getID())
+                                        local uName = u:getName() or uId
+                                        local uType = u:getTypeName() or "Unknown"
+                                        local pName = ""
+                                        if u.getPlayerName then
+                                            local pn = u:getPlayerName()
+                                            if pn then pName = pn end
+                                        end
+                                        local fuel = -1
+                                        if u.getFuel then
+                                            local f = u:getFuel()
+                                            if type(f) == "number" then fuel = f end
+                                        end
+                                        local life = 1
+                                        if u.getLife and u.getLife0 then
+                                            local l0 = u:getLife0() or 1
+                                            if l0 > 0 then life = math.min(1, math.max(0, (u:getLife() or 0) / l0)) end
+                                        end
+                                        local radar = false
+                                        if u.getRadar then
+                                            local rActive = u:getRadar()
+                                            radar = (rActive == true)
+                                        end
+
+                                        return '{"id":' .. escStr(uId)
+                                            .. ',"name":' .. escStr(uName)
+                                            .. ',"group":' .. escStr(gName or "")
+                                            .. ',"type":' .. escStr(uType)
+                                            .. ',"player":' .. escStr(pName)
+                                            .. ',"coalition":' .. escStr(coal)
+                                            .. ',"cat":' .. escStr(catEntry.label)
+                                            .. ',"lat":' .. numVal(lat, 5)
+                                            .. ',"lon":' .. numVal(lon, 5)
+                                            .. ',"alt":' .. numVal(alt, 1)
+                                            .. ',"hdg":' .. numVal(hdg, 1)
+                                            .. ',"spd":' .. numVal(gs, 1)
+                                            .. ',"vs":' .. numVal(vs, 1)
+                                            .. ',"fuel":' .. numVal(fuel, 3)
+                                            .. ',"life":' .. numVal(life, 2)
+                                            .. ',"radar":' .. (radar and "true" or "false")
+                                            .. '}'
+                                    end)
+                                    if okData and itemJson then
+                                        current[#current + 1] = itemJson
+                                        if #current >= batchSize then
+                                            batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+                                            current = {}
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if #current > 0 then
+            batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+        end
+        if #batches == 0 then
+            return "[]"
+        end
+        return table.concat(batches, "\n")
+    end
+
+    function M.getAirUnits(batchSize)
+        return encodeUnitsForCategories({
+            { id = Group.Category.AIRPLANE,   label = "plane" },
+            { id = Group.Category.HELICOPTER, label = "heli"  },
+        }, batchSize)
+    end
+
+    function M.getGroundUnits(batchSize)
+        return encodeUnitsForCategories({
+            { id = Group.Category.GROUND, label = "ground" },
+            { id = Group.Category.SHIP,   label = "ship"   },
+        }, batchSize)
+    end
+
+    function M.getWeapons(batchSize)
+        batchSize = batchSize or 25
+        local batches = {}
+        local current = {}
+        local now = timer.getTime()
+        local toRemove = {}
+
+        for id, rec in pairs(M.weapons) do
+            local okE, exists = pcall(function() return rec.obj and rec.obj:isExist() end)
+            if not okE or not exists or (now - rec.created > 300) then
+                toRemove[#toRemove + 1] = id
+            else
+                local okData, itemJson = pcall(function()
+                    local pt = rec.obj:getPoint()
+                    local lat, lon, alt = toLL(pt)
+                    if not lat or not lon then return nil end
+                    local pos = rec.obj:getPosition()
+                    local vel = rec.obj:getVelocity()
+                    local hdg = calcHeadingDeg(pos)
+                    local gs = calcSpeeds(vel)
+                    return '{"id":' .. escStr(id)
+                        .. ',"type":' .. escStr(rec.type)
+                        .. ',"coalition":' .. escStr(rec.coalition)
+                        .. ',"launcher":' .. escStr(rec.launcher)
+                        .. ',"lat":' .. numVal(lat, 5)
+                        .. ',"lon":' .. numVal(lon, 5)
+                        .. ',"alt":' .. numVal(alt, 1)
+                        .. ',"hdg":' .. numVal(hdg, 1)
+                        .. ',"spd":' .. numVal(gs, 1)
+                        .. '}'
+                end)
+                if okData and itemJson then
+                    current[#current + 1] = itemJson
+                    if #current >= batchSize then
+                        batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+                        current = {}
+                    end
+                end
+            end
+        end
+
+        for _, id in ipairs(toRemove) do
+            M.weapons[id] = nil
+        end
+
+        if #current > 0 then
+            batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+        end
+        if #batches == 0 then
+            return "[]"
+        end
+        return table.concat(batches, "\n")
+    end
+
+    function M.getAirbases(batchSize)
+        batchSize = batchSize or 25
+        local batches = {}
+        local current = {}
+        local okA, bases = pcall(world.getAirbases)
+        if okA and bases then
+            for _, ab in ipairs(bases) do
+                local okData, itemJson = pcall(function()
+                    local pt = ab:getPoint()
+                    local lat, lon, alt = toLL(pt)
+                    if not lat or not lon then return nil end
+                    local name = ab:getName() or "Airbase"
+                    local id = tostring(ab:getID() or name)
+                    local coal = coalitionStr(ab:getCoalition())
+                    local desc = ab:getDesc()
+                    local cat = "airdrome"
+                    if desc and desc.category == Airbase.Category.HELIPAD then
+                        cat = "helipad"
+                    elseif desc and desc.category == Airbase.Category.SHIP then
+                        cat = "ship"
+                    end
+                    return '{"id":' .. escStr(id)
+                        .. ',"name":' .. escStr(name)
+                        .. ',"coalition":' .. escStr(coal)
+                        .. ',"cat":' .. escStr(cat)
+                        .. ',"lat":' .. numVal(lat, 5)
+                        .. ',"lon":' .. numVal(lon, 5)
+                        .. ',"alt":' .. numVal(alt, 1)
+                        .. '}'
+                end)
+                if okData and itemJson then
+                    current[#current + 1] = itemJson
+                    if #current >= batchSize then
+                        batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+                        current = {}
+                    end
+                end
+            end
+        end
+        if #current > 0 then
+            batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+        end
+        if #batches == 0 then
+            return "[]"
+        end
+        return table.concat(batches, "\n")
+    end
+
+    function M.getMarks(batchSize)
+        batchSize = batchSize or 20
+        local batches = {}
+        local current = {}
+        local okM, marks = pcall(world.getMarkPanels)
+        if okM and marks then
+            for _, mk in ipairs(marks) do
+                local okData, itemJson = pcall(function()
+                    if not mk.pos then return nil end
+                    local lat, lon = toLL(mk.pos)
+                    if not lat or not lon then return nil end
+                    local coal = "neutral"
+                    if mk.coalition == 1 then coal = "red"
+                    elseif mk.coalition == 2 then coal = "blue" end
+                    return '{"id":' .. escStr(tostring(mk.idx or ""))
+                        .. ',"coalition":' .. escStr(coal)
+                        .. ',"author":' .. escStr(mk.author or "")
+                        .. ',"text":' .. escStr(mk.text or "")
+                        .. ',"lat":' .. numVal(lat, 5)
+                        .. ',"lon":' .. numVal(lon, 5)
+                        .. '}'
+                end)
+                if okData and itemJson then
+                    current[#current + 1] = itemJson
+                    if #current >= batchSize then
+                        batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+                        current = {}
+                    end
+                end
+            end
+        end
+        if #current > 0 then
+            batches[#batches + 1] = "[" .. table.concat(current, ",") .. "]"
+        end
+        if #batches == 0 then
+            return "[]"
+        end
+        return table.concat(batches, "\n")
+    end
+
+    function M.drainEvents()
+        if #M.events == 0 then return "" end
+        local items = {}
+        for _, ev in ipairs(M.events) do
+            local parts = {
+                '"id":' .. numVal(ev.id, 0),
+                '"t":' .. numVal(ev.t, 1),
+                '"kind":' .. escStr(ev.kind),
+                '"actor":' .. escStr(ev.actor),
+                '"actorType":' .. escStr(ev.actorType),
+                '"actorCoalition":' .. escStr(ev.actorCoalition),
+                '"target":' .. escStr(ev.target),
+                '"targetType":' .. escStr(ev.targetType),
+                '"targetCoalition":' .. escStr(ev.targetCoalition),
+                '"weapon":' .. escStr(ev.weapon),
+            }
+            if ev.lat and ev.lon then
+                parts[#parts + 1] = '"lat":' .. numVal(ev.lat, 5)
+                parts[#parts + 1] = '"lon":' .. numVal(ev.lon, 5)
+            end
+            items[#items + 1] = "{" .. table.concat(parts, ",") .. "}"
+        end
+        M.events = {}
+        return "[" .. table.concat(items, ",") .. "]"
+    end
+
+    -- =========================================================================
+    -- Auto-detecting Leka's Foothold 6.6+ / ZoneCommander v2 collector (_G.bc)
+    -- Matches exact zoneCommanderv2.lua structures with safe fallbacks.
+    -- =========================================================================
+    function M.getFoothold()
+        local bc = _G.bc
+        if type(bc) ~= "table" then return "" end
+
+        local zonesJson = {}
+        local connsJson = {}
+        local contribsJson = {}
+        local jtacsJson = {}
+        local csarsJson = {}
+        local sideMissionsJson = {}
+        local ctldCratesJson = {}
+        local supportHintsJson = {}
+        local zoneCoords = {}
+
+        -- 1. Zones from bc.zones (ZoneCommander instances)
+        pcall(function()
+            if type(bc.zones) ~= "table" then return end
+            for key, z in pairs(bc.zones) do
+                if type(z) == "table" and z.isHidden ~= true then
+                    pcall(function()
+                        local zName = z.zone or z.name or tostring(key)
+                        local tz = trigger and trigger.misc and trigger.misc.getZone(zName)
+                        local pt = (tz and tz.point) or (z._cz and z._cz.point) or z.point
+                        if not pt then return end
+                        local lat, lon, alt = toLL(pt)
+                        if not lat or not lon then return end
+                        zoneCoords[zName] = { lat = lat, lon = lon }
+
+                        local radius = (tz and tz.radius) or (z._cz and z._cz.radius) or z.radius or 2500
+                        local sideNum = tonumber(z.side) or 0
+                        local side = coalitionStr(sideNum)
+
+                        -- Leka ZoneCommander v2 tracks upgradesUsed / upgradesUsedBlue / upgradesUsedRed
+                        local level = tonumber(z.level)
+                        if not level then
+                            if sideNum == 2 then
+                                level = tonumber(z.upgradesUsedBlue) or tonumber(z.upgradesUsed) or 0
+                            elseif sideNum == 1 then
+                                level = tonumber(z.upgradesUsedRed) or tonumber(z.upgradesUsed) or 0
+                            else
+                                level = 0
+                            end
+                        end
+                        local maxLevel = tonumber(z._supplyMenuTotalUpgrades) or 0
+                        if maxLevel <= 0 and type(z.upgrades) == "table" then
+                            local sideUp = z.upgrades[sideNum == 2 and "blue" or "red"] or z.upgrades[sideNum] or z.upgrades
+                            if type(sideUp) == "table" then
+                                maxLevel = #sideUp
+                            end
+                        end
+                        if maxLevel <= 0 then maxLevel = math.max(level, 3) end
+
+                        local critTotal, critAlive = 0, 0
+                        if type(z.criticalObjects) == "table" then
+                            for _, objName in pairs(z.criticalObjects) do
+                                critTotal = critTotal + 1
+                                local st = StaticObject.getByName(tostring(objName))
+                                if st and st:isExist() and (st:getLife() or 0) > 1 then
+                                    critAlive = critAlive + 1
+                                end
+                            end
+                        end
+
+                        local active = (z.active ~= false)
+                        local flavor = z.flavorText or z.description or (z.facility and z.facility ~= "none" and ("Facility: " .. tostring(z.facility)) or "")
+                        zonesJson[#zonesJson + 1] = '{"name":' .. escStr(zName)
+                            .. ',"lat":' .. numVal(lat, 5)
+                            .. ',"lon":' .. numVal(lon, 5)
+                            .. ',"altM":' .. numVal(alt, 0)
+                            .. ',"radiusM":' .. numVal(radius, 0)
+                            .. ',"side":' .. escStr(side)
+                            .. ',"level":' .. numVal(level, 0)
+                            .. ',"maxLevel":' .. numVal(maxLevel, 0)
+                            .. ',"active":' .. (active and "true" or "false")
+                            .. ',"criticalAlive":' .. numVal(critAlive, 0)
+                            .. ',"criticalTotal":' .. numVal(critTotal, 0)
+                            .. ',"flavorText":' .. escStr(flavor)
+                            .. '}'
+                    end)
+                end
+            end
+        end)
+
+        -- 2. Supply / frontline connections from bc.connections
+        pcall(function()
+            if type(bc.connections) ~= "table" then return end
+            for _, c in ipairs(bc.connections) do
+                if type(c) == "table" and c.from and c.to then
+                    connsJson[#connsJson + 1] = '{"from":' .. escStr(c.from) .. ',"to":' .. escStr(c.to) .. '}'
+                end
+            end
+        end)
+
+        -- 3. Coalition credits & per-player unclaimed credits + Foothold rank
+        local blueCredits, redCredits = 0, 0
+        pcall(function()
+            if type(bc.accounts) == "table" then
+                redCredits  = tonumber(bc.accounts[1]) or tonumber(bc.accounts["red"])  or 0
+                blueCredits = tonumber(bc.accounts[2]) or tonumber(bc.accounts["blue"]) or 0
+            end
+        end)
+        pcall(function()
+            local seenPlayers = {}
+            local function addPlayerContrib(pName, unclaimed)
+                if not pName or pName == "" or seenPlayers[pName] then return end
+                seenPlayers[pName] = true
+                local rankStr = ""
+                pcall(function()
+                    if bc.getPlayerRank then
+                        local rIdx = bc:getPlayerRank(pName)
+                        if rIdx and bc.rankNames and bc.rankNames[rIdx] then
+                            rankStr = tostring(bc.rankNames[rIdx])
+                        end
+                    end
+                end)
+                contribsJson[#contribsJson + 1] = escStr(pName) .. ':{"credits":' .. numVal(unclaimed or 0, 0)
+                    .. ',"rank":' .. escStr(rankStr) .. '}'
+            end
+
+            -- Leka Foothold stores bc.playerContributions[coalitionSide][playerName] = unclaimedCredits
+            if type(bc.playerContributions) == "table" then
+                for _, sideId in ipairs({ 2, 1 }) do
+                    local tbl = bc.playerContributions[sideId]
+                    if type(tbl) == "table" then
+                        for pName, cr in pairs(tbl) do
+                            addPlayerContrib(tostring(pName), tonumber(cr) or 0)
+                        end
+                    end
+                end
+            end
+            -- Also include online players who have 0 unclaimed credits so their rank still displays
+            for _, sideId in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
+                local okP, players = pcall(coalition.getPlayers, sideId)
+                if okP and players then
+                    for _, u in ipairs(players) do
+                        local okN, pn = pcall(function() return u:getPlayerName() end)
+                        if okN and pn and pn ~= "" then
+                            addPlayerContrib(pn, 0)
+                        end
+                    end
+                end
+            end
+        end)
+
+        -- 4. Active JTACs (Leka bc.pveJtacsById or CTLD JTAC tables)
+        pcall(function()
+            local function emitJtac(jId, jName, code, tgtName, tgtType, lat, lon, alt)
+                if not lat or not lon then return end
+                jtacsJson[#jtacsJson + 1] = '{"id":' .. escStr(jId)
+                    .. ',"name":' .. escStr(jName)
+                    .. ',"laserCode":' .. escStr(tostring(code or 1688))
+                    .. ',"targetName":' .. escStr(tgtName or "Target")
+                    .. ',"targetType":' .. escStr(tgtType or "")
+                    .. ',"lat":' .. numVal(lat, 5)
+                    .. ',"lon":' .. numVal(lon, 5)
+                    .. ',"alt":' .. numVal(alt or 0, 0)
+                    .. '}'
+            end
+
+            if type(bc.pveJtacsById) == "table" then
+                for jId, j in pairs(bc.pveJtacsById) do
+                    if type(j) == "table" and j.target then
+                        pcall(function()
+                            local u = (type(j.target) == "table" and j.target.getPoint and j.target) or Unit.getByName(tostring(j.target))
+                            if u and u:isExist() then
+                                local lat, lon, alt = toLL(u:getPoint())
+                                emitJtac(tostring(jId), j.name or tostring(jId), j.laserCode, u:getName(), u:getTypeName(), lat, lon, alt)
+                            end
+                        end)
+                    end
+                end
+            end
+        end)
+
+        -- 5. Active CSAR downed pilots (MOOSE CSAR or standalone csar global)
+        pcall(function()
+            local csarObj = _G.Foothold_csar or _G.my_csar or _G.csar
+            local csarList = csarObj and (csarObj.downedPilots or csarObj.woundedGroups)
+            if type(csarList) == "table" then
+                for cKey, c in pairs(csarList) do
+                    if type(c) == "table" and (c.point or c.coordinate) then
+                        pcall(function()
+                            local pt = c.point or (c.coordinate and c.coordinate:GetVec3())
+                            local lat, lon = toLL(pt)
+                            if lat and lon then
+                                csarsJson[#csarsJson + 1] = '{"id":' .. escStr(tostring(cKey))
+                                    .. ',"pilotName":' .. escStr(c.desc or c.player or c.name or tostring(cKey))
+                                    .. ',"freq":' .. escStr(tostring(c.frequency or c.freq or "ADF"))
+                                    .. ',"lat":' .. numVal(lat, 5)
+                                    .. ',"lon":' .. numVal(lon, 5)
+                                    .. '}'
+                            end
+                        end)
+                    end
+                end
+            end
+        end)
+
+        -- 6. Active Leka Foothold dynamic CAS / SEAD / RECON missions
+        pcall(function()
+            local function collectSlots(slotsTbl, kindLabel)
+                if type(slotsTbl) ~= "table" then return end
+                local list = slotsTbl.slots or slotsTbl
+                if type(list) ~= "table" then return end
+                for idx, slot in pairs(list) do
+                    if type(slot) == "table" and slot.active == true and slot.targetZone then
+                        local zName = tostring(slot.targetZone)
+                        local zc = zoneCoords[zName]
+                        sideMissionsJson[#sideMissionsJson + 1] = '{"id":' .. escStr(kindLabel .. "-" .. tostring(idx))
+                            .. ',"title":' .. escStr(kindLabel .. ": " .. zName)
+                            .. ',"kind":' .. escStr(kindLabel)
+                            .. ',"reward":' .. numVal(tonumber(slot.reward) or 0, 0)
+                            .. ',"zoneName":' .. escStr(zName)
+                            .. (zc and (',"lat":' .. numVal(zc.lat, 5) .. ',"lon":' .. numVal(zc.lon, 5)) or "")
+                            .. '}'
+                    end
+                end
+            end
+            collectSlots(bc.casMissions, "CAS")
+            collectSlots(bc.seadMissions, "SEAD")
+            collectSlots(bc.reconMissions, "RECON")
+        end)
+
+        -- 7. Live Tanker / Shell Radio & TACAN from Leka's bc.supportRadioSettings
+        pcall(function()
+            local srs = bc.supportRadioSettings
+            if type(srs) ~= "table" then return end
+            local function addHint(keyName, s)
+                if type(s) ~= "table" then return end
+                local tacan = s.tacan and tostring(s.tacan) or ""
+                local freq = s.freq and (tostring(s.freq) .. " MHz") or ""
+                if tacan ~= "" or freq ~= "" then
+                    supportHintsJson[#supportHintsJson + 1] = escStr(keyName)
+                        .. ':{"tacan":' .. escStr(tacan) .. ',"freq":' .. escStr(freq) .. '}'
+                end
+            end
+            if type(srs.shell) == "table" then addHint("shell", srs.shell) end
+            if type(srs.tankers) == "table" then
+                local blueT = srs.tankers[2] or srs.tankers["blue"]
+                if type(blueT) == "table" then
+                    for kind, st in pairs(blueT) do
+                        addHint(tostring(kind), st)
+                    end
+                end
+            end
+        end)
+
+        -- 8. Dropped CTLD supply crates on the ground (Foothold_ctld)
+        pcall(function()
+            local ctldObj = _G.Foothold_ctld or _G.ctld
+            local cratesTbl = ctldObj and (ctldObj.droppedCrates or ctldObj.spawnedCrates or ctldObj.InFieldCrates)
+            if type(cratesTbl) ~= "table" then return end
+            local count = 0
+            for cKey, c in pairs(cratesTbl) do
+                if count >= 40 then break end
+                if type(c) == "table" then
+                    pcall(function()
+                        local stName = c.name or c.staticName or (c.static and c.static.GetName and c.static:GetName())
+                        local st = stName and StaticObject.getByName(tostring(stName))
+                        local pt = (st and st:isExist() and st:getPoint()) or c.point
+                        if not pt then return end
+                        local lat, lon = toLL(pt)
+                        if not lat or not lon then return end
+                        count = count + 1
+                        ctldCratesJson[#ctldCratesJson + 1] = '{"id":' .. escStr(tostring(stName or cKey))
+                            .. ',"name":' .. escStr(tostring(c.desc or c.type or c.crateType or "CTLD Crate"))
+                            .. ',"coalition":' .. escStr(coalitionStr(c.side or 2))
+                            .. ',"lat":' .. numVal(lat, 5)
+                            .. ',"lon":' .. numVal(lon, 5)
+                            .. '}'
+                    end)
+                end
+            end
+        end)
+
+        return '{"active":true'
+            .. ',"blueCredits":' .. numVal(blueCredits, 0)
+            .. ',"redCredits":' .. numVal(redCredits, 0)
+            .. ',"zones":[' .. table.concat(zonesJson, ",") .. ']'
+            .. ',"connections":[' .. table.concat(connsJson, ",") .. ']'
+            .. ',"playerContributions":{' .. table.concat(contribsJson, ",") .. '}'
+            .. ',"jtacs":[' .. table.concat(jtacsJson, ",") .. ']'
+            .. ',"csars":[' .. table.concat(csarsJson, ",") .. ']'
+            .. ',"sideMissions":[' .. table.concat(sideMissionsJson, ",") .. ']'
+            .. ',"ctldCrates":[' .. table.concat(ctldCratesJson, ",") .. ']'
+            .. ',"supportHints":{' .. table.concat(supportHintsJson, ",") .. '}'
+            .. '}'
+    end
+end
+return "OK"
+]=]
+
+local missionInjected = false
+local lastAir      = 0
+local lastWeapon   = 0
+local lastGround   = 0
+local lastMeta     = 0
+local lastStatic   = 0
+local lastFoothold = 0
+local lastEvent    = 0
+local frameCounter = 0
+local lastFpsTime  = 0
+local currentSimFps = 0
+
+local function ensureMissionInjected()
+    local res, ok = net.dostring_in("mission", MISSION_COLLECTOR_LUA)
+    if ok then
+        missionInjected = true
+        logDebug("Mission collector injected.")
+    else
+        logDebug("Mission collector inject pending: " .. tostring(res))
+    end
+    return ok
+end
+
+local function collectPlayers()
+    local list = {}
+    local ok, ids = pcall(net.get_player_list)
+    if not ok or not ids then return list end
+    for _, pid in ipairs(ids) do
+        local okP, info = pcall(net.get_player_info, pid)
+        if okP and info then
+            local side = "neutral"
+            if info.side == 1 then side = "red"
+            elseif info.side == 2 then side = "blue" end
+            list[#list + 1] = {
+                id = pid,
+                ucid = tostring(info.ucid or ""),
+                name = info.name or ("Player " .. tostring(pid)),
+                coalition = side,
+                slot = tostring(info.slot or ""),
+                ping = info.ping or 0,
+            }
+        end
+    end
+    return list
+end
+
+local function pushMeta()
+    local metaJson, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
+    if not ok or not metaJson or metaJson == "" then
+        ensureMissionInjected()
+        return
+    end
+    local okDec, missionMeta = pcall(net.json2lua, metaJson)
+    if not okDec or type(missionMeta) ~= "table" then return end
+
+    local missionName = "Unknown Mission"
+    pcall(function()
+        local mn = DCS.getMissionName()
+        if mn and mn ~= "" then missionName = mn end
+    end)
+
+    sendJsonPacket({
+        type = "meta",
+        serverName = cfg.serverName,
+        missionName = missionName,
+        theatre = missionMeta.theatre or "Caucasus",
+        missionTime = missionMeta.missionTime or 0,
+        startTime = missionMeta.startTime or 0,
+        simFps = currentSimFps,
+        blueBullseye = missionMeta.blueBullseye,
+        redBullseye = missionMeta.redBullseye,
+        weather = missionMeta.weather,
+        players = collectPlayers(),
+    })
+end
+
+local function pushFoothold()
+    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
+    if not ok or not raw or raw == "" then return end
+    local okDec, fh = pcall(net.json2lua, raw)
+    if not okDec or type(fh) ~= "table" then return end
+
+    -- Send Foothold overview (economy, connections, JTACs, CSARs, side missions)
+    sendJsonPacket({
+        type = "foothold_meta",
+        blueCredits = fh.blueCredits or 0,
+        redCredits = fh.redCredits or 0,
+        connections = fh.connections or {},
+        playerContributions = fh.playerContributions or {},
+        jtacs = fh.jtacs or {},
+        csars = fh.csars or {},
+        sideMissions = fh.sideMissions or {},
+        ctldCrates = fh.ctldCrates or {},
+        supportHints = fh.supportHints or {},
+    })
+
+    -- Send Foothold zones in safe UDP batches
+    local zones = fh.zones or {}
+    local totalZones = #zones
+    if totalZones > 0 then
+        local bSize = math.max(5, math.min(cfg.batchSize or 20, 15))
+        local totalBatches = math.ceil(totalZones / bSize)
+        local bId = nextSeq()
+        for b = 1, totalBatches do
+            local chunk = {}
+            local sIdx = (b - 1) * bSize + 1
+            local eIdx = math.min(totalZones, b * bSize)
+            for i = sIdx, eIdx do
+                chunk[#chunk + 1] = zones[i]
+            end
+            sendJsonPacket({
+                type = "foothold_zones",
+                batchId = bId,
+                batchIndex = b,
+                batchTotal = totalBatches,
+                items = chunk,
+            })
+        end
+    end
+end
+
+local function pushCategory(msgType, fnCall, extraFields)
+    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and " .. fnCall .. " or ''")
+    if ok and raw and raw ~= "" then
+        sendRawBatchLines(msgType, raw, extraFields)
+    elseif not ok then
+        missionInjected = false
+    end
+end
+
+local function findPlayerId(target)
+    local ok, ids = pcall(net.get_player_list)
+    if not ok or not ids then return nil end
+    local tStr = tostring(target or "")
+    local tLower = tStr:lower()
+    for _, pid in ipairs(ids) do
+        local okP, info = pcall(net.get_player_info, pid)
+        if okP and info then
+            if tostring(pid) == tStr or tostring(info.ucid or "") == tStr or tostring(info.name or ""):lower() == tLower then
+                return pid
+            end
+        end
+    end
+    return nil
+end
+
+local function pollIncomingCommands()
+    if not cmdUdp then return end
+    for _ = 1, 10 do
+        local data = cmdUdp:receive()
+        if not data then break end
+        local okDec, cmd = pcall(net.json2lua, data)
+        if okDec and type(cmd) == "table" then
+            if cfg.token and cfg.token ~= "" and cmd.token ~= cfg.token then
+                logDebug("Dropped unauthorized command packet.")
+            else
+                local action = cmd.action
+                if action == "send_chat" and cmd.message then
+                    pcall(net.send_chat, tostring(cmd.message), true)
+                elseif action == "send_chat_to" and cmd.target and cmd.message then
+                    local pid = findPlayerId(cmd.target)
+                    if pid then
+                        pcall(net.send_chat_to, tostring(cmd.message), pid)
+                    end
+                elseif action == "broadcast" and cmd.message then
+                    local msg = tostring(cmd.message):gsub("\\", "\\\\"):gsub("'", "\\'")
+                    local dur = tonumber(cmd.duration) or 15
+                    pcall(net.dostring_in, "mission", "trigger.action.outText('" .. msg .. "', " .. tostring(dur) .. ", false)")
+                    pcall(net.send_chat, tostring(cmd.message), true)
+                elseif action == "kick" and cmd.target then
+                    local pid = findPlayerId(cmd.target)
+                    if pid then
+                        pcall(net.kick, pid, tostring(cmd.reason or "Kicked by server admin"))
+                        logInfo("Kicked player " .. tostring(cmd.target))
+                    end
+                elseif action == "spectate" and cmd.target then
+                    local pid = findPlayerId(cmd.target)
+                    if pid then
+                        pcall(net.force_player_slot, pid, 0, "")
+                        logInfo("Moved player to spectators: " .. tostring(cmd.target))
+                    end
+                elseif action == "ban_ucid" and cmd.ucid then
+                    local ucid = tostring(cmd.ucid)
+                    bannedUcids[ucid] = tostring(cmd.reason or "Banned by server admin")
+                    local pid = findPlayerId(ucid)
+                    if pid then
+                        pcall(net.kick, pid, "Banned: " .. bannedUcids[ucid])
+                    end
+                    logInfo("Added UCID ban: " .. ucid)
+                elseif action == "unban_ucid" and cmd.ucid then
+                    bannedUcids[tostring(cmd.ucid)] = nil
+                    logInfo("Removed UCID ban: " .. tostring(cmd.ucid))
+                elseif action == "sync_bans" and type(cmd.bans) == "table" then
+                    bannedUcids = {}
+                    for ucid, reason in pairs(cmd.bans) do
+                        bannedUcids[tostring(ucid)] = tostring(reason or "Banned")
+                    end
+                    logDebug("Synced UCID ban list.")
+                elseif action == "load_mission" and cmd.missionPath then
+                    logInfo("Loading mission: " .. tostring(cmd.missionPath))
+                    pcall(net.load_mission, tostring(cmd.missionPath))
+                elseif action == "restart_mission" then
+                    local okF, fname = pcall(DCS.getMissionFilename)
+                    if okF and fname and fname ~= "" then
+                        logInfo("Restarting current mission: " .. tostring(fname))
+                        pcall(net.load_mission, fname)
+                    end
+                elseif action == "set_pause" then
+                    pcall(DCS.setPause, cmd.paused == true)
+                end
+            end
+        end
+    end
+end
+
+-- =============================================================================
+-- DCS Server Callbacks
+-- =============================================================================
+local callbacks = {}
+
+function callbacks.onPlayerTryConnect(addr, name, ucid, playerID)
+    if not DCS.isServer() then return end
+    if ucid and bannedUcids[tostring(ucid)] then
+        logInfo("Blocked banned player " .. tostring(name) .. " (" .. tostring(ucid) .. ")")
+        return false, "Banned: " .. tostring(bannedUcids[tostring(ucid)])
+    end
+end
+
+function callbacks.onPlayerTrySendChat(playerID, msg, all)
+    if not DCS.isServer() then return end
+    if not msg or msg == "" then return end
+    local ok, info = pcall(net.get_player_info, playerID)
+    if ok and info then
+        local side = "neutral"
+        if info.side == 1 then side = "red"
+        elseif info.side == 2 then side = "blue" end
+        local trimmed = tostring(msg):match("^%s*(.-)%s*$") or ""
+        local isCmd = trimmed:sub(1, 1) == "-"
+        sendJsonPacket({
+            type = "chat",
+            author = info.name or ("Player " .. tostring(playerID)),
+            ucid = tostring(info.ucid or ""),
+            coalition = side,
+            all = (all == true),
+            isCommand = isCmd,
+            message = trimmed,
+        })
+        -- Suppress private -linkme tokens from leaking into public DCS chat
+        if trimmed:lower():sub(1, 7) == "-linkme" then
+            return ""
+        end
+    end
+end
+
+function callbacks.onPlayerConnect(id)
+    if not DCS.isServer() then return end
+    local ok, info = pcall(net.get_player_info, id)
+    if ok and info and info.name then
+        sendJsonPacket({
+            type = "events",
+            items = {
+                {
+                    id = nextSeq(),
+                    t = DCS.getModelTime() or 0,
+                    kind = "player_join",
+                    actor = info.name,
+                    actorType = tostring(info.ucid or ""),
+                    actorCoalition = "neutral",
+                },
+            },
+        })
+    end
+end
+
+function callbacks.onMissionLoadEnd()
+    if not DCS.isServer() then return end
+    logInfo("Mission loaded — resetting map state & injecting collector.")
+    missionInjected = false
+    lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent = 0, 0, 0, 0, 0, 0, 0
+
+    sendJsonPacket({
+        type = "mission_reset",
+        serverName = cfg.serverName,
+        missionName = DCS.getMissionName() or "Loading...",
+    })
+
+    if ensureMissionInjected() then
+        pushMeta()
+        pushCategory("airbases", "_G.__DCSMovingMap.getAirbases(" .. tostring(cfg.batchSize) .. ")")
+        pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
+        pushFoothold()
+    end
+end
+
+function callbacks.onSimulationStop()
+    if not DCS.isServer() then return end
+    missionInjected = false
+    sendJsonPacket({
+        type = "server_offline",
+        serverName = cfg.serverName,
+    })
+end
+
+function callbacks.onPlayerDisconnect(id)
+    if not DCS.isServer() then return end
+    local ok, info = pcall(net.get_player_info, id)
+    if ok and info and info.name then
+        sendJsonPacket({
+            type = "events",
+            items = {
+                {
+                    id = nextSeq(),
+                    t = DCS.getModelTime() or 0,
+                    kind = "player_leave",
+                    actor = info.name,
+                    actorCoalition = "neutral",
+                },
+            },
+        })
+    end
+end
+
+function callbacks.onSimulationFrame()
+    if not DCS.isServer() then return end
+    pollIncomingCommands()
+    if DCS.getPause() then return end
+
+    local now = DCS.getRealTime()
+    frameCounter = frameCounter + 1
+    if lastFpsTime == 0 then
+        lastFpsTime = now
+    elseif now - lastFpsTime >= 2.0 then
+        currentSimFps = math.floor((frameCounter / (now - lastFpsTime)) * 10 + 0.5) / 10
+        frameCounter = 0
+        lastFpsTime = now
+    end
+    if not missionInjected then
+        if now - lastMeta >= 2.0 then
+            lastMeta = now
+            ensureMissionInjected()
+        end
+        return
+    end
+
+    if now - lastMeta >= cfg.metaInterval then
+        lastMeta = now
+        pushMeta()
+    end
+
+    if now - lastAir >= cfg.airInterval then
+        lastAir = now
+        pushCategory("units", "_G.__DCSMovingMap.getAirUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "air" })
+    end
+
+    if now - lastWeapon >= cfg.weaponInterval then
+        lastWeapon = now
+        pushCategory("weapons", "_G.__DCSMovingMap.getWeapons(" .. tostring(cfg.batchSize) .. ")")
+    end
+
+    if now - lastGround >= cfg.groundInterval then
+        lastGround = now
+        pushCategory("units", "_G.__DCSMovingMap.getGroundUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "ground" })
+    end
+
+    if now - lastStatic >= cfg.staticInterval then
+        lastStatic = now
+        pushCategory("airbases", "_G.__DCSMovingMap.getAirbases(" .. tostring(cfg.batchSize) .. ")")
+        pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
+    end
+
+    if now - lastFoothold >= cfg.footholdInterval then
+        lastFoothold = now
+        pushFoothold()
+    end
+
+    if now - lastEvent >= cfg.eventInterval then
+        lastEvent = now
+        pushCategory("events", "_G.__DCSMovingMap.drainEvents()")
+    end
+end
+
+DCS.setUserCallbacks(callbacks)
+logInfo("Hook registered for serverId=" .. tostring(cfg.serverId) .. " (" .. tostring(cfg.serverName) .. ")")

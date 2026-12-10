@@ -1,0 +1,208 @@
+# DCS Command Center
+
+**A unified Live F10 Moving Map, Leka's Foothold Campaign Dashboard, Persistent Pilot Stats & Killboard, Windows Server 2025 Process Manager, and Discord Bot for DCS World Dedicated Servers.**
+
+Built to run as a single lightweight **Node.js 24** process using built-in `node:sqlite` — **no PostgreSQL installation, no Python virtualenvs, no `MissionScripting.lua` edits, no `.miz` modifications, and zero disruption to existing Foothold campaigns or DCSServerBot setups.**
+
+---
+
+## Highlights
+
+### 🗺️ Live F10 Tactical Moving Map (`MAP`)
+* **60 FPS WebGL MapLibre GL JS** map with client-side dead-reckoning interpolation, aircraft breadcrumb trails, SAM engagement rings, airbases, bullseyes, F10 marks, and active in-flight missiles.
+* **MAP / ALT / SAT Basemaps:** Instant zero-flicker switching between Esri Dark Gray Tactical, OpenTopoMap (ALT), and Esri World Imagery (SAT).
+* **Pilot Tools:** BRAA / Range Ruler (`R` hotkey), live cursor Lat/Lon DMS + **MGRS** + **Bullseye BRAA** readout, unit search, telemetry inspector (Alt MSL, GS, Mach, Heading, Fuel, Health, Emitter status), and **Follow Camera**.
+* **Multi-Server Switcher:** Monitor all of your DCS servers from one browser tab with automatic theater panning (Afghanistan, Syria, Caucasus, Persian Gulf, Sinai, Nevada, Marianas, Kola, South Atlantic, Iraq, Normandy, The Channel, Germany CW).
+
+### 🚩 Native Leka's Foothold 6.6+ Campaign Mode
+* **Auto-detects `_G.bc` (`ZoneCommander v2`)** with zero `.miz` edits — falls back seamlessly to standard F10 mode on non-Foothold missions.
+* **Zone Network & Supply Lines:** Capturable zone circles colored Blue / Red / pulsing Amber (Neutral — ready for crate capture) + dashed frontline/supply connections.
+* **Click-a-Zone Strike Brief:** Upgrade tier, elevation (ft MSL), critical infrastructure health, live defender breakdown (`SAM / Armor / Infantry / Heli`), and one-click copyable **DDM / DMS / MGRS / Bullseye** coordinates formatted for Hornet/Viper/A-10/Apache UFC/CDU entry.
+* **Foothold Command & Watchdog Drawer:** Campaign progress bar, Blue/Red coalition credits, active **JTAC laser codes**, **CSAR beacons**, dynamic **CAS/SEAD/RECON** missions, live **Tanker/AWACS/Carrier** radios (`bc.supportRadioSettings`), dropped **CTLD crates**, player ranks + unbanked credits, and automated Admin Watchdog alerts (stalled convoys, lone defenders holding up zone flips, neutral capture opportunities).
+* **Cockpit Mode HUD:** Pin your own jet for a compact single-line HUD strip showing your Bullseye, unbanked credits RTB reminder, and nearest threat BRAA.
+
+### 🏆 Persistent Pilot Stats & Killboards (`STATS`)
+* Built-in `node:sqlite` (`data/dcs-command.db`) tracks career flight hours, Air-to-Air, SAM/SEAD, Ground, and Ship kills, takeoffs, landings, ejections, deaths, K/D ratio, Foothold ranks, and cross-server killboards.
+
+### 🖥️ Server Admin Console, Scheduler, Backups & Moderation (`ADMIN`)
+* **Process Watchdog & DCS Auto-Updater:** Start / Stop / Restart / Reload `.miz` on Windows Server 2025 `DCS_server.exe` instances, real **DCS Simulation FPS (`simFps`)** readout, crash/freeze auto-recovery, and one-click or scheduled unattended `DCS_updater.exe --quiet update`.
+* **Scheduler:** Per-server timed restarts with 5m/1m in-game countdowns and **Wait Until Empty** / **Restart When Empty** queueing.
+* **Mission Browser & `.miz` Upload:** Browse, upload (up to 150 MB), and load `.miz` files directly from the browser — no RDP needed.
+* **Automated Foothold Save & DB Backups:** Scheduled `.tar.gz` backups of `Saved Games\*\Missions\Saves\*.lua`, `Foothold_Ranks.lua`, and `dcs-command.db` with 1-click download.
+* **Moderation & Live `dcs.log`:** Bidirectional DCS ↔ Discord ↔ Web chat bridge, Kick/Spectate, permanent & expiring **Temp UCID Bans**, **Player Watchlist** connect alerts, Teamkill auto-punish with `-forgive`, `-911` admin paging, and a color-coded live `dcs.log` viewer.
+
+### 🤖 Built-In Discord Bot & 5-Step Guided Setup (`SETUP`)
+* Auto-updating live server & Foothold status embeds with direct F10 Map deep-link buttons, zone-flip/CSAR/crash alerts, bidirectional chat bridge, and 16 slash commands.
+* Visual **5-Step Guided Setup Wizard** (`/?view=setup`) that auto-discovers existing `Saved Games\DCS*` servers read-only, snapshots Foothold saves first, and installs hooks strictly additively — **safe to run side-by-side with DCSServerBot**.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph DCS["DCS Dedicated Server(s) (Windows Server 2025)"]
+        Hook["Pure Lua Hook<br/>(Scripts/Hooks/dcs-moving-map-hook.lua)"]
+        Proc["DCS_server.exe + DCS_updater.exe"]
+    end
+
+    subgraph Core["DCS Command Center (Node.js 24 + TypeScript)"]
+        UDP["Bidirectional Non-Blocking UDP<br/>(Telemetry :41234 / Commands :41235+)"]
+        DB["Built-in node:sqlite<br/>(Stats, Killboard, Bans, Watchlist, Chat)"]
+        Mgr["Process Watchdog, Scheduler,<br/>Backups, .miz Manager & Log Tailer"]
+        Bot["Discord Bot (discord.js)"]
+        WebSrv["HTTP + WebSocket Server (:8080)"]
+        Hook <--> UDP
+        Proc <--> Mgr
+        UDP <--> DB
+        UDP <--> Bot
+        UDP <--> WebSrv
+        Mgr <--> WebSrv
+        Mgr <--> Bot
+        DB <--> WebSrv
+        DB <--> Bot
+    end
+
+    subgraph Users["Clients"]
+        UI["Web App (MAP · STATS · ADMIN · SETUP)"]
+        Disc["Discord Server"]
+        WebSrv <--> UI
+        Bot <--> Disc
+    end
+```
+
+---
+
+## Quick Start 1: Try the 3-Server Demo Locally (macOS / Linux / Windows)
+
+Requires **Node.js 24+**.
+
+```bash
+git clone https://github.com/elibolton/dcs-command-center.git
+cd dcs-command-center
+npm install
+npm run dev
+```
+
+Open **http://localhost:5173** to explore 3 simulated DCS servers (**Leka's Foothold — Afghanistan**, **Leka's Foothold — Syria**, and **Caucasus Training**) with live aircraft, SAM rings, missiles, Foothold zones, SQLite leaderboards, and the full Admin & Setup Wizard UIs.
+
+---
+
+## Quick Start 2: Zero-Disruption Install on Windows Server 2025
+
+Designed so existing live Foothold servers and `DCSServerBot` remain **100% undisturbed** during setup.
+
+### 1. Prerequisites
+* **Node.js 24 LTS** (https://nodejs.org/)
+* **Git** (or download the ZIP release from GitHub)
+
+### 2. Clone & Launch the Visual Guided Setup Wizard
+Open **PowerShell** on your Windows Server 2025 machine:
+
+```powershell
+git clone https://github.com/elibolton/dcs-command-center.git
+cd dcs-command-center
+.\deploy\start-guided-setup.ps1
+```
+
+This builds the app without touching any DCS folders and opens **`http://127.0.0.1:8080/?view=setup`**:
+1. **Step 1 — Discover & Backup:** Auto-detects all `Saved Games\DCS*` folders read-only and lets you take a 1-click `.tar.gz` snapshot of all existing `Missions\Saves\*.lua` Foothold campaigns.
+2. **Step 2 — Your DCS Servers:** Confirm display names, IDs, unique `commandPort` (`41235`, `41236`, `41237`…), and `DCS_server.exe` paths. (`Crash Auto-Recovery` defaults **OFF** until verified.)
+3. **Step 3 — Security & Network:** Set your `ADMIN_PASSWORD`, `PUBLIC_MAP_URL`, and auto-generated `INGEST_TOKEN`.
+4. **Step 4 — Discord Bot (Optional):** Paste your Discord Bot credentials or skip to test Web-only first.
+5. **Step 5 — Apply & Verify:** Writes `.env`, `servers.json`, and copies **only** `dcs-moving-map-hook.lua` + `dcs-moving-map-config.lua` into each server's `Scripts\Hooks\`. **Does not restart your running DCS servers.**
+
+### 3. Register as an Auto-Starting Windows Service
+Press `Ctrl+C` in PowerShell, then open **PowerShell as Administrator**:
+
+```powershell
+.\deploy\install-windows.ps1 -SkipHooks
+Start-ScheduledTask -TaskName DCSCommandCenter
+```
+
+The next time each DCS server restarts naturally, it loads the hook automatically while preserving all Foothold saves and lights up live on your map!
+
+> See **[deploy/MIGRATING_FROM_DCSSERVERBOT.md](deploy/MIGRATING_FROM_DCSSERVERBOT.md)** for a complete side-by-side cutover guide from DCSServerBot, and **[dcs-hook/INSTALL.md](dcs-hook/INSTALL.md)** for manual hook installation.
+
+---
+
+## Exposing Publicly Over HTTPS
+
+Use **[deploy/Caddyfile](deploy/Caddyfile)** with [Caddy](https://caddyserver.com/) (automatic free Let's Encrypt HTTPS + `wss://` WebSocket proxying):
+
+```caddyfile
+map.yourdomain.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Or point a **Cloudflare Tunnel** (`cloudflared`) at `http://127.0.0.1:8080` — no router port-forwarding required.
+
+---
+
+## Discord Bot Commands & In-Game Chat Commands
+
+### Discord Slash Commands
+| Command | Access | Description |
+| :--- | :---: | :--- |
+| `/status [server]` | Public | Live server & Foothold status card + F10 Map link |
+| `/map [zone]` | Public | Direct link to Live F10 Map (optionally deep-linked to a zone) |
+| `/brief <zone>` | Public | Foothold zone UFC/CDU coordinates & defender breakdown |
+| `/pilots` | Public | Online pilots, airframes, ranks, and unbanked Foothold credits |
+| `/leaderboard [metric]` | Public | Top 10 career pilots (Kills, Flight Hours, A/A, SAM, Ground, Landings) |
+| `/stats <pilot>` | Public | Career pilot profile from SQLite |
+| `/linkme` | Public | Generates a 10-minute code to link Discord ↔ DCS UCID |
+| `/server <action> [server_id]` | Admin | Start, Stop, Restart, Restart Mission, or Run DCS Auto-Updater |
+| `/missions [server_id]` | Admin | List available `.miz` mission files on a server |
+| `/loadmission <filename> [server_id]` | Admin | Load a `.miz` file live |
+| `/backup` | Admin | Trigger immediate Foothold saves + SQLite `.tar.gz` backup |
+| `/kick <pilot> [reason]` | Admin | Kick player from DCS |
+| `/ban <target> <reason> [duration_hours]` | Admin | Permanent or temporary UCID ban synced across all servers |
+| `/unban <ucid>` | Admin | Remove a UCID ban |
+| `/watch <add\|remove\|list>` | Admin | Manage player watchlist (alerts Discord on join) |
+| `/say <message> [server_id]` | Admin | Broadcast message to DCS in-game HUD + chat |
+
+### In-Game DCS Chat Commands
+| Command | Description |
+| :--- | :--- |
+| `-911 <message>` | Immediately pages Admins in Discord with your server, callsign, and UCID |
+| `-linkme <CODE>` | Links your DCS UCID to your Discord account (hidden from public chat) |
+| `-forgive` | Forgives a friendly-fire teamkill within 60 seconds and refunds TK points |
+| `-help` | Sends a private list of available in-game commands |
+
+---
+
+## Configuration Reference
+
+See **[deploy/.env.example](deploy/.env.example)** and **[deploy/servers.example.json](deploy/servers.example.json)**.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `PORT` | `8080` | Web UI, REST API, and WebSocket port |
+| `UDP_PORT` | `41234` | UDP telemetry ingest port from DCS hooks |
+| `INGEST_TOKEN` | *(empty)* | Shared secret between Lua hooks and relay |
+| `ADMIN_PASSWORD` | *(empty)* | Password protecting `/api/admin/*` and the `ADMIN` / `SETUP` UI |
+| `PUBLIC_MAP_URL` | `http://localhost:8080` | Public URL used in Discord embeds and `/map` deep links |
+| `MOCK_DCS` | `false` | Set `true` to run the 3-server local simulator |
+| `SERVERS_CONFIG` | `./servers.json` | Path to managed DCS server instances JSON |
+| `DB_PATH` | `./data/dcs-command.db` | Persistent SQLite database path |
+| `BACKUP_INTERVAL_HOURS` | `6` | Automated Foothold saves + DB backup interval |
+| `TK_KICK_THRESHOLD` | `30` | Friendly-fire point threshold for auto-kick (50% = auto-spectate) |
+| `DISCORD_TOKEN` / `DISCORD_CLIENT_ID` | *(empty)* | Enables the built-in Discord bot when set |
+| `DISCORD_GUILD_ID` / `DISCORD_ADMIN_ROLE_ID` | *(empty)* | Guild for instant slash-command sync + Admin role gate |
+| `DISCORD_STATUS_CHANNEL_ID` / `DISCORD_ALERTS_CHANNEL_ID` / `DISCORD_CHAT_CHANNEL_ID` | *(empty)* | Channels for live status embeds, alerts, and chat bridge |
+
+---
+
+## Troubleshooting
+
+* **Server not showing up on the map?** Check `Saved Games\<Server>\Logs\dcs.log` for `[DCSMovingMap]`. Confirm `dcs-moving-map-config.lua` has matching `port = 41234` and `token = <INGEST_TOKEN>`.
+* **Running side-by-side with DCSServerBot?** Totally supported — both hooks run cleanly in `Scripts\Hooks\`. Keep `Crash Auto-Recovery` disabled in `ADMIN` until you stop DCSServerBot so both don't try to manage the same `DCS_server.exe` process.
+* **Port 8080 already in use?** Change `PORT=8484` in `.env` (or pass `-Port 8484` to `start-guided-setup.ps1`).
+
+---
+
+## License
+
+[MIT](LICENSE)
