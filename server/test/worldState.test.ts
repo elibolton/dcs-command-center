@@ -250,4 +250,61 @@ describe('WorldStateManager & UdpIngestServer', () => {
     state.pruneStale(Date.now() + 60_000);
     expect(state.getSnapshot('s-lua')?.units).toHaveLength(1);
   });
+
+  it('keeps radar locks, weapon targets and predicted impacts from newer hooks, and drops bad values', () => {
+    const state = new WorldStateManager();
+    state.ingestPacket({ v: 1, serverId: 's', serverName: 'S', theatre: 'Caucasus', missionName: 'm', missionTime: 1, startTime: 0, type: 'meta', seq: 1, players: [] });
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'units', scope: 'air', seq: 2,
+      items: [{ id: '10', name: 'Viper', group: '', type: 'F-16C_50', player: '', coalition: 'blue', cat: 'plane', lat: 42, lon: 42, alt: 5000, hdg: 0, spd: 200, vs: 0, fuel: 1, life: 1, radar: true, tgt: '20' }],
+    });
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'weapons', seq: 3,
+      items: [
+        { id: 'w1', type: 'AIM-120C', coalition: 'blue', launcher: 'Viper', lat: 42, lon: 42, alt: 5000, hdg: 0, spd: 900, cat: 1, vs: 12, tgt: '20', tgtName: 'Bandit' },
+        { id: 'w2', type: 'Mk-82', coalition: 'blue', launcher: 'Viper', lat: 42, lon: 42, alt: 3000, hdg: 0, spd: 200, cat: 3, vs: -40, ilat: 42.05, ilon: 42.02 },
+        { id: 'w3', type: 'Mk-82', coalition: 'blue', launcher: 'Viper', lat: 42, lon: 42, alt: 3000, hdg: 0, spd: 200, cat: 'x', ilat: 'nope', ilon: 500 },
+      ],
+    });
+    const snap = state.getSnapshot('s')!;
+    expect(snap.units[0].tgt).toBe('20');
+    const byId = Object.fromEntries(snap.weapons.map((w) => [w.id, w]));
+    expect(byId.w1).toMatchObject({ cat: 1, vs: 12, tgt: '20', tgtName: 'Bandit' });
+    expect(byId.w1.impact).toBeUndefined();
+    expect(byId.w2.impact).toEqual({ lat: 42.05, lon: 42.02 });
+    expect(byId.w3.cat).toBeUndefined();
+    expect(byId.w3.impact).toBeUndefined();
+  });
+
+  it('keeps laser spots and the fall prediction, and clears them on a mission reset', () => {
+    const state = new WorldStateManager();
+    state.ingestPacket({ v: 1, serverId: 's', serverName: 'S', theatre: 'Caucasus', missionName: 'm', missionTime: 1, startTime: 0, type: 'meta', seq: 1, players: [] });
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'lasers', seq: 2,
+      items: [
+        { id: 'L1', code: '1688', ir: false, coalition: 'blue', src: 'Reaper 1-1', srcType: 'MQ-9 Reaper', lat: 42.1, lon: 42.2, alt: 150, slat: 42.05, slon: 42.15, salt: 4500 },
+        { id: 'bad', lat: 'x', lon: 42 },
+      ],
+    });
+    state.ingestPacket({
+      v: 1, serverId: 's', type: 'weapons', seq: 3,
+      items: [
+        { id: 'g1', type: 'GBU_12', coalition: 'blue', launcher: 'Hog', lat: 42, lon: 42, alt: 4000, hdg: 0, spd: 200, cat: 3, guid: 'laser', laser: 'L1', lcode: '1688', ilat: 42.1, ilon: 42.2, itt: 31.5 },
+        { id: 'm1', type: 'Mk_82', coalition: 'blue', launcher: 'Hog', lat: 42, lon: 42, alt: 4000, hdg: 0, spd: 200, cat: 3, clu: 1, guid: 'bogus', ilat: 42.05, ilon: 42.0, itt: 20, ipath: [[42, 42.02, 3000], [42, 42.04, 'x'], [42, 42.05, 200]] },
+      ],
+    });
+    const snap = state.getSnapshot('s')!;
+    expect(snap.lasers).toEqual([
+      expect.objectContaining({ id: 'L1', code: '1688', coalition: 'blue', src: 'Reaper 1-1', srcLat: 42.05, srcAlt: 4500 }),
+    ]);
+    const byId = Object.fromEntries(snap.weapons.map((w) => [w.id, w]));
+    expect(byId.g1).toMatchObject({ guid: 'laser', laser: 'L1', laserCode: '1688', itt: 31.5 });
+    expect(byId.m1.guid).toBeUndefined();
+    expect(byId.m1.cluster).toBe(true);
+    expect(byId.m1.ipath).toEqual([[42, 42.02, 3000], [42, 42.05, 200]]);
+    expect(state.flushDelta('s')?.lasers).toHaveLength(1);
+
+    state.ingestPacket({ v: 1, serverId: 's', type: 'mission_reset', seq: 4 });
+    expect(state.getSnapshot('s')!.lasers).toEqual([]);
+  });
 });

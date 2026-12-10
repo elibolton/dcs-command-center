@@ -308,6 +308,296 @@ if not _G.__DCSMovingMap then
         return name, uType, coal, lat, lon, alt
     end
 
+    -- =========================================================================
+    -- Bomb and rocket ballistics
+    -- Drag is modelled as a = rho * v_air^2 * machFactor / (2 * beta), where beta (kg/m^2) is the
+    -- weapon's ballistic coefficient. beta starts from a per-type guess and is then measured live from
+    -- the weapon's own deceleration between samples, so retarded fins, chutes, glide kits and DCS's own
+    -- aerodynamic tables are all followed without having to know them. Wind is taken from DCS.
+    -- =========================================================================
+    local G = 9.80665
+    local RHO0 = 1.225
+
+    local function airDensity(h)
+        if h < 11000 then
+            return RHO0 * (1 - 2.25577e-5 * math.max(-500, h)) ^ 4.2559
+        end
+        return 0.3639 * math.exp(-(h - 11000) / 6341.6)
+    end
+
+    local function soundSpeed(h)
+        local T = (h < 11000) and (288.15 - 0.0065 * h) or 216.65
+        return 20.0468 * math.sqrt(T)
+    end
+
+    -- Transonic drag rise: multiplier on the subsonic drag
+    local function machFactor(m)
+        if m < 0.8 then return 1 end
+        if m < 1.05 then return 1 + (m - 0.8) * 3.6 end
+        if m < 1.5 then return 1.9 - (m - 1.05) * 0.67 end
+        return 1.6
+    end
+
+    -- Ballistic coefficient from a sea-level subsonic terminal velocity
+    local function betaFromVt(vt) return vt * vt * RHO0 / (2 * G) end
+
+    local GUIDANCE = { [1] = "gps", [2] = "ir", [3] = "radar", [4] = "radar", [5] = "radar", [6] = "tv", [7] = "laser", [8] = "command" }
+
+    -- Per-type starting guess. The live drag measurement takes over within a second or two of release.
+    local function classifyWeapon(typeName, cat, guidance)
+        local t = string.upper(typeName or "")
+        local function has(...)
+            for _, pat in ipairs({ ... }) do
+                if string.find(t, pat, 1, true) then return true end
+            end
+            return false
+        end
+        local c = { vt = 300 }
+        if has("LUU", "SAB", "FLARE", "ILLUM") then
+            c.illum = true; c.vt = 6
+        elseif has("SNAKEYE", "AIR", "_HD", "-HD", "RET", "BETAB", "DURANDAL", "BLU_107", "BLU-107", "PARACH", "_TU", "-TU") then
+            c.retarded = true; c.vt = 110
+        elseif has("CBU", "RBK", "ROCKEYE", "MK_20", "MK-20", "BL_755", "BL755", "BLG", "BK_90", "BK-90", "KMGU") then
+            c.cluster = true; c.vt = 280
+        elseif has("MK_81", "MK-81", "FAB_100", "FAB-100", "BDU_33", "BDU-33", "MK_76", "MK-76") then
+            c.vt = 260
+        elseif has("MK_84", "MK-84", "1500", "2000", "GBU_31", "GBU-31", "GBU_10", "GBU-10", "GBU_24", "GBU-24", "BLU_109", "BLU-109") then
+            c.vt = 340
+        elseif has("MK_83", "MK-83", "FAB_500", "FAB-500", "M117", "_500", "-500", "GBU_16", "GBU-16", "GBU_32", "GBU-32") then
+            c.vt = 320
+        end
+        if has("AGM_154", "AGM-154", "JSOW", "GBU_39", "GBU-39", "GBU_53", "GBU-53", "AGM_62", "AGM-62", "WALLEYE") then
+            c.glide = true
+        end
+        -- Paveway kits and laser KABs carry big wings and steer: more drag, and they stretch their fall
+        c.guid = GUIDANCE[guidance or 0]
+        if not c.guid then
+            if has("GBU_1", "GBU-1", "GBU_2", "GBU-2", "GBU_4", "GBU-4", "GBU_54", "GBU-54", "KAB_500L", "KAB-500L", "KAB_1500L", "KAB-1500L", "LGB", "PAVEWAY", "APKWS", "AGR_20", "AGR-20", "HELLFIRE", "AGM_114", "AGM-114", "AGM_65E", "AGM-65E", "KH_25ML", "KH-25ML", "KH_29L", "KH-29L", "S_25L", "S-25L") then
+                c.guid = "laser"
+            elseif has("GBU_31", "GBU-31", "GBU_32", "GBU-32", "GBU_38", "GBU-38", "JDAM", "GBU_39", "GBU-39", "AGM_154", "AGM-154", "KAB_500S", "KAB-500S") then
+                c.guid = "gps"
+            elseif has("KAB_500KR", "KAB-500KR", "KAB_1500KR", "AGM_62", "AGM-62") then
+                c.guid = "tv"
+            end
+        end
+        if cat == 3 and c.guid == "laser" and not c.retarded then c.vt = c.vt - 40 end
+        if cat == 2 then c.rocket = true; c.vt = 420 end
+        c.beta = betaFromVt(c.vt)
+        return c
+    end
+
+    local function windAt(x, y, z)
+        local w = nil
+        pcall(function() w = atmosphere.getWind({ x = x, y = y, z = z }) end)
+        if type(w) == "table" then return w.x or 0, w.z or 0 end
+        return 0, 0
+    end
+
+    -- Measure the ballistic coefficient from the deceleration along the flight path since the last sample
+    local function calibrateDrag(rec, now, pt, vel)
+        local L = rec.lastV
+        rec.lastV = { t = now, x = vel.x, y = vel.y, z = vel.z, h = pt.y }
+        if not L then return end
+        local dt = now - L.t
+        if dt < 0.2 or dt > 3 then return end
+        local wx, wz = rec.windX or 0, rec.windZ or 0
+        local mx, my, mz = (vel.x + L.x) / 2 - wx, (vel.y + L.y) / 2, (vel.z + L.z) / 2 - wz
+        local sp = math.sqrt(mx * mx + my * my + mz * mz)
+        if sp < 25 then return end
+        local ax, ay, az = (vel.x - L.x) / dt, (vel.y - L.y) / dt + G, (vel.z - L.z) / dt
+        local decel = -(ax * mx + ay * my + az * mz) / sp
+        if decel <= 0.05 then
+            -- A rocket motor (or lift) is pushing it along: no drag reading this time
+            rec.thrust = decel < -1
+            return
+        end
+        rec.thrust = false
+        local h = (pt.y + L.h) / 2
+        local beta = airDensity(h) * sp * sp * machFactor(sp / soundSpeed(h)) / (2 * decel)
+        beta = math.min(60000, math.max(2, beta))
+        if rec.measured then
+            -- Geometric blend: follows a retarder opening within a sample or two, smooths out noise after
+            rec.beta = math.exp(0.45 * math.log(rec.beta) + 0.55 * math.log(beta))
+        else
+            rec.beta = beta
+            rec.measured = true
+        end
+    end
+
+    -- Integrate the fall to the terrain. Returns the impact point, time to impact and a few path points.
+    local function predictImpact(pt, vel, beta, wTopX, wTopZ, hTop, wBotX, wBotZ, hBot)
+        local px, py, pz = pt.x, pt.y, pt.z
+        local vx, vy, vz = vel.x, vel.y, vel.z
+        local function accel(y, ux, uy, uz)
+            local f = 1
+            if hTop - hBot > 1 then f = math.min(1, math.max(0, (y - hBot) / (hTop - hBot))) end
+            local rx = ux - (wBotX + (wTopX - wBotX) * f)
+            local rz = uz - (wBotZ + (wTopZ - wBotZ) * f)
+            local sp = math.sqrt(rx * rx + uy * uy + rz * rz)
+            local k = airDensity(y) * sp * machFactor(sp / soundSpeed(y)) / (2 * beta)
+            return -k * rx, -G - k * uy, -k * rz
+        end
+        local lastGh = land.getHeight({ x = px, y = pz })
+        if py < lastGh - 5 then return nil end
+        local path = {}
+        local t = 0
+        local dt = 0.25
+        for i = 1, 600 do
+            -- Midpoint (RK2) step
+            local ax, ay, az = accel(py, vx, vy, vz)
+            local hx, hy, hz = vx + ax * dt / 2, vy + ay * dt / 2, vz + az * dt / 2
+            local bx, by, bz = accel(py + vy * dt / 2, hx, hy, hz)
+            local nx, ny, nz = px + hx * dt, py + hy * dt, pz + hz * dt
+            vx, vy, vz = vx + bx * dt, vy + by * dt, vz + bz * dt
+            local gh = land.getHeight({ x = nx, y = nz })
+            if ny <= gh then
+                local d0, d1 = py - lastGh, ny - gh
+                local f = d0 / math.max(0.001, d0 - d1)
+                local ix, iz = px + (nx - px) * f, pz + (nz - pz) * f
+                return { x = ix, y = land.getHeight({ x = ix, y = iz }), z = iz }, t + f * dt, path
+            end
+            px, py, pz, lastGh = nx, ny, nz, gh
+            t = t + dt
+            if i % 8 == 0 and #path < 24 then path[#path + 1] = { x = px, y = py, z = pz } end
+            -- Longer steps once it is falling steadily; the terrain check still runs every step
+            if i == 40 then dt = 0.4 end
+        end
+        return nil
+    end
+
+    -- =========================================================================
+    -- Laser spots. Every script lases through Spot.createLaser / createInfraRed (CTLD, MOOSE, Foothold
+    -- JTACs, ...), so those are wrapped to note each spot; the wrappers pass everything straight through.
+    -- Spots made before this collector loaded are picked up from CTLD's and Foothold's own tables.
+    -- =========================================================================
+    _G.__dcsmmSpots = _G.__dcsmmSpots or { list = {}, seq = 0 }
+    local SPOTS = _G.__dcsmmSpots
+
+    local function registerSpot(spot, source, code, ir, label, coal, container, key)
+        if spot == nil then return end
+        local n = 0
+        for _, r in pairs(SPOTS.list) do
+            if r.spot == spot then return end
+            n = n + 1
+        end
+        if n >= 64 then return end
+        local rec = { spot = spot, code = code, ir = ir, src = label or "", srcType = "", coalition = coal or "neutral", container = container, key = key }
+        pcall(function()
+            if source and source.isExist and source:isExist() then
+                rec.srcObj = source
+                rec.src = (source.getPlayerName and source:getPlayerName()) or source:getName() or rec.src
+                rec.srcType = source:getTypeName() or ""
+                rec.coalition = coalitionStr(source:getCoalition())
+            end
+        end)
+        SPOTS.seq = SPOTS.seq + 1
+        SPOTS.list["L" .. SPOTS.seq] = rec
+    end
+
+    if type(Spot) == "table" and not SPOTS.wrapped then
+        SPOTS.wrapped = true
+        local origLaser, origIR, origDestroy = Spot.createLaser, Spot.createInfraRed, Spot.destroy
+        if type(origLaser) == "function" then
+            Spot.createLaser = function(source, localRef, point, code, ...)
+                local spot = origLaser(source, localRef, point, code, ...)
+                pcall(registerSpot, spot, source, code, false)
+                return spot
+            end
+        end
+        if type(origIR) == "function" then
+            Spot.createInfraRed = function(source, localRef, point, ...)
+                local spot = origIR(source, localRef, point, ...)
+                pcall(registerSpot, spot, source, nil, true)
+                return spot
+            end
+        end
+        if type(origDestroy) == "function" then
+            Spot.destroy = function(self, ...)
+                pcall(function()
+                    for k, r in pairs(SPOTS.list) do
+                        if r.spot == self then SPOTS.list[k] = nil end
+                    end
+                end)
+                return origDestroy(self, ...)
+            end
+        end
+    end
+
+    local function isSpot(v)
+        if type(v) ~= "table" and type(v) ~= "userdata" then return false end
+        local ok, r = pcall(function() return v.getPoint ~= nil and v.getCode ~= nil end)
+        return ok and r == true
+    end
+
+    -- Spots that already existed: CTLD JTACs and Foothold's JTAC objects
+    local function scanKnownSpots()
+        pcall(function()
+            if type(ctld) == "table" then
+                for _, tblName in ipairs({ "jtacLaserPoints", "jtacIRPoints" }) do
+                    local tbl = ctld[tblName]
+                    if type(tbl) == "table" then
+                        for name, spot in pairs(tbl) do
+                            if isSpot(spot) then
+                                local src, coal = nil, nil
+                                pcall(function()
+                                    local grp = Group.getByName(tostring(name))
+                                    src = grp and grp:getUnit(1)
+                                end)
+                                pcall(function()
+                                    local ju = ctld.jtacUnits and ctld.jtacUnits[name]
+                                    if ju and ju.side then coal = coalitionStr(ju.side) end
+                                end)
+                                registerSpot(spot, src, nil, tblName == "jtacIRPoints", tostring(name), coal, tbl, name)
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        pcall(function()
+            local bcObj = _G.bc
+            if type(bcObj) == "table" and type(bcObj.pveJtacsById) == "table" then
+                for jId, j in pairs(bcObj.pveJtacsById) do
+                    if type(j) == "table" then
+                        for k, v in pairs(j) do
+                            if isSpot(v) then
+                                local src = nil
+                                pcall(function()
+                                    if j.jtacUnit and j.jtacUnit.getPoint then src = j.jtacUnit end
+                                end)
+                                registerSpot(v, src, nil, false, j.name or tostring(jId), j.side and coalitionStr(j.side) or nil, j, k)
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    -- Live spots: { id, rec, pt (vec3), code }
+    local function liveSpots()
+        local out = {}
+        for id, r in pairs(SPOTS.list) do
+            local alive = true
+            if r.container and r.container[r.key] ~= r.spot then alive = false end
+            local pt = nil
+            if alive then
+                local ok, p = pcall(function() return r.spot:getPoint() end)
+                if ok and type(p) == "table" and p.x then pt = p else alive = false end
+            end
+            if alive then
+                local code = r.code
+                if not r.ir then
+                    pcall(function() code = r.spot:getCode() or code end)
+                end
+                out[#out + 1] = { id = id, rec = r, pt = pt, code = code }
+            else
+                SPOTS.list[id] = nil
+            end
+        end
+        return out
+    end
+
     local function trackWeapon(wpn, launcherName, coal)
         if not wpn then return end
         local okId, wId = pcall(function() return wpn.id_ or tostring(wpn) end)
@@ -327,7 +617,9 @@ if not _G.__DCSMovingMap then
         -- Skip gun shells (category 0 = SHELL); track missiles (1), rockets (2), bombs (3)
         if wCat == 0 then return end
 
-        M.weapons[tostring(wId)] = {
+        local guidance = nil
+        pcall(function() guidance = wpn:getDesc().guidance end)
+        local rec = {
             obj = wpn,
             type = wType,
             cat = wCat,
@@ -335,6 +627,15 @@ if not _G.__DCSMovingMap then
             coalition = coal or "neutral",
             created = timer.getTime(),
         }
+        local cls = classifyWeapon(wType, wCat, guidance)
+        for k, v in pairs(cls) do rec[k] = v end
+        -- First velocity sample at release, so the drag can be measured from the first update on
+        pcall(function()
+            local v = wpn:getVelocity()
+            local p = wpn:getPoint()
+            if v and p then rec.lastV = { t = timer.getTime(), x = v.x, y = v.y, z = v.z, h = p.y } end
+        end)
+        M.weapons[tostring(wId)] = rec
     end
 
     local EVENT_MAP = {}
@@ -501,9 +802,18 @@ if not _G.__DCSMovingMap then
                                             if l0 > 0 then life = math.min(1, math.max(0, (u:getLife() or 0) / l0)) end
                                         end
                                         local radar = false
+                                        local lockJson = ""
                                         if u.getRadar then
-                                            local rActive = u:getRadar()
+                                            -- Second return value: the object the radar is tracking (locked) right now
+                                            local rActive, rTarget = u:getRadar()
                                             radar = (rActive == true)
+                                            if rTarget then
+                                                pcall(function()
+                                                    if rTarget.getID and rTarget:isExist() then
+                                                        lockJson = ',"tgt":' .. escStr(tostring(rTarget:getID()))
+                                                    end
+                                                end)
+                                            end
                                         end
 
                                         return '{"id":' .. escStr(uId)
@@ -522,6 +832,7 @@ if not _G.__DCSMovingMap then
                                             .. ',"fuel":' .. numVal(fuel, 3)
                                             .. ',"life":' .. numVal(life, 2)
                                             .. ',"radar":' .. (radar and "true" or "false")
+                                            .. lockJson
                                             .. '}'
                                     end)
                                     if okData and itemJson then
@@ -568,6 +879,8 @@ if not _G.__DCSMovingMap then
         local current = {}
         local now = timer.getTime()
         local toRemove = {}
+        local spots = nil
+        pcall(function() spots = liveSpots() end)
 
         for id, rec in pairs(M.weapons) do
             local okE, exists = pcall(function() return rec.obj and rec.obj:isExist() end)
@@ -581,7 +894,97 @@ if not _G.__DCSMovingMap then
                     local pos = rec.obj:getPosition()
                     local vel = rec.obj:getVelocity()
                     local hdg = calcHeadingDeg(pos)
-                    local gs = calcSpeeds(vel)
+                    local gs, vs = calcSpeeds(vel)
+                    local extra = ',"cat":' .. tostring(rec.cat or 0) .. ',"vs":' .. numVal(vs or 0, 1)
+
+                    -- What the weapon is guiding on (missiles; some guided bombs)
+                    local tgtObj = nil
+                    pcall(function()
+                        local t = rec.obj:getTarget()
+                        if t and t:isExist() then tgtObj = t end
+                    end)
+                    if tgtObj then
+                        pcall(function()
+                            local tName = tgtObj:getName() or ""
+                            if tgtObj.getPlayerName then
+                                local pn = tgtObj:getPlayerName()
+                                if pn then tName = pn end
+                            end
+                            extra = extra .. ',"tgt":' .. escStr(tostring(tgtObj:getID()))
+                                .. ',"tgtName":' .. escStr(tName)
+                        end)
+                    end
+
+                    if rec.guid then extra = extra .. ',"guid":' .. escStr(rec.guid) end
+                    if rec.cluster then extra = extra .. ',"clu":1' end
+
+                    -- Wind at the weapon (drag works on airspeed); measure its drag from the last sample
+                    rec.windX, rec.windZ = windAt(pt.x, pt.y, pt.z)
+                    if vel then calibrateDrag(rec, now, pt, vel) end
+
+                    -- Laser-guided weapons without a reported target: the nearest friendly laser spot ahead
+                    -- of it. DCS does not tell us the weapon's laser code, so this is the likely spot.
+                    local laserSpot = nil
+                    if rec.guid == "laser" and not tgtObj and spots and vel then
+                        local gsp = math.max(1, math.sqrt(vel.x * vel.x + vel.z * vel.z))
+                        local fallT = math.max(5, (pt.y - land.getHeight({ x = pt.x, y = pt.z })) / math.max(20, -vel.y + 20))
+                        local reach = (rec.cat == 3) and math.max(3000, gsp * fallT * 1.6) or 20000
+                        local bestD = reach
+                        for _, sp in ipairs(spots) do
+                            if sp.rec.coalition == rec.coalition and not sp.rec.ir then
+                                local dx, dz = sp.pt.x - pt.x, sp.pt.z - pt.z
+                                local d = math.sqrt(dx * dx + dz * dz)
+                                -- Ahead of the weapon (or nearly under it)
+                                local ahead = (dx * vel.x + dz * vel.z) / (d * gsp + 0.001)
+                                if d < bestD and (ahead > 0.5 or d < 1500) then
+                                    bestD = d
+                                    laserSpot = sp
+                                end
+                            end
+                        end
+                        if laserSpot then
+                            extra = extra .. ',"laser":' .. escStr(laserSpot.id)
+                            if laserSpot.code then extra = extra .. ',"lcode":' .. escStr(tostring(laserSpot.code)) end
+                        end
+                    end
+
+                    -- Bombs and rockets: predicted impact point and time, and the predicted fall path
+                    if (rec.cat == 3 or rec.cat == 2) and not rec.illum and vel and land and land.getHeight then
+                        local ipt, itt, ipath = nil, nil, nil
+                        if tgtObj or laserSpot then
+                            -- Guided onto a target or a laser spot: it lands there
+                            pcall(function()
+                                ipt = laserSpot and laserSpot.pt or tgtObj:getPoint()
+                                local dx, dy, dz = ipt.x - pt.x, ipt.y - pt.y, ipt.z - pt.z
+                                local sp3 = math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z)
+                                itt = math.sqrt(dx * dx + dy * dy + dz * dz) / math.max(50, sp3)
+                            end)
+                        elseif not (rec.cat == 2 and rec.thrust) and not (rec.glide and vel.y > -0.5 * math.sqrt(vel.x * vel.x + vel.z * vel.z)) then
+                            -- Free fall (rockets once the motor is out; glide bombs only once diving on the target)
+                            pcall(function()
+                                local gh = land.getHeight({ x = pt.x, y = pt.z })
+                                local bx, bz = windAt(pt.x, gh + 10, pt.z)
+                                ipt, itt, ipath = predictImpact(pt, vel, rec.beta, rec.windX, rec.windZ, pt.y, bx, bz, gh + 10)
+                            end)
+                        end
+                        if ipt then
+                            local ilat, ilon = toLL(ipt)
+                            if ilat and ilon then
+                                extra = extra .. ',"ilat":' .. numVal(ilat, 5) .. ',"ilon":' .. numVal(ilon, 5)
+                                if itt then extra = extra .. ',"itt":' .. numVal(itt, 1) end
+                                if rec.guid == "gps" or rec.glide then extra = extra .. ',"iapprox":1' end
+                                if ipath and #ipath > 0 then
+                                    local parts = {}
+                                    for _, q in ipairs(ipath) do
+                                        local qlat, qlon, qalt = toLL(q)
+                                        if qlat then parts[#parts + 1] = '[' .. numVal(qlon, 5) .. ',' .. numVal(qlat, 5) .. ',' .. numVal(qalt or q.y, 0) .. ']' end
+                                    end
+                                    extra = extra .. ',"ipath":[' .. table.concat(parts, ",") .. ']'
+                                end
+                            end
+                        end
+                    end
+
                     return '{"id":' .. escStr(id)
                         .. ',"type":' .. escStr(rec.type)
                         .. ',"coalition":' .. escStr(rec.coalition)
@@ -591,6 +994,7 @@ if not _G.__DCSMovingMap then
                         .. ',"alt":' .. numVal(alt, 1)
                         .. ',"hdg":' .. numVal(hdg, 1)
                         .. ',"spd":' .. numVal(gs, 1)
+                        .. extra
                         .. '}'
                 end)
                 if okData and itemJson then
@@ -614,6 +1018,45 @@ if not _G.__DCSMovingMap then
             return "[]"
         end
         return table.concat(batches, "\n")
+    end
+
+    -- Active laser and IR-pointer spots, with who is lasing
+    function M.getLasers()
+        pcall(scanKnownSpots)
+        local items = {}
+        local okL, spots = pcall(liveSpots)
+        if okL and spots then
+            for _, sp in ipairs(spots) do
+                pcall(function()
+                    local lat, lon, alt = toLL(sp.pt)
+                    if not lat or not lon then return end
+                    local r = sp.rec
+                    local srcPart = ""
+                    if r.srcObj then
+                        pcall(function()
+                            if r.srcObj:isExist() then
+                                local slat, slon, salt = toLL(r.srcObj:getPoint())
+                                if slat then
+                                    srcPart = ',"slat":' .. numVal(slat, 5) .. ',"slon":' .. numVal(slon, 5) .. ',"salt":' .. numVal(salt, 0)
+                                end
+                            end
+                        end)
+                    end
+                    items[#items + 1] = '{"id":' .. escStr(sp.id)
+                        .. ',"code":' .. escStr(sp.code and tostring(sp.code) or "")
+                        .. ',"ir":' .. (r.ir and "true" or "false")
+                        .. ',"coalition":' .. escStr(r.coalition)
+                        .. ',"src":' .. escStr(r.src)
+                        .. ',"srcType":' .. escStr(r.srcType)
+                        .. ',"lat":' .. numVal(lat, 6)
+                        .. ',"lon":' .. numVal(lon, 6)
+                        .. ',"alt":' .. numVal(alt, 0)
+                        .. srcPart
+                        .. '}'
+                end)
+            end
+        end
+        return "[" .. table.concat(items, ",") .. "]"
     end
 
     function M.getAirbases(batchSize)
@@ -1665,6 +2108,7 @@ function callbacks.onSimulationFrame()
     if now - lastWeapon >= cfg.weaponInterval then
         lastWeapon = now
         pushCategory("weapons", "_G.__DCSMovingMap.getWeapons(" .. tostring(cfg.batchSize) .. ")")
+        pushCategory("lasers", "(_G.__DCSMovingMap.getLasers and _G.__DCSMovingMap.getLasers() or '[]')")
     end
 
     if now - lastGround >= cfg.groundInterval then

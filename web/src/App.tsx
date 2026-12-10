@@ -17,6 +17,7 @@ import { UnitInspector } from "./components/UnitInspector";
 import { ZoneStrikeBrief } from "./components/ZoneStrikeBrief";
 import { useTelemetry } from "./hooks/useTelemetry";
 import { FogNotice } from "./components/FogNotice";
+import { WeaponInspector } from "./components/WeaponInspector";
 import {
   AppView,
   BasemapMode,
@@ -24,6 +25,7 @@ import {
   LatLon,
   LayerFilters,
   UnitState,
+  WeaponState,
 } from "./types";
 
 // Split the heavy views (MapLibre/WebGL, admin, setup) into their own chunks so each page only
@@ -70,6 +72,7 @@ const DEFAULT_FILTERS: LayerFilters = {
   supplyLines: true,
   jtacCsar: true,
   grid: false,
+  locks: true,
 };
 
 function getInitialViewFromUrl(): AppView {
@@ -91,6 +94,15 @@ export function App() {
     const saved = localStorage.getItem("dcs_basemap");
     return saved === "f10" || saved === "topo" || saved === "satellite" ? saved : "dark";
   });
+  // 3D view, remembered per browser
+  const [view3d, setView3d] = useState(() => localStorage.getItem("dcs_view3d") === "1");
+  const [softwareGl, setSoftwareGl] = useState(false);
+  const toggleView3d = useCallback(() => {
+    setView3d((v) => {
+      localStorage.setItem("dcs_view3d", v ? "0" : "1");
+      return !v;
+    });
+  }, []);
   const [filters, setFilters] = useState<LayerFilters>(() => ({ ...DEFAULT_FILTERS, grid: basemap === "f10" }));
   const setBasemap = useCallback((mode: BasemapMode) => {
     setBasemapState(mode);
@@ -99,6 +111,9 @@ export function App() {
     if (mode === "f10") setFilters((f) => ({ ...f, grid: true }));
   }, []);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
+  // A selected weapon in flight; its last known state is kept after impact so the panel can say so
+  const [selectedWeaponId, setSelectedWeaponId] = useState<string | null>(null);
+  const lastWeaponRef = useRef<WeaponState | null>(null);
   const [selectedZoneName, setSelectedZoneName] = useState<string | null>(null);
   const [myUnitId, setMyUnitId] = useState<string | null>(null);
   const [footholdPanelOpen, setFootholdPanelOpen] = useState(false);
@@ -202,6 +217,7 @@ export function App() {
       } else if (e.key === "Escape") {
         setRuler({ active: false, start: null, end: null, liveCursor: null });
         setSelectedUnitId(null);
+        setSelectedWeaponId(null);
         setSelectedZoneName(null);
         setFootholdPanelOpen(false);
         setFollowUnit(false);
@@ -211,6 +227,12 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeView]);
 
+  // A followed weapon that hits (or vanishes) leaves the camera where it ended
+  const weaponGone = Boolean(selectedWeaponId) && !telemetry.weapons.some((w) => w.id === selectedWeaponId);
+  useEffect(() => {
+    if (weaponGone) setFollowUnit(false);
+  }, [weaponGone]);
+
   const handleToggleFilter = useCallback((key: keyof LayerFilters) => {
     setFilters((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
@@ -218,6 +240,7 @@ export function App() {
   const handleSelectServer = useCallback(
     (serverId: string) => {
       setSelectedUnitId(null);
+      setSelectedWeaponId(null);
       setSelectedZoneName(null);
       setMyUnitId(null);
       setFootholdPanelOpen(false);
@@ -283,6 +306,14 @@ export function App() {
   const selectedUnit = selectedUnitId
     ? (telemetry.units.get(selectedUnitId) ?? null)
     : null;
+  const liveWeapon = selectedWeaponId
+    ? (telemetry.weapons.find((w) => w.id === selectedWeaponId) ?? null)
+    : null;
+  if (liveWeapon) lastWeaponRef.current = liveWeapon;
+  const shownWeapon =
+    liveWeapon ??
+    (selectedWeaponId && lastWeaponRef.current?.id === selectedWeaponId ? lastWeaponRef.current : null);
+  const weaponEnded = Boolean(selectedWeaponId && !liveWeapon);
   const myUnit = myUnitId ? (telemetry.units.get(myUnitId) ?? null) : null;
   const selectedZone =
     selectedZoneName && telemetry.foothold
@@ -310,22 +341,34 @@ export function App() {
               serverId={telemetry.activeServerId}
               theatre={telemetry.summary?.theatre}
               basemap={basemap}
+              view3d={view3d}
+              onSoftwareGl={setSoftwareGl}
               filters={filters}
               units={telemetry.units}
               weapons={telemetry.weapons}
+              lasers={telemetry.lasers}
               airbases={telemetry.airbases}
               marks={telemetry.marks}
               trails={telemetry.trails}
               blueBullseye={telemetry.blueBullseye}
               redBullseye={telemetry.redBullseye}
               foothold={telemetry.foothold}
-              selectedUnitId={followedUnitId ?? selectedUnitId ?? myUnitId}
+              selectedUnitId={selectedWeaponId ? null : (followedUnitId ?? selectedUnitId ?? myUnitId)}
+              selectedWeaponId={liveWeapon ? selectedWeaponId : null}
+              onSelectWeapon={(id) => {
+                setSelectedWeaponId(id);
+                setSelectedUnitId(null);
+                setSelectedZoneName(null);
+                setFootholdPanelOpen(false);
+                setFollowUnit(false);
+              }}
               selectedZoneName={selectedZoneName}
               followUnit={followUnit}
               ruler={ruler}
               flyToTarget={flyToTarget}
               onSelectUnit={(id) => {
                 setSelectedUnitId(id);
+                setSelectedWeaponId(null);
                 if (id) {
                   setSelectedZoneName(null);
                   setFootholdPanelOpen(false);
@@ -336,6 +379,7 @@ export function App() {
               onSelectZone={(zName) => {
                 setSelectedZoneName(zName);
                 if (zName) {
+                  setSelectedWeaponId(null);
                   setSelectedUnitId(null);
                   setFootholdPanelOpen(false);
                   setFollowUnit(false);
@@ -398,6 +442,9 @@ export function App() {
 
           <LayerPanel
             basemap={basemap}
+            view3d={view3d}
+            softwareGl={softwareGl}
+            onToggle3d={toggleView3d}
             filters={filters}
             isFoothold={Boolean(telemetry.foothold?.active)}
             rulerActive={ruler.active}
@@ -427,6 +474,23 @@ export function App() {
               }
               onSelectUnit={handleSelectUnitId}
               onSetMyUnit={(id) => setMyUnitId(id)}
+            />
+          ) : shownWeapon ? (
+            <WeaponInspector
+              weapon={shownWeapon}
+              ended={weaponEnded}
+              lasers={telemetry.lasers}
+              units={telemetry.units}
+              following={followUnit && Boolean(liveWeapon)}
+              onToggleFollow={() => setFollowUnit((f) => !f)}
+              onSelectUnit={(id) => {
+                setSelectedWeaponId(null);
+                handleSelectUnitId(id);
+              }}
+              onClose={() => {
+                setSelectedWeaponId(null);
+                setFollowUnit(false);
+              }}
             />
           ) : selectedZone ? (
             <ZoneStrikeBrief

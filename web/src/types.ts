@@ -29,6 +29,9 @@ export interface PlayerInfo {
   ping?: number;
 }
 
+/** Trail point: lon, lat and altitude in metres MSL (older servers send no altitude). */
+export type TrailPoint = [lon: number, lat: number, alt?: number];
+
 export interface UnitState {
   id: string;
   name: string;
@@ -46,6 +49,8 @@ export interface UnitState {
   fuel: number;
   life: number;
   radar: boolean;
+  /** Id of the unit this one's radar is locked on to */
+  tgt?: string;
   updatedAt: number;
   /** Fog of war: contact lost, this is the last-known position */
   fogStale?: boolean;
@@ -62,6 +67,48 @@ export interface WeaponState {
   alt: number;
   hdg: number;
   spd: number;
+  /** DCS weapon category: 1 missile, 2 rocket, 3 bomb */
+  cat?: number;
+  /** Vertical speed, m/s */
+  vs?: number;
+  /** Id and name of the unit it is guiding on */
+  tgt?: string;
+  tgtName?: string;
+  /** Predicted impact point (bombs and rockets) */
+  impact?: { lat: number; lon: number };
+  /** Seconds to impact */
+  itt?: number;
+  /** Predicted fall path to the impact point: lon, lat, alt (m MSL) */
+  ipath?: Array<[number, number, number]>;
+  /** The impact point is rough: GPS and glide weapons steer and fly further than a free fall */
+  iapprox?: boolean;
+  /** Guidance: laser, gps, tv, ir, radar, command */
+  guid?: string;
+  /** Cluster bomb: submunitions spread around the impact point */
+  cluster?: boolean;
+  /** Laser spot the weapon is most likely guiding on, and its code */
+  laser?: string;
+  laserCode?: string;
+  updatedAt: number;
+}
+
+/** A laser designator or IR pointer spot (JTACs, CTLD, MOOSE or any other script) */
+export interface LaserSpot {
+  id: string;
+  /** Laser code, e.g. "1688"; empty for an IR pointer */
+  code: string;
+  ir: boolean;
+  coalition: Coalition;
+  /** Who is lasing */
+  src: string;
+  srcType: string;
+  lat: number;
+  lon: number;
+  alt: number;
+  /** Position of the designator, when known */
+  srcLat?: number;
+  srcLon?: number;
+  srcAlt?: number;
   updatedAt: number;
 }
 
@@ -437,10 +484,12 @@ export interface ServerSnapshot {
   players: PlayerInfo[];
   units: UnitState[];
   weapons: WeaponState[];
+  /** Active laser spots (older servers send none) */
+  lasers?: LaserSpot[];
   airbases: AirbaseState[];
   marks: MapMark[];
   events: MissionEvent[];
-  trails: Record<string, Array<[number, number]>>;
+  trails: Record<string, TrailPoint[]>;
   foothold?: FootholdState;
 }
 
@@ -455,10 +504,11 @@ export interface ServerDelta {
   unitsUpserted: UnitState[];
   unitsRemoved: string[];
   weapons: WeaponState[];
+  lasers?: LaserSpot[];
   airbases?: AirbaseState[];
   marks?: MapMark[];
   newEvents: MissionEvent[];
-  trailAppends: Record<string, [number, number]>;
+  trailAppends: Record<string, TrailPoint>;
   foothold?: FootholdState;
 }
 
@@ -489,6 +539,8 @@ export interface LayerFilters {
   jtacCsar: boolean;
   /** MGRS grid lines and 100 km square IDs */
   grid: boolean;
+  /** Radar locks, missile targets and bomb impact points */
+  locks: boolean;
 }
 
 // --- Foothold campaign stats (read from the servers' Foothold save files) ---

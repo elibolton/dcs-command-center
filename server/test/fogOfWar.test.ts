@@ -102,6 +102,15 @@ describe('detectUnits', () => {
     expect(detectUnits(inputs([blue, sam], { weapons: [missile] }), 'red').has(sam.id)).toBe(true);
   });
 
+  it('a radar lock or a guiding weapon reveals the target', () => {
+    const jet = unit({ coalition: 'blue', cat: 'plane' });
+    const far = unit({ coalition: 'red', cat: 'plane', ...north(70) }); // beyond the 40 nm fighter radar range
+    expect(detectUnits(inputs([jet, far]), 'red').size).toBe(0);
+    expect(detectUnits(inputs([{ ...jet, tgt: far.id }, far]), 'red').has(far.id)).toBe(true);
+    const aim120: WeaponState = { id: 'w9', type: 'AIM-120C', coalition: 'blue', launcher: jet.name, lat: 42, lon: 42, alt: 0, hdg: 0, spd: 900, tgt: far.id, updatedAt: 0 };
+    expect(detectUnits(inputs([jet, far], { weapons: [aim120] }), 'red').has(far.id)).toBe(true);
+  });
+
   it('hide_blue works the other way round', () => {
     const red = unit({ coalition: 'red', cat: 'plane' });
     const blue = unit({ coalition: 'blue', cat: 'plane', ...north(30) });
@@ -163,6 +172,10 @@ describe('FogOfWar memory', () => {
       unitsUpserted: [],
       unitsRemoved: [hiddenTank.id], // destroyed out of sight
       weapons: [],
+      lasers: [
+        { id: 'L1', code: '1688', ir: false, coalition: 'blue', src: 'Reaper', srcType: '', lat: 42, lon: 42, alt: 0, updatedAt: 0 },
+        { id: 'L2', code: '1511', ir: false, coalition: 'red', src: 'Red JTAC', srcType: '', lat: 42, lon: 42, alt: 0, updatedAt: 0 },
+      ],
       newEvents: [],
       trailAppends: { [hiddenTank.id]: [42, 42], [blue.id]: [42, 42] },
     };
@@ -170,6 +183,7 @@ describe('FogOfWar memory', () => {
     const upd = fog.update('s', 'hide_red', inp, new Set(), 1);
     const pub = fog.filterDelta(delta, 'hide_red', inp, upd);
     expect(pub.unitsRemoved).toEqual([]);
+    expect(pub.lasers?.map((l) => l.id)).toEqual(['L1']); // the hidden side's lasers give away its JTACs
     expect(Object.keys(pub.trailAppends)).toEqual([blue.id]);
     expect(pub.summary.fogOfWar).toBe('hide_red');
     expect(pub.summary.groundCount).toBe(1); // counts only what the public can see

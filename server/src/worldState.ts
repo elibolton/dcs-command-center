@@ -25,6 +25,8 @@ import {
   UnitState,
   WeaponState,
   WeatherInfo,
+  TrailPoint,
+  LaserSpot,
 } from './types.js';
 import type { FogInputs } from './fogOfWar.js';
 
@@ -83,10 +85,11 @@ interface InternalServerState {
   players: PlayerInfo[];
   units: Map<string, UnitState>;
   weapons: Map<string, WeaponState>;
+  lasers: Map<string, LaserSpot>;
   airbases: Map<string, AirbaseState>;
   marks: Map<string, MapMark>;
   events: MissionEvent[];
-  trails: Map<string, Array<[number, number]>>;
+  trails: Map<string, TrailPoint[]>;
   batches: Map<string, BatchBuffer>;
   foothold?: InternalFoothold;
   // Stationary tracker for convoy stall watchdog: unitId -> timestamp ms first observed stationary
@@ -95,7 +98,7 @@ interface InternalServerState {
   dirtyUnits: Set<string>;
   removedUnits: Set<string>;
   pendingEvents: MissionEvent[];
-  pendingTrailAppends: Map<string, [number, number]>;
+  pendingTrailAppends: Map<string, TrailPoint>;
   airbasesDirty: boolean;
   marksDirty: boolean;
   playersDirty: boolean;
@@ -118,6 +121,70 @@ const TANKER_PATTERN = /KC-135|KC130|IL-78|S-3B Tanker|Tanker/i;
 const AWACS_PATTERN = /E-3A|E-2C|E-2D|A-50|KJ-2000|AWACS/i;
 const CARRIER_PATTERN = /CVN_|Stennis|LHA_Tarawa|KUZNECOW|Forrestal/i;
 const CONVOY_NAME_PATTERN = /convoy|supply|logi|truck|ural|kamaz|m-818/i;
+
+const GUIDANCE = new Set(['laser', 'gps', 'tv', 'ir', 'radar', 'command']);
+
+function parseLaser(r: Record<string, unknown>, now: number): LaserSpot | undefined {
+  const id = String(r.id ?? '');
+  const lat = Number(r.lat);
+  const lon = Number(r.lon);
+  if (!id || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return undefined;
+  const spot: LaserSpot = {
+    id: id.slice(0, 32),
+    code: String(r.code ?? '').slice(0, 8),
+    ir: Boolean(r.ir),
+    coalition: normalizeCoalition(r.coalition),
+    src: String(r.src ?? '').slice(0, 64),
+    srcType: String(r.srcType ?? '').slice(0, 64),
+    lat,
+    lon,
+    alt: Number(r.alt) || 0,
+    updatedAt: now,
+  };
+  const slat = Number(r.slat);
+  const slon = Number(r.slon);
+  if (r.slat !== undefined && Number.isFinite(slat) && Number.isFinite(slon) && Math.abs(slat) <= 90 && Math.abs(slon) <= 180) {
+    spot.srcLat = slat;
+    spot.srcLon = slon;
+    spot.srcAlt = Number(r.salt) || 0;
+  }
+  return spot;
+}
+
+/** Optional weapon fields from newer hooks: category, climb rate, guidance target, predicted impact. */
+function weaponExtras(r: Record<string, unknown>): Partial<WeaponState> {
+  const out: Partial<WeaponState> = {};
+  const cat = Number(r.cat);
+  if (Number.isInteger(cat) && cat >= 0 && cat <= 9) out.cat = cat;
+  const vs = Number(r.vs);
+  if (r.vs !== undefined && Number.isFinite(vs)) out.vs = vs;
+  if (r.tgt !== undefined && r.tgt !== '') out.tgt = String(r.tgt).slice(0, 64);
+  if (typeof r.tgtName === 'string' && r.tgtName) out.tgtName = r.tgtName.slice(0, 64);
+  const ilat = Number(r.ilat);
+  const ilon = Number(r.ilon);
+  if (r.ilat !== undefined && Number.isFinite(ilat) && Number.isFinite(ilon) && Math.abs(ilat) <= 90 && Math.abs(ilon) <= 180) {
+    out.impact = { lat: ilat, lon: ilon };
+    const itt = Number(r.itt);
+    if (r.itt !== undefined && Number.isFinite(itt) && itt >= 0 && itt < 3600) out.itt = itt;
+    if (r.iapprox) out.iapprox = true;
+    if (Array.isArray(r.ipath)) {
+      const path: Array<[number, number, number]> = [];
+      for (const q of r.ipath.slice(0, 32)) {
+        if (!Array.isArray(q) || q.length < 3) continue;
+        const [qlon, qlat, qalt] = q.map(Number);
+        if (Number.isFinite(qlon) && Number.isFinite(qlat) && Number.isFinite(qalt) && Math.abs(qlat) <= 90 && Math.abs(qlon) <= 180) {
+          path.push([qlon, qlat, qalt]);
+        }
+      }
+      if (path.length > 0) out.ipath = path;
+    }
+  }
+  if (typeof r.guid === 'string' && GUIDANCE.has(r.guid)) out.guid = r.guid;
+  if (r.clu) out.cluster = true;
+  if (r.laser !== undefined && r.laser !== '') out.laser = String(r.laser).slice(0, 32);
+  if (r.lcode !== undefined && r.lcode !== '') out.laserCode = String(r.lcode).slice(0, 8);
+  return out;
+}
 
 function normalizeCoalition(c: unknown): Coalition {
   if (c === 'blue' || c === 2) return 'blue';
@@ -207,6 +274,7 @@ export class WorldStateManager {
         players: [],
         units: new Map(),
         weapons: new Map(),
+        lasers: new Map(),
         airbases: new Map(),
         marks: new Map(),
         events: [],
@@ -280,6 +348,7 @@ export class WorldStateManager {
       case 'server_offline': {
         s.online = false;
         s.weapons.clear();
+        s.lasers.clear();
         s.weaponsDirty = true;
         // A stale player list on an offline server would block "all servers empty" checks
         if (s.players.length > 0) {
@@ -294,6 +363,7 @@ export class WorldStateManager {
         for (const id of s.units.keys()) s.removedUnits.add(id);
         s.units.clear();
         s.weapons.clear();
+        s.lasers.clear();
         s.airbases.clear();
         s.marks.clear();
         s.trails.clear();
@@ -402,6 +472,20 @@ export class WorldStateManager {
         const items = this.collectBatch(s, 'weapons', pkt);
         if (items !== null) {
           this.applyWeapons(s, items, now);
+        }
+        return;
+      }
+
+      case 'lasers': {
+        const items = this.collectBatch(s, 'lasers', pkt);
+        if (items !== null) {
+          s.lasers.clear();
+          for (const raw of items.slice(0, 64)) {
+            if (!raw || typeof raw !== 'object') continue;
+            const spot = parseLaser(raw as Record<string, unknown>, now);
+            if (spot) s.lasers.set(spot.id, spot);
+          }
+          s.weaponsDirty = true;
         }
         return;
       }
@@ -529,6 +613,7 @@ export class WorldStateManager {
         fuel: typeof r.fuel === 'number' ? r.fuel : -1,
         life: typeof r.life === 'number' ? r.life : 1,
         radar: Boolean(r.radar),
+        ...(r.tgt !== undefined && r.tgt !== '' ? { tgt: String(r.tgt).slice(0, 64) } : {}),
         updatedAt: now,
       };
 
@@ -559,7 +644,7 @@ export class WorldStateManager {
         const movedEnough =
           !last || Math.abs(last[0] - lon) > 0.0012 || Math.abs(last[1] - lat) > 0.0012;
         if (movedEnough) {
-          const pt: [number, number] = [lon, lat];
+          const pt: TrailPoint = [lon, lat, Math.round(unit.alt)];
           trail.push(pt);
           if (trail.length > MAX_TRAIL_POINTS) {
             trail.shift();
@@ -601,6 +686,7 @@ export class WorldStateManager {
         alt: Number(r.alt) || 0,
         hdg: ((Number(r.hdg) || 0) % 360 + 360) % 360,
         spd: Number(r.spd) || 0,
+        ...weaponExtras(r),
         updatedAt: now,
       });
     }
@@ -918,6 +1004,12 @@ export class WorldStateManager {
           s.weaponsDirty = true;
         }
       }
+      for (const [id, l] of s.lasers.entries()) {
+        if (now - l.updatedAt > STALE_WEAPON_MS) {
+          s.lasers.delete(id);
+          s.weaponsDirty = true;
+        }
+      }
       for (const [key, buf] of s.batches.entries()) {
         if (now - buf.createdAt > 5_000) {
           s.batches.delete(key);
@@ -990,7 +1082,7 @@ export class WorldStateManager {
   public getSnapshot(serverId: string): ServerSnapshot | undefined {
     const s = this.servers.get(serverId);
     if (!s) return undefined;
-    const trails: Record<string, Array<[number, number]>> = {};
+    const trails: Record<string, TrailPoint[]> = {};
     for (const [id, pts] of s.trails.entries()) {
       trails[id] = pts;
     }
@@ -1002,6 +1094,7 @@ export class WorldStateManager {
       players: s.players,
       units: Array.from(s.units.values()),
       weapons: Array.from(s.weapons.values()),
+      lasers: Array.from(s.lasers.values()),
       airbases: Array.from(s.airbases.values()),
       marks: Array.from(s.marks.values()),
       events: s.events,
@@ -1033,7 +1126,7 @@ export class WorldStateManager {
     }
     const unitsRemoved = Array.from(s.removedUnits);
     const newEvents = s.pendingEvents;
-    const trailAppends: Record<string, [number, number]> = {};
+    const trailAppends: Record<string, TrailPoint> = {};
     for (const [id, pt] of s.pendingTrailAppends.entries()) {
       trailAppends[id] = pt;
     }
@@ -1051,7 +1144,8 @@ export class WorldStateManager {
       s.marksDirty ||
       s.playersDirty ||
       shouldSendFoothold ||
-      s.weapons.size > 0;
+      s.weapons.size > 0 ||
+      s.lasers.size > 0;
 
     if (!hasChanges) return undefined;
 
@@ -1066,6 +1160,7 @@ export class WorldStateManager {
       unitsUpserted,
       unitsRemoved,
       weapons: Array.from(s.weapons.values()),
+      lasers: Array.from(s.lasers.values()),
       airbases: s.airbasesDirty ? Array.from(s.airbases.values()) : undefined,
       marks: s.marksDirty ? Array.from(s.marks.values()) : undefined,
       newEvents,

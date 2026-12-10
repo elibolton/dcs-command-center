@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight, Layers, Ruler } from 'lucide-react';
+import { Box, ChevronLeft, ChevronRight, Layers, Ruler } from 'lucide-react';
 import { BasemapMode, LayerFilters } from '../types';
 
 interface LayerPanelProps {
@@ -7,6 +7,10 @@ interface LayerPanelProps {
   filters: LayerFilters;
   isFoothold: boolean;
   rulerActive: boolean;
+  view3d: boolean;
+  /** WebGL is software-rendered (no GPU): 3D will be slow */
+  softwareGl: boolean;
+  onToggle3d: () => void;
   onChangeBasemap: (mode: BasemapMode) => void;
   onToggleFilter: (key: keyof LayerFilters) => void;
   onToggleRuler: () => void;
@@ -17,6 +21,9 @@ export function LayerPanel({
   filters,
   isFoothold,
   rulerActive,
+  view3d,
+  softwareGl,
+  onToggle3d,
   onChangeBasemap,
   onToggleFilter,
   onToggleRuler,
@@ -115,6 +122,24 @@ export function LayerPanel({
         ))}
       </div>
 
+      <button
+        onClick={onToggle3d}
+        aria-pressed={view3d}
+        title={
+          softwareGl
+            ? 'This computer has no graphics acceleration, so 3D will be slow here.'
+            : 'Terrain in 3D, aircraft at their altitude, SAM threat domes. Right-drag (or two fingers) to tilt and rotate.'
+        }
+        className={`mb-3 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors ${
+          view3d
+            ? 'bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/60'
+            : 'bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white'
+        }`}
+      >
+        <Box className="h-3.5 w-3.5" />
+        {view3d ? '3D on · right-drag to tilt' : softwareGl ? '3D view (slow on this PC)' : '3D view'}
+      </button>
+
       {section(
         'Coalitions',
         <>
@@ -146,6 +171,7 @@ export function LayerPanel({
           {toggleBtn('bullseye', 'Bullseye', 'bg-slate-300')}
           {toggleBtn('marks', 'F10 marks', 'bg-amber-300')}
           {toggleBtn('grid', 'MGRS grid', 'bg-slate-300')}
+          {toggleBtn('locks', 'Targets', 'bg-yellow-300')}
         </>
       )}
 

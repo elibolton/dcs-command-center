@@ -7,17 +7,34 @@ import {
   LatLon,
   LayerFilters,
   MapMark,
+  TrailPoint,
   UnitState,
   WeaponState,
+  LaserSpot,
 } from '../types';
 import {
   createCirclePolygon,
-  extrapolatePosition,
   metersToFeet,
   msToKnots,
 } from '../lib/geo';
 import { registerTacticalIcons } from '../lib/icons';
 import { buildMgrsGrid } from '../lib/mgrsGrid';
+import { AltitudeItem, buildAltitudeFeatures, metersPerPixel, TERRAIN_EXAGGERATION } from '../lib/view3d';
+import { Air3dLayer, FloatItem, FloatTrail } from '../lib/air3dLayer';
+import { NorthUpControl } from '../lib/northUpControl';
+import { MotionSmoother } from '../lib/motion';
+import { buildTargeting, segmentsToLines, TargetingInput } from '../lib/targeting';
+
+/** 3D trail colours: [dark/satellite maps, light F10/topo maps] */
+const TRAIL_RGBA: Record<string, [[number, number, number, number], [number, number, number, number]]> = {
+  blue: [[0.22, 0.74, 0.97, 0.8], [0.03, 0.4, 0.7, 0.85]],
+  red: [[0.97, 0.44, 0.44, 0.8], [0.73, 0.1, 0.1, 0.85]],
+  neutral: [[0.8, 0.84, 0.88, 0.6], [0.2, 0.25, 0.32, 0.7]],
+};
+const LABEL_COLORS = {
+  dark: { blue: '#e0f2fe', red: '#fee2e2', neutral: '#e2e8f0', weapon: '#fde047', halo: 'rgba(7, 11, 18, 0.92)' },
+  light: { blue: '#1e3a8a', red: '#991b1b', neutral: '#1f2937', weapon: '#854d0e', halo: 'rgba(255, 255, 255, 0.92)' },
+};
 import { isSupportAircraft, matchSamSpec } from '../lib/samRanges';
 import { getTheaterPreset } from '../lib/theaters';
 
@@ -34,25 +51,33 @@ interface TacticalMapProps {
   serverId: string | null;
   theatre?: string;
   basemap: BasemapMode;
+  /** 3D view: terrain, tilted camera, altitude stalks and SAM domes */
+  view3d: boolean;
   filters: LayerFilters;
   units: Map<string, UnitState>;
   weapons: WeaponState[];
+  lasers: LaserSpot[];
   airbases: AirbaseState[];
   marks: MapMark[];
-  trails: Map<string, Array<[number, number]>>;
+  trails: Map<string, TrailPoint[]>;
   blueBullseye?: LatLon;
   redBullseye?: LatLon;
   foothold?: FootholdState;
   selectedUnitId: string | null;
+  /** Selected weapon in flight (mutually exclusive with a selected unit) */
+  selectedWeaponId: string | null;
   selectedZoneName: string | null;
   followUnit: boolean;
   ruler: RulerState;
   flyToTarget: { lat: number; lon: number; zoom?: number; ts: number } | null;
   onSelectUnit: (unitId: string | null) => void;
+  onSelectWeapon: (weaponId: string) => void;
   onSelectZone: (zoneName: string | null) => void;
   onStopFollow: () => void;
   onCursorMove: (pos: LatLon | null) => void;
   onRulerClick: (pos: LatLon) => void;
+  /** Reports whether WebGL is software-rendered (no GPU), where 3D is slow */
+  onSoftwareGl?: (software: boolean) => void;
 }
 
 const EMPTY_FC: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -116,6 +141,15 @@ const INITIAL_STYLE: maplibregl.StyleSpecification = {
       tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Reference_Overlay/MapServer/tile/{z}/{y}/{x}'],
       tileSize: 256,
       maxzoom: 9, // same z9 limit as the terrain
+    },
+    // Elevation for 3D terrain: AWS open data "Terrarium" tiles (global, no key)
+    'terrain-dem': {
+      type: 'raster-dem',
+      tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
+      encoding: 'terrarium',
+      tileSize: 256,
+      maxzoom: 13,
+      attribution: 'Terrain &copy; Mapzen, AWS Open Data',
     },
     'basemap-satellite': {
       type: 'raster',
@@ -283,6 +317,9 @@ export function TacticalMap(props: TacticalMapProps) {
   const mapRef = useRef<maplibregl.Map | null>(null);
   const loadedRef = useRef(false);
   const softwareGlRef = useRef(false);
+  const air3dRef = useRef<Air3dLayer | null>(null);
+  const smootherRef = useRef(new MotionSmoother());
+  const air3dHoverRef = useRef(false);
   const [mapReady, setMapReady] = useState(false);
   const lastServerIdRef = useRef<string | null>(null);
   const latestPropsRef = useRef(props);
@@ -297,10 +334,13 @@ export function TacticalMap(props: TacticalMapProps) {
       style: INITIAL_STYLE,
       center: preset.center,
       zoom: preset.zoom,
+      maxPitch: 75,
       attributionControl: { compact: true },
     });
 
-    map.addControl(new maplibregl.NavigationControl({ showCompass: true, showZoom: true }), 'bottom-right');
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false, showZoom: true }), 'bottom-right');
+    // Sits above the zoom buttons: needle points north, click (or N) turns the map north up
+    map.addControl(new NorthUpControl(), 'bottom-right');
     map.addControl(new maplibregl.ScaleControl({ maxWidth: 140, unit: 'nautical' }), 'bottom-right');
 
     map.on('load', () => {
@@ -320,10 +360,14 @@ export function TacticalMap(props: TacticalMapProps) {
         'foothold-jtac',
         'foothold-csar',
         'foothold-crates',
+        'alt-stalks',
         'units',
         'weapons',
         'selected-ring',
         'ruler',
+        'target-lines',
+        'impact-points',
+        'laser-spots',
       ];
       for (const id of sourceIds) {
         map.addSource(id, { type: 'geojson', data: EMPTY_FC });
@@ -471,6 +515,35 @@ export function TacticalMap(props: TacticalMapProps) {
           ],
           'line-width': 1.3,
           'line-dasharray': [4, 3],
+        },
+      });
+
+      // 3D view: SAM threat domes (same polygons as the rings, extruded to the system's ceiling)
+      map.addLayer({
+        id: 'sam-domes',
+        type: 'fill-extrusion',
+        source: 'sam-rings',
+        layout: { visibility: 'none' },
+        paint: {
+          'fill-extrusion-color': ['match', ['get', 'coalition'], 'red', '#f87171', 'blue', '#38bdf8', '#94a3b8'],
+          'fill-extrusion-height': ['get', 'domeHeight'],
+          'fill-extrusion-base': 0,
+          'fill-extrusion-opacity': 0.13,
+          'fill-extrusion-vertical-gradient': true,
+        },
+      });
+
+      // 3D view: altitude stalks and caps for aircraft and weapons
+      map.addLayer({
+        id: 'alt-stalks',
+        type: 'fill-extrusion',
+        source: 'alt-stalks',
+        layout: { visibility: 'none' },
+        paint: {
+          'fill-extrusion-color': ['get', 'color'],
+          'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-opacity': 0.85,
         },
       });
 
@@ -655,6 +728,103 @@ export function TacticalMap(props: TacticalMapProps) {
         },
       });
 
+      // 6b. Targeting: radar locks (dashed), weapons guiding on a target (solid), bomb impact lines + points
+      const lineColor: maplibregl.ExpressionSpecification = [
+        'match', ['get', 'coalition'], 'blue', '#38bdf8', 'red', '#f87171', '#cbd5e1',
+      ];
+      map.addLayer({
+        id: 'target-lines-lock',
+        type: 'line',
+        source: 'target-lines',
+        filter: ['==', ['get', 'kind'], 'lock'],
+        paint: { 'line-color': lineColor, 'line-width': 1.3, 'line-opacity': 0.7, 'line-dasharray': [2, 2] },
+      });
+      map.addLayer({
+        id: 'target-lines-guide',
+        type: 'line',
+        source: 'target-lines',
+        filter: ['==', ['get', 'kind'], 'guide'],
+        paint: { 'line-color': '#facc15', 'line-width': 1.6, 'line-opacity': 0.85 },
+      });
+      map.addLayer({
+        id: 'target-lines-impact',
+        type: 'line',
+        source: 'target-lines',
+        filter: ['==', ['get', 'kind'], 'impact'],
+        paint: { 'line-color': '#fbbf24', 'line-width': 1.4, 'line-opacity': 0.8, 'line-dasharray': [1, 2] },
+      });
+      map.addLayer({
+        id: 'impact-ring',
+        type: 'circle',
+        source: 'impact-points',
+        paint: {
+          'circle-radius': 9,
+          'circle-color': 'rgba(251, 191, 36, 0.12)',
+          'circle-stroke-color': '#fbbf24',
+          'circle-stroke-width': 1.8,
+        },
+      });
+      map.addLayer({
+        id: 'impact-dot',
+        type: 'circle',
+        source: 'impact-points',
+        paint: { 'circle-radius': 2.2, 'circle-color': '#fbbf24' },
+      });
+      map.addLayer({
+        id: 'impact-label',
+        type: 'symbol',
+        source: 'impact-points',
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-font': ['Open Sans Semibold'],
+          'text-size': 10,
+          'text-offset': [0, 1.3],
+          'text-anchor': 'top',
+          'text-optional': true,
+        },
+        paint: { 'text-color': '#fde68a', 'text-halo-color': 'rgba(7, 11, 18, 0.9)', 'text-halo-width': 1.4 },
+      });
+
+      // Laser beams (designator to spot) and the spots themselves
+      map.addLayer({
+        id: 'target-lines-laser',
+        type: 'line',
+        source: 'target-lines',
+        filter: ['==', ['get', 'kind'], 'laser'],
+        paint: { 'line-color': '#f43f5e', 'line-width': 1.2, 'line-opacity': 0.75, 'line-dasharray': [4, 2] },
+      });
+      map.addLayer({
+        id: 'laser-spot-glow',
+        type: 'circle',
+        source: 'laser-spots',
+        paint: { 'circle-radius': 11, 'circle-color': ['case', ['get', 'ir'], 'rgba(74, 222, 128, 0.18)', 'rgba(244, 63, 94, 0.22)'], 'circle-blur': 0.6 },
+      });
+      map.addLayer({
+        id: 'laser-spot-dot',
+        type: 'circle',
+        source: 'laser-spots',
+        paint: {
+          'circle-radius': 3.2,
+          'circle-color': ['case', ['get', 'ir'], '#4ade80', '#fb7185'],
+          'circle-stroke-color': '#fff1f2',
+          'circle-stroke-width': 1,
+        },
+      });
+      map.addLayer({
+        id: 'laser-spot-label',
+        type: 'symbol',
+        source: 'laser-spots',
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-font': ['Open Sans Semibold'],
+          'text-size': 10,
+          'text-offset': [0, -1.4],
+          'text-anchor': 'bottom',
+          'text-optional': true,
+        },
+        paint: { 'text-color': '#fecdd3', 'text-halo-color': 'rgba(7, 11, 18, 0.9)', 'text-halo-width': 1.4 },
+      });
+
       // 7. Units (Aircraft, Helis, Ground, Ships)
       map.addLayer({
         id: 'units-symbol',
@@ -742,7 +912,13 @@ export function TacticalMap(props: TacticalMapProps) {
         },
       });
 
+      // 3D view: aircraft, weapons and trails at their real altitude (drawn above everything else)
+      const air3d = new Air3dLayer();
+      map.addLayer(air3d);
+      air3dRef.current = air3d;
+
       softwareGlRef.current = isSoftwareWebGL(map);
+      latestPropsRef.current.onSoftwareGl?.(softwareGlRef.current);
       loadedRef.current = true;
       setMapReady(true);
     });
@@ -750,6 +926,13 @@ export function TacticalMap(props: TacticalMapProps) {
     // Interactions
     map.on('mousemove', (e) => {
       latestPropsRef.current.onCursorMove({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+      if (latestPropsRef.current.view3d && !latestPropsRef.current.ruler.active) {
+        const over = Boolean(air3dRef.current?.pick(e.point));
+        if (over !== air3dHoverRef.current) {
+          map.getCanvas().style.cursor = over ? 'pointer' : '';
+          air3dHoverRef.current = over;
+        }
+      }
     });
     map.on('mouseout', () => {
       latestPropsRef.current.onCursorMove(null);
@@ -759,6 +942,13 @@ export function TacticalMap(props: TacticalMapProps) {
       if (latestPropsRef.current.followUnit) {
         latestPropsRef.current.onStopFollow();
       }
+    });
+
+    map.on('mouseenter', 'weapons-symbol', () => {
+      if (!latestPropsRef.current.ruler.active) map.getCanvas().style.cursor = 'pointer';
+    });
+    map.on('mouseleave', 'weapons-symbol', () => {
+      map.getCanvas().style.cursor = latestPropsRef.current.ruler.active ? 'crosshair' : '';
     });
 
     map.on('mouseenter', 'units-symbol', () => {
@@ -783,6 +973,21 @@ export function TacticalMap(props: TacticalMapProps) {
       const p = latestPropsRef.current;
       if (p.ruler.active) {
         p.onRulerClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+        return;
+      }
+      const floating = p.view3d ? air3dRef.current?.pick(e.point) : null;
+      if (floating) {
+        p.onSelectZone(null);
+        if (floating.kind === 'weapon') p.onSelectWeapon(floating.id);
+        else p.onSelectUnit(floating.id);
+        return;
+      }
+      // Weapons first: they are small and usually sit on top of the aircraft that fired them
+      const weaponHits = map.queryRenderedFeatures(e.point, { layers: ['weapons-symbol'] });
+      const weaponId = weaponHits[0]?.properties?.id as string | undefined;
+      if (weaponId) {
+        p.onSelectZone(null);
+        p.onSelectWeapon(weaponId);
         return;
       }
       const hits = map.queryRenderedFeatures(e.point, { layers: ['units-symbol'] });
@@ -829,6 +1034,34 @@ export function TacticalMap(props: TacticalMapProps) {
     if (!map || !loadedRef.current) return;
     applyBasemap(map, props.basemap);
   }, [props.basemap, mapReady]);
+
+  // 3D view: terrain, sky, tilted camera, domes instead of flat SAM discs
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const on = props.view3d;
+    map.setTerrain(on ? { source: 'terrain-dem', exaggeration: TERRAIN_EXAGGERATION } : null);
+    map.setSky(
+      on
+        ? {
+            'sky-color': '#0b1424',
+            'horizon-color': '#1e2a3d',
+            'fog-color': '#0f172a',
+            'sky-horizon-blend': 0.6,
+            'horizon-fog-blend': 0.6,
+            'fog-ground-blend': 0.85,
+          }
+        : {}
+    );
+    map.setLayoutProperty('sam-rings-fill', 'visibility', on ? 'none' : 'visible');
+    map.setLayoutProperty('sam-domes', 'visibility', on ? 'visible' : 'none');
+    map.setLayoutProperty('alt-stalks', 'visibility', on ? 'visible' : 'none');
+    if (on) {
+      if (map.getPitch() < 30) map.easeTo({ pitch: 60, bearing: map.getBearing() || -20, duration: 900 });
+    } else if (map.getPitch() > 0 || map.getBearing() !== 0) {
+      map.easeTo({ pitch: 0, bearing: 0, duration: 700 });
+    }
+  }, [props.view3d, mapReady]);
 
   // MGRS grid: rebuilt for the visible area whenever the view settles
   useEffect(() => {
@@ -1116,7 +1349,11 @@ export function TacticalMap(props: TacticalMapProps) {
               type: 'Polygon',
               coordinates: [createCirclePolygon(u.lat, u.lon, sam.rangeNm)],
             },
-            properties: { coalition: u.coalition, label: sam.label },
+            properties: {
+              coalition: u.coalition,
+              label: sam.label,
+              domeHeight: sam.ceilingKm * 1000 * TERRAIN_EXAGGERATION,
+            },
           });
         }
       }
@@ -1132,7 +1369,7 @@ export function TacticalMap(props: TacticalMapProps) {
     const map = mapRef.current;
     if (!map || !mapReady || !props.active) return;
 
-    let timerId: number | undefined;
+    let rafId: number | undefined;
     let cancelled = false;
 
     const flushDynamic = (): boolean => {
@@ -1143,12 +1380,23 @@ export function TacticalMap(props: TacticalMapProps) {
         filters,
         units,
         weapons,
+        lasers,
         trails,
         selectedUnitId,
         followUnit,
+        view3d,
+        basemap,
+        selectedWeaponId,
       } = latestPropsRef.current;
+      const targeting: TargetingInput = { units: new Map(), locks: [], weapons: [], lasers: [] };
+      const smoother = smootherRef.current;
 
       const now = Date.now();
+      const altItems: AltitudeItem[] = [];
+      const floatItems: FloatItem[] = [];
+      const floatTrails: FloatTrail[] = [];
+      const lightMap = basemap === 'f10' || basemap === 'topo';
+      const labelColors = lightMap ? LABEL_COLORS.light : LABEL_COLORS.dark;
       const unitFeatures: GeoJSON.Feature[] = [];
       const trailFeatures: GeoJSON.Feature[] = [];
       let selectedCoords: [number, number] | null = null;
@@ -1168,12 +1416,19 @@ export function TacticalMap(props: TacticalMapProps) {
         const isMoving = !u.fogStale && (u.cat === 'plane' || u.cat === 'heli' || u.spd > 2);
         if (isMoving) hasMovingTargets = true;
 
-        const dt = Math.max(0, (now - u.updatedAt) / 1000);
-        const [lon, lat] = isMoving ? extrapolatePosition(u.lat, u.lon, u.hdg, u.spd, dt) : [u.lon, u.lat];
+        // Dead-reckoned (along the turn it is in) and blended smoothly into each new update
+        const pose = u.fogStale
+          ? { lon: u.lon, lat: u.lat, alt: u.alt, hdg: u.hdg }
+          : smoother.pose(u.id, u, now, isMoving);
+        const { lon, lat } = pose;
+        const uAlt = pose.alt;
+        const uHdg = pose.hdg;
 
-        if (u.id === selectedUnitId) {
+        if (u.id === selectedUnitId && !selectedWeaponId) {
           selectedCoords = [lon, lat];
         }
+        targeting.units.set(u.id, { lon, lat, altM: uAlt, coalition: u.coalition });
+        if (u.tgt && !u.fogStale) targeting.locks.push({ id: u.id, tgt: u.tgt });
 
         const isAir = u.cat === 'plane' || u.cat === 'heli';
         const callsign = u.player || u.name;
@@ -1196,6 +1451,35 @@ export function TacticalMap(props: TacticalMapProps) {
           }
         }
 
+        const iconSize = isAir ? (u.player ? 1.0 : 0.88) : u.cat === 'ship' ? 0.85 : 0.72;
+        if (view3d && isAir && !u.fogStale) {
+          // Floats at its altitude: drawn by the 3D layer instead of the ground symbol layer
+          altItems.push({ id: u.id, lon, lat, altM: uAlt, coalition: u.coalition, kind: 'air', selected: u.id === selectedUnitId });
+          floatItems.push({
+            id: u.id,
+            kind: 'unit',
+            lon,
+            lat,
+            altM: uAlt,
+            hdg: uHdg,
+            icon: iconForUnit(u),
+            scale: iconSize,
+            selected: u.id === selectedUnitId,
+            label: label || undefined,
+            labelColor: labelColors[u.coalition],
+          });
+          if (filters.trails) {
+            const pts = trails.get(u.id);
+            if (pts && pts.length >= 1) {
+              floatTrails.push({
+                color: TRAIL_RGBA[u.coalition][lightMap ? 1 : 0],
+                points: [...pts.map((p): [number, number, number] => [p[0], p[1], p[2] ?? uAlt]), [lon, lat, uAlt]],
+              });
+            }
+          }
+          continue;
+        }
+
         const isDirectional = u.cat === 'plane' || u.cat === 'heli' || u.cat === 'ship';
         unitFeatures.push({
           type: 'Feature',
@@ -1204,8 +1488,8 @@ export function TacticalMap(props: TacticalMapProps) {
             id: u.id,
             coalition: u.coalition,
             icon: iconForUnit(u),
-            iconSize: isAir ? (u.player ? 1.0 : 0.88) : u.cat === 'ship' ? 0.85 : 0.72,
-            rotate: isDirectional ? u.hdg : 0,
+            iconSize,
+            rotate: isDirectional ? uHdg : 0,
             label,
             minor: !isAir && u.cat !== 'ship' && !u.player,
             stale: Boolean(u.fogStale),
@@ -1219,7 +1503,7 @@ export function TacticalMap(props: TacticalMapProps) {
               type: 'Feature',
               geometry: {
                 type: 'LineString',
-                coordinates: [...pts, [lon, lat]],
+                coordinates: [...pts.map((p) => [p[0], p[1]]), [lon, lat]],
               },
               properties: { coalition: u.coalition },
             });
@@ -1234,7 +1518,45 @@ export function TacticalMap(props: TacticalMapProps) {
           if (w.coalition === 'red' && !filters.red) continue;
           hasMovingTargets = true;
           const dt = Math.max(0, (now - w.updatedAt) / 1000);
-          const [lon, lat] = extrapolatePosition(w.lat, w.lon, w.hdg, w.spd, dt);
+          // Newer hooks send climb rate: bombs fall and missiles loft between updates
+          const wp = smoother.pose(w.id, w, now);
+          const { lon, lat } = wp;
+          const wAlt = Math.max(0, wp.alt);
+          const isSelected = w.id === selectedWeaponId;
+          if (isSelected) selectedCoords = [lon, lat];
+          targeting.weapons.push({
+            id: w.id,
+            type: w.type,
+            lon,
+            lat,
+            altM: wAlt,
+            spd: w.spd,
+            coalition: w.coalition,
+            tgt: w.tgt,
+            laser: w.laser,
+            impact: w.impact,
+            itt: w.itt !== undefined ? Math.max(0, w.itt - dt) : undefined,
+            ipath: w.ipath,
+            approx: w.iapprox,
+            cluster: w.cluster,
+          });
+          if (view3d) {
+            altItems.push({ id: w.id, lon, lat, altM: wAlt, coalition: w.coalition, kind: 'weapon', selected: isSelected });
+            floatItems.push({
+              id: w.id,
+              kind: 'weapon',
+              selected: isSelected,
+              lon,
+              lat,
+              altM: wAlt,
+              hdg: wp.hdg,
+              icon: `weapon-${w.coalition}`,
+              scale: 0.85,
+              label: filters.labels ? w.type : undefined,
+              labelColor: labelColors.weapon,
+            });
+            continue;
+          }
           weaponFeatures.push({
             type: 'Feature',
             geometry: { type: 'Point', coordinates: [lon, lat] },
@@ -1242,15 +1564,64 @@ export function TacticalMap(props: TacticalMapProps) {
               id: w.id,
               coalition: w.coalition,
               type: filters.labels ? w.type : '',
-              hdg: w.hdg,
+              hdg: wp.hdg,
             },
           });
         }
       }
 
+      // Who is targeting whom: flat lines in 2D, lines through the air in 3D (with the impact points on the ground)
+      if (filters.locks) {
+        for (const l of lasers) {
+          if (l.coalition === 'blue' && !filters.blue) continue;
+          if (l.coalition === 'red' && !filters.red) continue;
+          targeting.lasers!.push({
+            id: l.id,
+            code: l.code,
+            ir: l.ir,
+            coalition: l.coalition,
+            src: l.src,
+            lon: l.lon,
+            lat: l.lat,
+            altM: l.alt,
+            srcPos: l.srcLat !== undefined && l.srcLon !== undefined ? [l.srcLon, l.srcLat, l.srcAlt ?? l.alt] : undefined,
+          });
+        }
+      }
+      const tgt = filters.locks ? buildTargeting(targeting) : { segments: [], impacts: [], spots: [] };
+      if (view3d) {
+        const exag = TERRAIN_EXAGGERATION;
+        const yellow: [number, number, number, number] = lightMap ? [0.71, 0.45, 0.02, 0.9] : [0.98, 0.8, 0.08, 0.9];
+        const laserRed: [number, number, number, number] = [0.96, 0.25, 0.37, 0.8];
+        for (const sg of tgt.segments) {
+          const rgba = sg.kind === 'lock' ? TRAIL_RGBA[sg.coalition][lightMap ? 1 : 0] : sg.kind === 'laser' ? laserRed : yellow;
+          floatTrails.push({
+            color: [rgba[0], rgba[1], rgba[2], sg.kind === 'lock' ? 0.55 : rgba[3]],
+            points: sg.points.map((p): [number, number, number] => [
+              p[0],
+              p[1],
+              p[2] ?? (m.queryTerrainElevation([p[0], p[1]]) ?? 0) / exag,
+            ]),
+          });
+        }
+        setGeoSource(m, 'target-lines', []);
+      } else {
+        setGeoSource(m, 'target-lines', segmentsToLines(tgt.segments));
+      }
+      setGeoSource(m, 'impact-points', tgt.impacts);
+      setGeoSource(m, 'laser-spots', tgt.spots);
+      smoother.endFrame();
+
       setGeoSource(m, 'units', unitFeatures);
       setGeoSource(m, 'trails', trailFeatures);
       setGeoSource(m, 'weapons', weaponFeatures);
+      if (view3d) {
+        const mpp = metersPerPixel(m.getCenter().lat, m.getZoom());
+        setGeoSource(m, 'alt-stalks', buildAltitudeFeatures(altItems, mpp, (lon, lat) => m.queryTerrainElevation([lon, lat])));
+      } else {
+        setGeoSource(m, 'alt-stalks', []);
+      }
+      air3dRef.current?.setData(view3d ? floatItems : [], view3d ? floatTrails : [], labelColors.halo);
       setGeoSource(
         m,
         'selected-ring',
@@ -1266,14 +1637,23 @@ export function TacticalMap(props: TacticalMapProps) {
       return hasMovingTargets;
     };
 
+    // Drawn on animation frames, at up to ~30 fps (4 fps when WebGL has no GPU)
+    let lastDraw = performance.now();
     const scheduleNext = () => {
       if (cancelled || document.hidden || !latestPropsRef.current.active) return;
-      const intervalMs = softwareGlRef.current ? 250 : 66;
-      timerId = window.setTimeout(() => {
+      const intervalMs = softwareGlRef.current ? 250 : 32;
+      const frame = (t: number) => {
         if (cancelled || document.hidden || !latestPropsRef.current.active) return;
+        if (t - lastDraw < intervalMs - 4) {
+          rafId = window.requestAnimationFrame(frame);
+          return;
+        }
+        lastDraw = t;
+        rafId = undefined;
         const keepTicking = flushDynamic();
         if (keepTicking) scheduleNext();
-      }, intervalMs);
+      };
+      rafId = window.requestAnimationFrame(frame);
     };
 
     const hasMoving = flushDynamic();
@@ -1281,9 +1661,9 @@ export function TacticalMap(props: TacticalMapProps) {
 
     const onVisibilityChange = () => {
       if (document.hidden) {
-        if (timerId !== undefined) {
-          window.clearTimeout(timerId);
-          timerId = undefined;
+        if (rafId !== undefined) {
+          window.cancelAnimationFrame(rafId);
+          rafId = undefined;
         }
       } else if (!cancelled && latestPropsRef.current.active) {
         const keepTicking = flushDynamic();
@@ -1292,10 +1672,28 @@ export function TacticalMap(props: TacticalMapProps) {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
 
+    // 3D stalks are sized in screen pixels and sit on terrain that streams in: redo them when the view settles
+    const mapForEvents = mapRef.current;
+    const onViewSettled = () => {
+      if (!cancelled && latestPropsRef.current.view3d) flushDynamic();
+    };
+    // Not 'idle': updating the stalks re-renders, which would fire 'idle' again in a loop
+    let demTimer: number | undefined;
+    const onSourceData = (e: maplibregl.MapSourceDataEvent) => {
+      if (e.sourceId !== 'terrain-dem' || !latestPropsRef.current.view3d) return;
+      window.clearTimeout(demTimer);
+      demTimer = window.setTimeout(onViewSettled, 300);
+    };
+    mapForEvents?.on('moveend', onViewSettled);
+    mapForEvents?.on('sourcedata', onSourceData);
+
     return () => {
       cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
+      if (rafId !== undefined) window.cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearTimeout(demTimer);
+      mapForEvents?.off('moveend', onViewSettled);
+      mapForEvents?.off('sourcedata', onSourceData);
     };
   }, [
     mapReady,
@@ -1303,7 +1701,10 @@ export function TacticalMap(props: TacticalMapProps) {
     props.revision,
     props.filters,
     props.selectedUnitId,
+    props.selectedWeaponId,
+    props.lasers,
     props.followUnit,
+    props.view3d,
   ]);
 
   return <div ref={containerRef} className="w-full h-full" />;

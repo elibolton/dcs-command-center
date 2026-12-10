@@ -25,6 +25,9 @@ export interface PlayerInfo {
   ping?: number;
 }
 
+/** Trail point: lon, lat and (since the 3D view) altitude in metres MSL. */
+export type TrailPoint = [lon: number, lat: number, alt?: number];
+
 export interface UnitState {
   id: string;
   name: string;
@@ -42,6 +45,8 @@ export interface UnitState {
   fuel: number; // 0..1+ or -1 if N/A
   life: number; // 0..1
   radar: boolean;
+  /** Id of the unit this one's radar is locked on to (aircraft, SAM and ship radars) */
+  tgt?: string;
   updatedAt: number; // ms epoch
 }
 
@@ -55,6 +60,48 @@ export interface WeaponState {
   alt: number;
   hdg: number;
   spd: number;
+  /** DCS weapon category: 1 missile, 2 rocket, 3 bomb */
+  cat?: number;
+  /** Vertical speed, m/s */
+  vs?: number;
+  /** Id and name of the unit it is guiding on */
+  tgt?: string;
+  tgtName?: string;
+  /** Predicted impact point (bombs and rockets) */
+  impact?: { lat: number; lon: number };
+  /** Seconds to impact */
+  itt?: number;
+  /** Predicted fall path to the impact point: lon, lat, alt (m MSL) */
+  ipath?: Array<[number, number, number]>;
+  /** The impact point is rough: GPS and glide weapons steer and fly further than a free fall */
+  iapprox?: boolean;
+  /** Guidance: laser, gps, tv, ir, radar, command */
+  guid?: string;
+  /** Cluster bomb: submunitions spread around the impact point */
+  cluster?: boolean;
+  /** Laser spot the weapon is most likely guiding on, and its code */
+  laser?: string;
+  laserCode?: string;
+  updatedAt: number;
+}
+
+/** A laser designator or IR pointer spot (JTACs, CTLD, MOOSE or any other script) */
+export interface LaserSpot {
+  id: string;
+  /** Laser code, e.g. "1688"; empty for an IR pointer */
+  code: string;
+  ir: boolean;
+  coalition: Coalition;
+  /** Who is lasing */
+  src: string;
+  srcType: string;
+  lat: number;
+  lon: number;
+  alt: number;
+  /** Position of the designator, when known */
+  srcLat?: number;
+  srcLon?: number;
+  srcAlt?: number;
   updatedAt: number;
 }
 
@@ -457,10 +504,12 @@ export interface ServerSnapshot {
   players: PlayerInfo[];
   units: UnitState[];
   weapons: WeaponState[];
+  /** Active laser spots (older servers send none) */
+  lasers?: LaserSpot[];
   airbases: AirbaseState[];
   marks: MapMark[];
   events: MissionEvent[];
-  trails: Record<string, Array<[number, number]>>;
+  trails: Record<string, TrailPoint[]>;
   foothold?: FootholdState;
 }
 
@@ -475,10 +524,11 @@ export interface ServerDelta {
   unitsUpserted: UnitState[];
   unitsRemoved: string[];
   weapons: WeaponState[];
+  lasers?: LaserSpot[];
   airbases?: AirbaseState[];
   marks?: MapMark[];
   newEvents: MissionEvent[];
-  trailAppends: Record<string, [number, number]>;
+  trailAppends: Record<string, TrailPoint>;
   foothold?: FootholdState;
 }
 
@@ -497,6 +547,7 @@ export interface UdpBasePacket {
     | 'chat'
     | 'foothold_meta'
     | 'foothold_zones'
+    | 'lasers'
     | 'mission_reset'
     | 'server_offline'
     | 'cmd_ack';

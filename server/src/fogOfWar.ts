@@ -5,6 +5,7 @@ import {
   ServerDelta,
   ServerSnapshot,
   ServerSummary,
+  TrailPoint,
   UnitState,
   WeaponState,
 } from './types.js';
@@ -140,13 +141,19 @@ export function detectUnits(inputs: FogInputs, hidden: Coalition): Set<string> {
 
   // Units that fired a weapon still in flight give their position away
   const launchers = new Set<string>();
+  // Units the viewing side has a radar lock on, or a weapon guiding on, are known to it
+  const locked = new Set<string>();
   for (const w of inputs.weapons) {
     if (w.coalition === hidden && w.launcher) launchers.add(w.launcher);
+    if (w.coalition === viewer && w.tgt) locked.add(w.tgt);
+  }
+  for (const u of inputs.units) {
+    if (u.coalition === viewer && u.tgt) locked.add(u.tgt);
   }
 
   const detected = new Set<string>();
   for (const t of targets) {
-    if (launchers.has(t.name) || (t.player && launchers.has(t.player))) {
+    if (locked.has(t.id) || launchers.has(t.name) || (t.player && launchers.has(t.player))) {
       detected.add(t.id);
       continue;
     }
@@ -306,7 +313,7 @@ export class FogOfWar {
       this.update(serverId, mode, inputs, new Set(), now);
     }
     const hidden: Coalition = mode === 'hide_red' ? 'red' : 'blue';
-    const trails: Record<string, Array<[number, number]>> = {};
+    const trails: Record<string, TrailPoint[]> = {};
     for (const [id, pts] of Object.entries(snap.trails)) {
       if (this.isLive(serverId, id)) trails[id] = pts;
     }
@@ -315,6 +322,7 @@ export class FogOfWar {
       summary: this.publicSummary(snap.summary, mode),
       units: this.shownUnits(serverId),
       weapons: filterWeapons(snap.weapons, inputs.units, hidden),
+      lasers: snap.lasers?.filter((l) => l.coalition !== hidden),
       marks: filterMarks(snap.marks, hidden),
       events: snap.events.map((e) => stripEventPosition(e, hidden)),
       trails,
@@ -326,7 +334,7 @@ export class FogOfWar {
     const serverId = delta.serverId;
     if (mode === 'off') return { ...delta, summary: { ...delta.summary, fogOfWar: mode } };
     const hidden: Coalition = mode === 'hide_red' ? 'red' : 'blue';
-    const trailAppends: Record<string, [number, number]> = {};
+    const trailAppends: Record<string, TrailPoint> = {};
     for (const [id, pt] of Object.entries(delta.trailAppends)) {
       if (this.isLive(serverId, id)) trailAppends[id] = pt;
     }
@@ -337,6 +345,7 @@ export class FogOfWar {
       // Only ids the public was shown: never name hidden units destroyed out of sight
       unitsRemoved: fog.removed,
       weapons: filterWeapons(delta.weapons, inputs.units, hidden),
+      lasers: delta.lasers?.filter((l) => l.coalition !== hidden),
       marks: delta.marks ? filterMarks(delta.marks, hidden) : undefined,
       newEvents: delta.newEvents.map((e) => stripEventPosition(e, hidden)),
       trailAppends,

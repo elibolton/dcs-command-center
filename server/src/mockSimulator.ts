@@ -29,12 +29,47 @@ interface SimWeapon {
   type: string;
   coalition: Coalition;
   launcher: string;
+  launcherId: string;
   lat: number;
   lon: number;
   alt: number;
   targetId: string;
   spd: number;
   ttl: number;
+  /** DCS weapon category: 1 missile, 3 bomb */
+  cat: number;
+  /** Guided weapons report their target (GBU-12, missiles); a dumb bomb only its impact point */
+  guided: boolean;
+  /** Bombs fall for real: velocity north/east/up (m/s), sea-level terminal velocity, ground height */
+  fall?: { vn: number; ve: number; vu: number; vt: number; ground: number };
+  /** Laser spot a laser-guided bomb is riding */
+  laserId?: string;
+}
+
+/** One step of a bomb's fall: gravity plus drag that thins with altitude. */
+function fallStep(w: { lat: number; lon: number; alt: number; fall?: SimWeapon['fall'] }, dt: number): void {
+  const f = w.fall!;
+  const sp = Math.hypot(f.vn, f.ve, f.vu);
+  const k = (9.81 * sp * Math.exp(-w.alt / 9000)) / (f.vt * f.vt);
+  f.vn -= k * f.vn * dt;
+  f.ve -= k * f.ve * dt;
+  f.vu -= (9.81 + k * f.vu) * dt;
+  w.lat += (f.vn * dt) / 111_320;
+  w.lon += (f.ve * dt) / (111_320 * Math.cos((w.lat * Math.PI) / 180));
+  w.alt += f.vu * dt;
+}
+
+/** Where a falling bomb will land, how long it takes, and its path (as the hook reports it). */
+function predictFall(w: SimWeapon): { lat: number; lon: number; itt: number; path: Array<[number, number, number]> } {
+  const c = { lat: w.lat, lon: w.lon, alt: w.alt, fall: { ...w.fall! } };
+  const path: Array<[number, number, number]> = [];
+  let t = 0;
+  for (let i = 1; i < 2000 && c.alt > c.fall.ground; i++) {
+    fallStep(c, 0.25);
+    t += 0.25;
+    if (i % 8 === 0) path.push([c.lon, c.lat, Math.round(c.alt)]);
+  }
+  return { lat: c.lat, lon: c.lon, itt: t, path };
 }
 
 interface SimServer {
@@ -49,6 +84,7 @@ interface SimServer {
   redBullseye: { lat: number; lon: number };
   units: SimUnit[];
   weapons: SimWeapon[];
+  nextBombAt?: number;
   airbases: Array<{
     id: string;
     name: string;
@@ -882,6 +918,11 @@ export class MockDcsSimulator {
       const remaining: SimWeapon[] = [];
       for (const w of srv.weapons) {
         w.ttl -= dt;
+        if (w.fall) {
+          for (let i = 0; i < 10; i++) fallStep(w, dt / 10);
+          if (w.alt > w.fall.ground && w.ttl > 0) remaining.push(w);
+          continue;
+        }
         const target = srv.units.find((u) => u.id === w.targetId);
         if (!target || w.ttl <= 0) continue;
 
@@ -943,12 +984,15 @@ export class MockDcsSimulator {
             type: wpnType,
             coalition: shooter.coalition,
             launcher: shooter.player || shooter.name,
+            launcherId: shooter.id,
             lat: shooter.lat,
             lon: shooter.lon,
             alt: shooter.alt,
             targetId: target.id,
             spd: 920,
             ttl: 28,
+            cat: 1,
+            guided: true,
           });
           this.state.ingestPacket(
             {
@@ -975,7 +1019,49 @@ export class MockDcsSimulator {
         }
       }
 
+      // Periodic simulated bomb drop on a red ground unit (alternating guided GBU-12 and dumb Mk-82)
+      srv.nextBombAt = (srv.nextBombAt ?? 6) - dt;
+      if (srv.nextBombAt <= 0 && srv.weapons.filter((w) => w.cat === 3).length < 2) {
+        srv.nextBombAt = 18 + Math.random() * 10;
+        const bomber = srv.units.find((u) => u.coalition === 'blue' && u.cat === 'plane');
+        const targets = srv.units.filter((u) => u.coalition === 'red' && u.cat === 'ground');
+        if (bomber && targets.length > 0) {
+          const target = targets[Math.floor(Math.random() * targets.length)];
+          const kind = srv.seq % 3; // 0 GBU-12 on the JTAC's laser, 1 Mk-82, 2 Mk-82 Snakeye
+          const guided = kind === 0;
+          const laser = guided ? this.mockLaser(srv) : undefined;
+          const aim = laser ? { lat: laser.lat, lon: laser.lon, alt: laser.alt } : target;
+          const spd = 230;
+          const vt = kind === 2 ? 90 : guided ? 260 : 320;
+          const relAlt = kind === 2 ? 600 : Math.max(3000, bomber.alt);
+          const brg = Math.atan2(aim.lon - bomber.lon, (aim.lat - bomber.lat) * Math.cos((aim.lat * Math.PI) / 180));
+          const bomb: SimWeapon = {
+            id: `wpn-${srv.serverId}-${++srv.seq}`,
+            type: guided ? 'GBU-12' : kind === 2 ? 'MK_82SNAKEYE' : 'Mk-82',
+            coalition: 'blue',
+            launcher: bomber.player || bomber.name,
+            launcherId: bomber.id,
+            lat: aim.lat,
+            lon: aim.lon,
+            alt: relAlt,
+            targetId: target.id,
+            spd,
+            ttl: 120,
+            cat: 3,
+            guided: false,
+            fall: { vn: Math.cos(brg) * spd, ve: Math.sin(brg) * spd, vu: 0, vt, ground: aim.alt },
+            laserId: laser?.id,
+          };
+          // Release far enough short of the aim point that the fall lands on it
+          const p = predictFall(bomb);
+          bomb.lat -= p.lat - aim.lat;
+          bomb.lon -= p.lon - aim.lon;
+          srv.weapons.push(bomb);
+        }
+      }
+
       this.pushWeapons(srv);
+      this.pushLasers(srv);
       if (this.tickCount % 2 === 0) this.pushUnits(srv, 'air');
       if (this.tickCount % 4 === 0) this.pushMeta(srv);
       if (this.tickCount % 8 === 0 && srv.foothold) this.pushFoothold(srv);
@@ -1088,7 +1174,51 @@ export class MockDcsSimulator {
           fuel: u.fuel,
           life: u.life,
           radar: u.radar,
+          ...(this.lockOf(srv, u) ? { tgt: this.lockOf(srv, u) } : {}),
         })),
+      },
+      true
+    );
+  }
+
+  /** Simulated radar lock: a shooter supporting its missile, or a SAM radar tracking the nearest blue jet. */
+  private lockOf(srv: SimServer, u: SimUnit): string | undefined {
+    const missile = srv.weapons.find((w) => w.cat === 1 && w.launcherId === u.id);
+    if (missile) return missile.targetId;
+    if (u.cat === 'ground' && u.radar && u.coalition === 'red') {
+      let best: SimUnit | undefined;
+      let bestD = 0.4; // degrees, roughly 20 nm
+      for (const b of srv.units) {
+        if (b.coalition !== 'blue' || (b.cat !== 'plane' && b.cat !== 'heli')) continue;
+        const d = Math.hypot(b.lat - u.lat, b.lon - u.lon);
+        if (d < bestD) {
+          best = b;
+          bestD = d;
+        }
+      }
+      return best?.id;
+    }
+    return undefined;
+  }
+
+  /** A blue JTAC drone lasing the first red ground unit, code 1688. */
+  private mockLaser(srv: SimServer): { id: string; code: string; lat: number; lon: number; alt: number; srcLat: number; srcLon: number } | undefined {
+    const target = srv.units.find((u) => u.coalition === 'red' && u.cat === 'ground');
+    if (!target) return undefined;
+    return { id: 'L1', code: '1688', lat: target.lat, lon: target.lon, alt: target.alt, srcLat: target.lat - 0.06, srcLon: target.lon - 0.05 };
+  }
+
+  private pushLasers(srv: SimServer): void {
+    const l = this.mockLaser(srv);
+    this.state.ingestPacket(
+      {
+        v: 1,
+        serverId: srv.serverId,
+        type: 'lasers',
+        seq: ++srv.seq,
+        items: l
+          ? [{ id: l.id, code: l.code, ir: false, coalition: 'blue', src: 'Reaper 1-1', srcType: 'MQ-9 Reaper', lat: l.lat, lon: l.lon, alt: l.alt, slat: l.srcLat, slon: l.srcLon, salt: 4600 }]
+          : [],
       },
       true
     );
@@ -1103,6 +1233,27 @@ export class MockDcsSimulator {
         seq: ++srv.seq,
         items: srv.weapons.map((w) => {
           const target = srv.units.find((u) => u.id === w.targetId);
+          if (w.fall) {
+            const f = w.fall;
+            const p = predictFall(w);
+            const laser = w.laserId ? this.mockLaser(srv) : undefined;
+            return {
+              id: w.id,
+              type: w.type,
+              coalition: w.coalition,
+              launcher: w.launcher,
+              lat: w.lat,
+              lon: w.lon,
+              alt: w.alt,
+              hdg: ((Math.atan2(f.ve, f.vn) * 180) / Math.PI + 360) % 360,
+              spd: Math.hypot(f.vn, f.ve),
+              cat: 3,
+              vs: f.vu,
+              ...(laser
+                ? { guid: 'laser', laser: laser.id, lcode: laser.code, ilat: laser.lat, ilon: laser.lon, itt: p.itt }
+                : { ilat: p.lat, ilon: p.lon, itt: p.itt, ipath: p.path }),
+            };
+          }
           const hdg = target
             ? ((Math.atan2(target.lon - w.lon, target.lat - w.lat) * 180) / Math.PI + 360) % 360
             : 0;
@@ -1116,6 +1267,10 @@ export class MockDcsSimulator {
             alt: w.alt,
             hdg,
             spd: w.spd,
+            cat: w.cat,
+            vs: w.cat === 3 ? -Math.min(250, w.alt / 20) : 0,
+            ...(w.guided && target ? { tgt: target.id, tgtName: target.player || target.name } : {}),
+            ...(w.cat === 3 && target ? { ilat: target.lat, ilon: target.lon } : {}),
           };
         }),
       },

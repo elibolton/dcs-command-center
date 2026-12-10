@@ -339,3 +339,52 @@ export function registerTacticalIcons(map: maplibregl.Map): void {
     add(`mark-${c}`, createCanvasImage(36, (ctx, s) => drawMark(ctx, s, fill)));
   }
 }
+
+/** Icons for the 3D view's floating aircraft and weapons, packed into one texture. */
+export interface IconAtlas {
+  canvas: HTMLCanvasElement;
+  /** Texture rectangle per icon: u0, v0, u1, v1 (v0 = top) */
+  uv: Record<string, [number, number, number, number]>;
+  /** Drawn size in CSS pixels at icon-size 1 (same as the 2D symbols: images are 2x) */
+  cssSize: Record<string, number>;
+}
+
+export function createAirIconAtlas(): IconAtlas {
+  const cell = 48;
+  const cols = 5;
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const uv: IconAtlas['uv'] = {};
+  const cssSize: IconAtlas['cssSize'] = {};
+  let i = 0;
+  const put = (name: string, drawSize: number, draw: (c: CanvasRenderingContext2D, s: number) => void) => {
+    const x = (i % cols) * cell;
+    const y = Math.floor(i / cols) * cell;
+    i++;
+    ctx.save();
+    ctx.translate(x, y);
+    draw(ctx, drawSize);
+    ctx.restore();
+    uv[name] = [x / size, y / size, (x + drawSize) / size, (y + drawSize) / size];
+    cssSize[name] = drawSize / 2;
+  };
+  for (const c of ['blue', 'red', 'neutral'] as Coalition[]) {
+    const { fill, stroke } = COALITION_COLORS[c];
+    put(`fighter-${c}`, 48, (cx, s) => drawFighter(cx, s, fill, stroke));
+    put(`support-${c}`, 48, (cx, s) => drawSupportPlane(cx, s, fill, stroke));
+    put(`heli-${c}`, 48, (cx, s) => drawHeli(cx, s, fill, stroke));
+    put(`weapon-${c}`, 36, (cx, s) => drawWeapon(cx, s, fill));
+  }
+  // Selection highlight, drawn behind the selected aircraft
+  put('select-ring', 48, (cx, s) => {
+    cx.beginPath();
+    cx.arc(s / 2, s / 2, s * 0.44, 0, Math.PI * 2);
+    cx.strokeStyle = '#fde047';
+    cx.lineWidth = 3;
+    cx.stroke();
+  });
+  return { canvas, uv, cssSize };
+}

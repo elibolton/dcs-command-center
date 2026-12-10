@@ -8,9 +8,11 @@ import {
   PlayerInfo,
   ServerSnapshot,
   ServerSummary,
+  TrailPoint,
   UnitState,
   WeaponState,
   WeatherInfo,
+  LaserSpot,
   WsServerMessage,
 } from '../types';
 
@@ -25,10 +27,12 @@ export interface TelemetryWorld {
   players: PlayerInfo[];
   units: Map<string, UnitState>;
   weapons: WeaponState[];
+  /** Active laser designator spots */
+  lasers: LaserSpot[];
   airbases: AirbaseState[];
   marks: MapMark[];
   events: MissionEvent[];
-  trails: Map<string, Array<[number, number]>>;
+  trails: Map<string, TrailPoint[]>;
   foothold?: FootholdState;
   revision: number;
   /** Signed in as admin: this viewer gets the full picture even with fog of war on */
@@ -56,6 +60,10 @@ export function useTelemetry(): TelemetryWorld {
   const [redBullseye, setRedBullseye] = useState<LatLon | undefined>();
   const [players, setPlayers] = useState<PlayerInfo[]>([]);
   const [weapons, setWeapons] = useState<WeaponState[]>([]);
+  const [lasers, setLasers] = useState<LaserSpot[]>([]);
+  // This browser's clock minus the server's: positions are dead-reckoned from the server's update
+  // times, so a clock that is a second or two off would make everything run ahead or stutter
+  const clockOffsetRef = useRef<number | null>(null);
   const [airbases, setAirbases] = useState<AirbaseState[]>([]);
   const [marks, setMarks] = useState<MapMark[]>([]);
   const [events, setEvents] = useState<MissionEvent[]>([]);
@@ -64,7 +72,7 @@ export function useTelemetry(): TelemetryWorld {
   const [isAdmin, setIsAdmin] = useState(false);
 
   const unitsRef = useRef<Map<string, UnitState>>(new Map());
-  const trailsRef = useRef<Map<string, Array<[number, number]>>>(new Map());
+  const trailsRef = useRef<Map<string, TrailPoint[]>>(new Map());
   const wsRef = useRef<WebSocket | null>(null);
   const activeServerRef = useRef<string | null>(null);
 
@@ -77,6 +85,7 @@ export function useTelemetry(): TelemetryWorld {
       setFoothold(undefined);
       setEvents([]);
       setWeapons([]);
+      setLasers([]);
       setAirbases([]);
       setMarks([]);
       setPlayers([]);
@@ -101,17 +110,24 @@ export function useTelemetry(): TelemetryWorld {
       setBlueBullseye(snap.blueBullseye);
       setRedBullseye(snap.redBullseye);
       setPlayers(snap.players);
-      setWeapons(snap.weapons);
+      // No server time on a snapshot: the newest update in it happened a moment ago
+      if (clockOffsetRef.current === null) {
+        const newest = Math.max(0, ...snap.units.map((u) => u.updatedAt), ...snap.weapons.map((w) => w.updatedAt));
+        if (newest > 0) clockOffsetRef.current = Date.now() - newest;
+      }
+      const off = clockOffsetRef.current ?? 0;
+      setWeapons(snap.weapons.map((w) => ({ ...w, updatedAt: w.updatedAt + off })));
+      setLasers(snap.lasers ?? []);
       setAirbases(snap.airbases);
       setMarks(snap.marks);
       setEvents(snap.events);
       setFoothold(snap.foothold);
 
       const uMap = new Map<string, UnitState>();
-      for (const u of snap.units) uMap.set(u.id, u);
+      for (const u of snap.units) uMap.set(u.id, { ...u, updatedAt: u.updatedAt + off });
       unitsRef.current = uMap;
 
-      const tMap = new Map<string, Array<[number, number]>>();
+      const tMap = new Map<string, TrailPoint[]>();
       for (const [id, pts] of Object.entries(snap.trails)) {
         tMap.set(id, pts);
       }
@@ -153,14 +169,20 @@ export function useTelemetry(): TelemetryWorld {
             if (d.blueBullseye) setBlueBullseye(d.blueBullseye);
             if (d.redBullseye) setRedBullseye(d.redBullseye);
             if (d.players) setPlayers(d.players);
-            setWeapons(d.weapons);
+            // Track the clock difference (smoothed: network jitter would otherwise shake the map)
+            const sample = Date.now() - d.timestamp;
+            const prevOff = clockOffsetRef.current;
+            clockOffsetRef.current = prevOff === null || Math.abs(sample - prevOff) > 5000 ? sample : prevOff + (sample - prevOff) * 0.1;
+            const off = clockOffsetRef.current;
+            setWeapons(d.weapons.map((w) => ({ ...w, updatedAt: w.updatedAt + off })));
+            setLasers(d.lasers ?? []);
             if (d.airbases) setAirbases(d.airbases);
             if (d.marks) setMarks(d.marks);
             if (d.foothold) setFoothold(d.foothold);
 
             const uMap = unitsRef.current;
             for (const u of d.unitsUpserted) {
-              uMap.set(u.id, u);
+              uMap.set(u.id, { ...u, updatedAt: u.updatedAt + off });
             }
             for (const id of d.unitsRemoved) {
               uMap.delete(id);
@@ -237,6 +259,7 @@ export function useTelemetry(): TelemetryWorld {
     players,
     units: unitsRef.current,
     weapons,
+    lasers,
     airbases,
     marks,
     events,
