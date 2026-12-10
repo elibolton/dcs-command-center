@@ -1,8 +1,8 @@
-# Engineering Handoff — DCS Command Center (`v1.2.1`)
+# Engineering Handoff — DCS Command Center (`v1.2.2`)
 
 **Repository:** `https://github.com/elibolton/dcs-command-center`  
 **Local Path:** `/Users/elibolton/Documents/Repos/DCS Moving Map`  
-**Current Version / Tag:** `v1.2.1` (branch `main`)  
+**Current Version / Tag:** `v1.2.2` (branch `main`)  
 **Stack:** Node.js 24+ (built-in `node:sqlite`, `process.loadEnvFile`), TypeScript, React 18, Vite, Tailwind CSS, MapLibre GL JS, `discord.js` v14, pure Lua 5.1 DCS Server Hook.
 
 ---
@@ -80,12 +80,13 @@
   - Windows `DCS_server.exe` PID adoption (`PID 3512`, `PID 13848`) and per-process RAM (`12.3 GB`, `3.8 GB`) confirmed working live.
   - LuaSocket + UDP `:41234` + `INGEST_TOKEN` auth confirmed working (`droppedAuth = 0`, `droppedMalformed = 0`, live `mission_reset` packets received with real mission names).
 
-### Just Fixed in `v1.2.1` (Not Yet Reboot-Tested on Live Windows VM)
-1. **Lua Hook SSE Injection (`dcs-hook/dcs-moving-map-hook.lua`):**
-   - On `v1.0.0` live test, `onMissionLoadEnd` sent `mission_reset` cleanly, but `ensureMissionInjected()` (`net.dostring_in("mission", MISSION_COLLECTOR_LUA)`) silently failed (it logged only to `logDebug`), causing `pushMeta()` to return early and servers to time out to `Offline` after 15s.
-   - `v1.2.1` probes both `"server"` and `"mission"` via `detectSseState()`, logs failures at `INFO` level, adds a Hook-level `DCS.getCurrentMission()` fallback in `pushMeta()`, and pushes a gentle 12s full snapshot while paused (`pause_on_load = true`).
+### Hotfix Applied in `v1.2.2` (Live Crash Discovery)
+1. **CRITICAL FINDING — `net.dostring_in("server", ...)` causes `0xC0000005` (`3221225477`) Access Violation in DCS 2.9:**
+   - Calling `net.dostring_in("server", ...)` from a GameGUI hook crashed both `DCS.dcs_serverrelease` and `DCS.server1` immediately on mission load.
+   - `v1.2.2` removes `"server"` completely and only calls `net.dostring_in("mission", ...)`, logging any injection error at `INFO` level in `dcs.log` while always falling back to `DCS.getCurrentMission()` in `pushMeta()` so servers stay online.
+   - Also sets `cwd: path.dirname(exe)` when spawning `DCS_server.exe` in `serverManager.ts`.
 2. **Bare-Key `serverSettings.lua` Parser (`server/src/dcsSettingsReader.ts`):**
-   - Real DCS 2.9 `serverSettings.lua` uses bare Lua keys (`port = 10306`, `current = 2`, `missionList = { ... }`) rather than `["port"] = 10306`. Fixed & unit-tested in `v1.2.1`.
+   - Real DCS 2.9 `serverSettings.lua` uses bare Lua keys (`port = 10306`, `current = 2`, `missionList = { ... }`) rather than `["port"] = 10306`. Fixed & unit-tested.
 
 ---
 

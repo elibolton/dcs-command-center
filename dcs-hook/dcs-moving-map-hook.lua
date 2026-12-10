@@ -1006,7 +1006,6 @@ end
 return "OK"
 ]=]
 
-local sseState = nil
 local lastInjectErr = nil
 local missionInjected = false
 local lastAir      = 0
@@ -1021,46 +1020,21 @@ local frameCounter = 0
 local lastFpsTime  = 0
 local currentSimFps = 0
 
-local function detectSseState()
-    -- DCS Dedicated Server puts the Simulator Scripting Engine (world, coalition, coord, env, _G.bc)
-    -- in the "server" Lua state (whereas "mission" is the Triggers state). Probe both cleanly.
-    local diag = {}
-    for _, st in ipairs({ "server", "mission" }) do
-        local r, ok = net.dostring_in(st, "return (world and coalition and coord) and 'SSE_OK' or 'NO_SSE'")
-        if ok and r == "SSE_OK" then
-            if sseState ~= st then
-                logInfo("Detected Mission Scripting Engine (SSE) state: '" .. st .. "'")
-            end
-            sseState = st
-            return st
-        end
-        diag[#diag + 1] = st .. "=" .. tostring(ok) .. ":" .. tostring(r)
-    end
-    local summary = table.concat(diag, " | ")
-    if lastInjectErr ~= summary then
-        lastInjectErr = summary
-        logInfo("Waiting for SSE state (" .. summary .. ")")
-    end
-    return nil
-end
-
 local function ensureMissionInjected()
-    local st = sseState or detectSseState()
-    if not st then return false end
-
-    local res, ok = net.dostring_in(st, MISSION_COLLECTOR_LUA)
+    -- IMPORTANT: NEVER call net.dostring_in("server", ...) from a GameGUI hook — it causes a
+    -- C++ 0xC0000005 access violation in DCS_server.exe. Only use the "mission" state.
+    local res, ok = net.dostring_in("mission", MISSION_COLLECTOR_LUA)
     if ok then
         missionInjected = true
         lastInjectErr = nil
-        logInfo("Mission collector injected into '" .. st .. "' state.")
+        logInfo("Mission collector injected into 'mission' state.")
         return true
     else
-        local errMsg = "Inject failed in '" .. st .. "': " .. tostring(res)
+        local errMsg = "Mission collector inject failed: " .. tostring(res)
         if lastInjectErr ~= errMsg then
             lastInjectErr = errMsg
             logInfo(errMsg)
         end
-        sseState = nil
         return false
     end
 end
@@ -1134,8 +1108,8 @@ local function pushMeta()
     if not missionInjected then
         ensureMissionInjected()
     end
-    if missionInjected and sseState then
-        local metaJson, ok = net.dostring_in(sseState, "return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
+    if missionInjected then
+        local metaJson, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
         if ok and metaJson and metaJson ~= "" then
             local okDec, decoded = pcall(net.json2lua, metaJson)
             if okDec and type(decoded) == "table" then
@@ -1174,8 +1148,7 @@ local function pushMeta()
 end
 
 local function pushFoothold()
-    if not sseState then return end
-    local raw, ok = net.dostring_in(sseState, "return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
+    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
     if not ok or not raw or raw == "" then return end
     local okDec, fh = pcall(net.json2lua, raw)
     if not okDec or type(fh) ~= "table" then return end
@@ -1220,8 +1193,7 @@ local function pushFoothold()
 end
 
 local function pushCategory(msgType, fnCall, extraFields)
-    if not sseState then return end
-    local raw, ok = net.dostring_in(sseState, "return _G.__DCSMovingMap and " .. fnCall .. " or ''")
+    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and " .. fnCall .. " or ''")
     if ok and raw and raw ~= "" then
         sendRawBatchLines(msgType, raw, extraFields)
     elseif not ok then
@@ -1266,7 +1238,7 @@ local function pollIncomingCommands()
                 elseif action == "broadcast" and cmd.message then
                     local msg = tostring(cmd.message):gsub("\\", "\\\\"):gsub("'", "\\'")
                     local dur = tonumber(cmd.duration) or 15
-                    pcall(net.dostring_in, sseState or "server", "trigger.action.outText('" .. msg .. "', " .. tostring(dur) .. ", false)")
+                    pcall(net.dostring_in, "mission", "trigger.action.outText('" .. msg .. "', " .. tostring(dur) .. ", false)")
                     pcall(net.send_chat, tostring(cmd.message), true)
                 elseif action == "kick" and cmd.target then
                     local pid = findPlayerId(cmd.target)
@@ -1383,7 +1355,6 @@ function callbacks.onMissionLoadEnd()
     if not DCS.isServer() then return end
     logInfo("Mission loaded — resetting map state & injecting collector.")
     missionInjected = false
-    sseState = nil
     lastInjectErr = nil
     lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent, lastPausedFull = 0, 0, 0, 0, 0, 0, 0, 0
 

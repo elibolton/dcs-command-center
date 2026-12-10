@@ -1,6 +1,7 @@
 import { ChildProcess, execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import {
   HostTelemetry,
   ManagedServerConfig,
@@ -428,7 +429,11 @@ export class DcsServerManager {
     }
 
     rt.state = 'starting';
-    const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
+    const child = spawn(exe, args, {
+      cwd: path.dirname(exe),
+      detached: true,
+      stdio: 'ignore',
+    });
     rt.proc = child;
     rt.pid = child.pid ?? null;
     rt.adopted = false;

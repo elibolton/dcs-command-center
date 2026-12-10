@@ -1,6 +1,6 @@
 {
   "name": "dcs-command-center",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Live F10 Moving Map, Leka's Foothold Campaign Dashboard, Persistent SQLite Pilot Stats, Windows Dedicated Server Manager, and Discord Bot for DCS World.",
   "license": "MIT",
   "private": true,
