@@ -125,9 +125,9 @@ describe('MissionScripting.lua patch', () => {
     const file = path.join(root, 'Scripts', 'MissionScripting.lua');
     fs.writeFileSync(file, STOCK);
     const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const tsx = path.resolve(serverDir, '../node_modules/.bin/tsx');
+    // node --import tsx, not .bin/tsx: on Windows that is a .cmd shim execFileSync can't run
     const run = (...a: string[]) =>
-      execFileSync(tsx, ['src/footholdPersistenceCli.ts', '--servers', path.join(root, 'none.json'), '--install', root, ...a], {
+      execFileSync(process.execPath, ['--import', 'tsx', 'src/footholdPersistenceCli.ts', '--servers', path.join(root, 'none.json'), '--install', root, ...a], {
         cwd: serverDir,
         encoding: 'utf8',
       });

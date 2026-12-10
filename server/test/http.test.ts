@@ -54,9 +54,14 @@ describe('Command Center process survives hostile input', () => {
     throw new Error(`server did not start:\n${output}`);
   }, 30_000);
 
-  afterAll(() => {
-    if (proc.exitCode === null) proc.kill('SIGKILL');
-    fs.rmSync(tmp, { recursive: true, force: true });
+  afterAll(async () => {
+    // Wait for the process to exit before deleting: on Windows its open database blocks the delete
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise((resolve) => proc.once('exit', resolve));
+      proc.kill('SIGKILL');
+      await exited;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   const alive = async () => (await fetch(`${base}/api/health`)).status === 200;
