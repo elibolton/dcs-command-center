@@ -21,7 +21,6 @@ import {
   ServerSummary,
   SupportAsset,
   UdpBasePacket,
-  UnitCategory,
   UnitState,
   WeaponState,
   WeatherInfo,
@@ -31,7 +30,35 @@ import {
   WeatherGrid,
   Detection,
 } from './types.js';
+
 import type { FogInputs } from './fogOfWar.js';
+import {
+  AWACS_PATTERN,
+  CARRIER_PATTERN,
+  CONVOY_NAME_PATTERN,
+  INFANTRY_PATTERN,
+  SAM_PATTERN,
+  TANKER_PATTERN,
+} from './unitClasses.js';
+import {
+  UnitGrid,
+  unitChanged,
+  parseDrawing,
+  parseWeatherGrid,
+  parseLaser,
+  weaponExtras,
+  normalizeCoalition,
+  normalizeUnitCategory,
+  isAirCategory,
+  asArray,
+  distanceMeters,
+} from './worldParsing.js';
+
+/** Limits on what a hook (or anyone who can send to the UDP port) can make us keep */
+const MAX_SERVERS = 32;
+const MAX_SERVER_ID_LEN = 64;
+const MAX_BATCH_PARTS = 1000;
+const MAX_BATCH_ITEMS = 50_000;
 
 interface BatchBuffer {
   batchId: number;
@@ -81,6 +108,9 @@ interface InternalServerState {
   startTime: number;
   lastSeen: number;
   simFps?: number;
+  /** Protocol version the hook reports (`v` on every packet) */
+  hookProtocol?: number;
+  footholdCache?: { at: number; state: FootholdState | undefined };
   paused: boolean;
   weather?: WeatherInfo;
   blueBullseye?: LatLon;
@@ -126,188 +156,6 @@ const STALE_GROUND_MS = 30_000;
 const STALE_WEAPON_MS = 5_000;
 const STALL_CONVOY_MS = 90_000; // 90s stationary for a named convoy/supply ground unit triggers watchdog
 
-const SAM_PATTERN = /S-300|40B6|5P85|Patriot|S-200|SNR_75|S_75|SA-11|Buk|9A310|Hawk|NASAMS|Kub|1S91|2P25|S-125|5p73|Tor|9A331|Osa|9A33|2S6|Tunguska|Roland|Rapier|Strela|Gepard|Shilka|ZSU-23|Igla|Stinger/i;
-const INFANTRY_PATTERN = /Soldier|Infantry|Paratrooper|MANPADS|Insurgent|RPG/i;
-const TANKER_PATTERN = /KC-135|KC130|IL-78|S-3B Tanker|Tanker/i;
-const AWACS_PATTERN = /E-3A|E-2C|E-2D|A-50|KJ-2000|AWACS/i;
-const CARRIER_PATTERN = /CVN_|Stennis|LHA_Tarawa|KUZNECOW|Forrestal/i;
-const CONVOY_NAME_PATTERN = /convoy|supply|logi|truck|ural|kamaz|m-818/i;
-
-const DRAW_KINDS = new Set(['line', 'polygon', 'text', 'icon', 'zone']);
-
-function parseDrawing(r: Record<string, unknown>): MapDrawing | undefined {
-  const kind = String(r.kind ?? '');
-  if (!DRAW_KINDS.has(kind) || !Array.isArray(r.pts)) return undefined;
-  const pts: Array<[number, number]> = [];
-  for (const q of r.pts.slice(0, 400)) {
-    if (!Array.isArray(q)) continue;
-    const lon = Number(q[0]);
-    const lat = Number(q[1]);
-    if (Number.isFinite(lon) && Number.isFinite(lat) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) pts.push([lon, lat]);
-  }
-  if (pts.length === 0) return undefined;
-  const str = (v: unknown, max: number) => String(v ?? '').slice(0, max);
-  return {
-    id: str(r.id, 32),
-    layer: str(r.layer, 32),
-    kind: kind as MapDrawing['kind'],
-    pts,
-    closed: Boolean(r.closed),
-    color: str(r.color, 12),
-    fill: str(r.fill, 12),
-    width: Math.min(20, Math.max(0, Number(r.width) || 0)),
-    style: str(r.style, 16),
-    text: str(r.text, 300),
-    size: Math.min(72, Math.max(6, Number(r.size) || 12)),
-  };
-}
-
-function parseWeatherGrid(r: Record<string, unknown>): WeatherGrid | undefined {
-  if (!Array.isArray(r.grid) || !Array.isArray(r.levelsFt)) return undefined;
-  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-  const grid: WeatherGrid['grid'] = [];
-  for (const g of r.grid.slice(0, 2000)) {
-    if (!Array.isArray(g) || g.length < 5) continue;
-    const v = g.slice(0, 5).map(Number) as [number, number, number, number, number];
-    if (v.every(Number.isFinite) && Math.abs(v[1]) <= 90 && Math.abs(v[0]) <= 180) grid.push(v);
-  }
-  const fields: WeatherGrid['fields'] = [];
-  for (const f of Array.isArray(r.fields) ? r.fields.slice(0, 300) : []) {
-    if (!f || typeof f !== 'object') continue;
-    const o = f as Record<string, unknown>;
-    fields.push({
-      name: String(o.name ?? '').slice(0, 64),
-      lat: num(o.lat),
-      lon: num(o.lon),
-      elevFt: num(o.elevFt),
-      tempC: num(o.tempC),
-      qfeHpa: num(o.qfeHpa),
-      qnhHpa: num(o.qnhHpa),
-      windDir: num(o.windDir),
-      windKts: num(o.windKts),
-    });
-  }
-  return {
-    levelsFt: r.levelsFt.slice(0, 8).map(num),
-    grid,
-    fields,
-    cloudBaseFt: num(r.cloudBaseFt),
-    cloudTopFt: num(r.cloudTopFt),
-    cloudPreset: String(r.cloudPreset ?? '').slice(0, 32),
-    cloudDensity: num(r.cloudDensity),
-    precip: num(r.precip),
-    fog: Boolean(r.fog),
-    fogVisM: num(r.fogVisM),
-    fogTopFt: num(r.fogTopFt),
-    visibilityM: num(r.visibilityM),
-    dust: Boolean(r.dust),
-    turbulence: num(r.turbulence),
-  };
-}
-
-const GUIDANCE = new Set(['laser', 'gps', 'tv', 'ir', 'radar', 'command']);
-
-function parseLaser(r: Record<string, unknown>, now: number): LaserSpot | undefined {
-  const id = String(r.id ?? '');
-  const lat = Number(r.lat);
-  const lon = Number(r.lon);
-  if (!id || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return undefined;
-  const spot: LaserSpot = {
-    id: id.slice(0, 32),
-    code: String(r.code ?? '').slice(0, 8),
-    ir: Boolean(r.ir),
-    coalition: normalizeCoalition(r.coalition),
-    src: String(r.src ?? '').slice(0, 64),
-    srcType: String(r.srcType ?? '').slice(0, 64),
-    lat,
-    lon,
-    alt: Number(r.alt) || 0,
-    updatedAt: now,
-  };
-  const slat = Number(r.slat);
-  const slon = Number(r.slon);
-  if (r.slat !== undefined && Number.isFinite(slat) && Number.isFinite(slon) && Math.abs(slat) <= 90 && Math.abs(slon) <= 180) {
-    spot.srcLat = slat;
-    spot.srcLon = slon;
-    spot.srcAlt = Number(r.salt) || 0;
-  }
-  return spot;
-}
-
-/** Optional weapon fields from newer hooks: category, climb rate, guidance target, predicted impact. */
-function weaponExtras(r: Record<string, unknown>): Partial<WeaponState> {
-  const out: Partial<WeaponState> = {};
-  const cat = Number(r.cat);
-  if (Number.isInteger(cat) && cat >= 0 && cat <= 9) out.cat = cat;
-  const vs = Number(r.vs);
-  if (r.vs !== undefined && Number.isFinite(vs)) out.vs = vs;
-  if (r.tgt !== undefined && r.tgt !== '') out.tgt = String(r.tgt).slice(0, 64);
-  if (typeof r.tgtName === 'string' && r.tgtName) out.tgtName = r.tgtName.slice(0, 64);
-  const ilat = Number(r.ilat);
-  const ilon = Number(r.ilon);
-  if (r.ilat !== undefined && Number.isFinite(ilat) && Number.isFinite(ilon) && Math.abs(ilat) <= 90 && Math.abs(ilon) <= 180) {
-    out.impact = { lat: ilat, lon: ilon };
-    const itt = Number(r.itt);
-    if (r.itt !== undefined && Number.isFinite(itt) && itt >= 0 && itt < 3600) out.itt = itt;
-    if (r.iapprox) out.iapprox = true;
-    if (Array.isArray(r.ipath)) {
-      const path: Array<[number, number, number]> = [];
-      for (const q of r.ipath.slice(0, 32)) {
-        if (!Array.isArray(q) || q.length < 3) continue;
-        const [qlon, qlat, qalt] = q.map(Number);
-        if (Number.isFinite(qlon) && Number.isFinite(qlat) && Number.isFinite(qalt) && Math.abs(qlat) <= 90 && Math.abs(qlon) <= 180) {
-          path.push([qlon, qlat, qalt]);
-        }
-      }
-      if (path.length > 0) out.ipath = path;
-    }
-  }
-  if (typeof r.guid === 'string' && GUIDANCE.has(r.guid)) out.guid = r.guid;
-  if (r.clu) out.cluster = true;
-  if (r.laser !== undefined && r.laser !== '') out.laser = String(r.laser).slice(0, 32);
-  if (r.lcode !== undefined && r.lcode !== '') out.laserCode = String(r.lcode).slice(0, 8);
-  return out;
-}
-
-function normalizeCoalition(c: unknown): Coalition {
-  if (c === 'blue' || c === 2) return 'blue';
-  if (c === 'red' || c === 1) return 'red';
-  return 'neutral';
-}
-
-function normalizeUnitCategory(cat: unknown): UnitCategory {
-  if (cat === 'plane' || cat === 'heli' || cat === 'ground' || cat === 'ship') return cat;
-  return 'ground';
-}
-
-function isAirCategory(cat: UnitCategory): boolean {
-  return cat === 'plane' || cat === 'heli';
-}
-
-/**
- * DCS's net.lua2json serializes empty Lua tables `{}` as JSON `{}` instead of `[]`.
- * Normalize empty plain objects into empty arrays so cleared lists (0 players, 0 CSARs, etc.)
- * properly overwrite stale entries.
- */
-function asArray<T>(val: unknown): T[] | undefined {
-  if (Array.isArray(val)) return val as T[];
-  if (val && typeof val === 'object' && Object.keys(val as Record<string, unknown>).length === 0) {
-    return [];
-  }
-  return undefined;
-}
-
-function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6_371_000;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
 
 export interface WorldStateHooks {
   onChat?: (msg: Omit<ChatMessage, 'id'> & { ucid?: string; isCommand?: boolean }) => void;
@@ -324,6 +172,8 @@ export interface WorldStateHooks {
     deltaSec: number
   ) => void;
   onZoneFlipped?: (serverId: string, serverName: string, zoneName: string, fromSide: Coalition, toSide: Coalition) => void;
+  /** A long-silent server was forgotten to make room: drop anything else kept for it */
+  onServerEvicted?: (serverId: string) => void;
   /** Fired when a server is first seen or comes back after being offline (e.g. DCS restarted). */
   onServerOnline?: (serverId: string) => void;
   /** The hook confirmed (or rejected) a command that carried a cmdId. */
@@ -407,8 +257,21 @@ export class WorldStateManager {
     return s.foothold;
   }
 
+  /** Frees a slot by forgetting the server silent for longest, if it has been silent over 6 hours. */
+  private evictStaleServer(): boolean {
+    let oldest: InternalServerState | undefined;
+    for (const srv of this.servers.values()) if (!oldest || srv.lastSeen < oldest.lastSeen) oldest = srv;
+    if (!oldest || Date.now() - oldest.lastSeen < 6 * 3600_000) return false;
+    this.servers.delete(oldest.serverId);
+    this.hooks.onServerEvicted?.(oldest.serverId);
+    return true;
+  }
+
   public ingestPacket(pkt: UdpBasePacket, simulated = false): void {
-    if (!pkt || typeof pkt.serverId !== 'string' || !pkt.serverId) return;
+    if (!pkt || typeof pkt.serverId !== 'string' || !pkt.serverId || pkt.serverId.length > MAX_SERVER_ID_LEN) return;
+    // A flood of made-up server ids must not grow memory without bound
+    if (!this.servers.has(pkt.serverId) && this.servers.size >= MAX_SERVERS && !this.evictStaleServer()) return;
+    if (typeof pkt.serverName === 'string' && pkt.serverName.length > 120) pkt.serverName = pkt.serverName.slice(0, 120);
     if (pkt.type === 'cmd_ack') {
       const raw = pkt as unknown as Record<string, unknown>;
       if (typeof raw.cmdId === 'string') {
@@ -428,6 +291,7 @@ export class WorldStateManager {
     const s = this.getOrCreate(pkt.serverId, pkt.serverName, simulated);
     const wasOnline = !isNew && s.online;
     s.lastSeen = now;
+    if (typeof pkt.v === 'number' && Number.isFinite(pkt.v)) s.hookProtocol = pkt.v;
     s.online = pkt.type !== 'server_offline';
     if (s.online && (!wasOnline || pkt.type === 'mission_reset')) {
       this.hooks.onServerOnline?.(s.serverId);
@@ -470,6 +334,7 @@ export class WorldStateManager {
         s.marksDirty = true;
         s.weaponsDirty = true;
         s.footholdDirty = true;
+        s.footholdCache = undefined;
         return;
       }
 
@@ -542,6 +407,7 @@ export class WorldStateManager {
           fh.supportHints = pkt.supportHints;
         }
         s.footholdDirty = true;
+        s.footholdCache = undefined;
         return;
       }
 
@@ -659,13 +525,23 @@ export class WorldStateManager {
 
   private collectBatch(s: InternalServerState, key: string, pkt: UdpBasePacket): unknown[] | null {
     const items = asArray<unknown>(pkt.items) ?? [];
-    const total = pkt.batchTotal ?? 1;
-    const index = pkt.batchIndex ?? 1;
+    const total = Math.floor(Number(pkt.batchTotal ?? 1));
+    const index = Math.floor(Number(pkt.batchIndex ?? 1));
     const batchId = pkt.batchId ?? pkt.seq;
 
-    if (total <= 1) return items;
+    if (!Number.isFinite(total) || total <= 1) return items;
+    if (total > MAX_BATCH_PARTS || !(index >= 1 && index <= total)) return null;
 
     let buf = s.batches.get(key);
+    // A late part of an older batch must not throw away the newer one being assembled
+    // (a restarted hook starts its ids again, so only while that batch is still fresh)
+    if (
+      buf &&
+      typeof batchId === 'number' &&
+      batchId < buf.batchId &&
+      Date.now() - buf.createdAt < 10_000
+    )
+      return null;
     if (!buf || buf.batchId !== batchId) {
       buf = {
         batchId,
@@ -677,7 +553,7 @@ export class WorldStateManager {
       s.batches.set(key, buf);
     }
 
-    if (!buf.received.has(index)) {
+    if (!buf.received.has(index) && buf.items.length + items.length <= MAX_BATCH_ITEMS) {
       buf.received.add(index);
       buf.items.push(...items);
     }
@@ -723,6 +599,7 @@ export class WorldStateManager {
       });
     }
     s.footholdDirty = true;
+    s.footholdCache = undefined;
   }
 
   private applyUnits(s: InternalServerState, scope: 'air' | 'ground', rawItems: unknown[], now: number): void {
@@ -761,8 +638,11 @@ export class WorldStateManager {
       };
 
       seenIds.add(id);
+      const prev = s.units.get(id);
       s.units.set(id, unit);
-      s.dirtyUnits.add(id);
+      // Parked aircraft and static ground units arrive unchanged every few seconds: only send what moved
+      // or changed (clients dead-reckon from updatedAt, which for a unit at rest doesn't matter)
+      if (!prev || unitChanged(prev, unit)) s.dirtyUnits.add(id);
       s.removedUnits.delete(id);
 
       // Track stalled ground convoys for Foothold watchdog
@@ -958,9 +838,19 @@ export class WorldStateManager {
     return assets;
   }
 
+  /** The Foothold picture, rebuilt at most every 2 s (every subscribe used to rebuild it) */
+  private footholdStateCached(s: InternalServerState, now = Date.now()): FootholdState | undefined {
+    const c = s.footholdCache;
+    if (c && now - c.at < 2_000) return c.state;
+    const state = this.buildFootholdState(s, now);
+    s.footholdCache = { at: now, state };
+    return state;
+  }
+
   private buildFootholdState(s: InternalServerState, now = Date.now()): FootholdState | undefined {
     const fh = s.foothold;
     if (!fh || !fh.active) return undefined;
+    const grid = new UnitGrid(s.units.values());
 
     // Build adjacency map for frontline detection
     const adj = new Map<string, Set<string>>();
@@ -994,9 +884,9 @@ export class WorldStateManager {
         }
       }
 
-      // Compute defending units inside zone radius
+      // Compute defending units inside zone radius (only units in nearby grid cells are checked)
       const defenders = { total: 0, sam: 0, armor: 0, infantry: 0, air: 0, unitIds: [] as string[] };
-      for (const u of s.units.values()) {
+      for (const u of grid.near(z.lat, z.lon, Math.max(z.radiusM * 1.15, 2500))) {
         if (z.side !== 'neutral' && u.coalition !== z.side) continue;
         if (u.cat === 'plane') continue; // fast movers aren't zone garrison defenders
         const dist = distanceMeters(z.lat, z.lon, u.lat, u.lon);
@@ -1209,6 +1099,7 @@ export class WorldStateManager {
       weaponCount: s.weapons.size,
       lastSeen: s.lastSeen,
       simFps: s.simFps,
+      hookProtocol: s.hookProtocol,
       paused: s.paused,
       simulated: s.simulated,
       isFoothold: Boolean(s.foothold?.active),
@@ -1245,7 +1136,7 @@ export class WorldStateManager {
       marks: Array.from(s.marks.values()),
       events: s.events,
       trails,
-      foothold: this.buildFootholdState(s),
+      foothold: this.footholdStateCached(s),
     };
   }
 
@@ -1323,7 +1214,7 @@ export class WorldStateManager {
       marks: s.marksDirty ? Array.from(s.marks.values()) : undefined,
       newEvents,
       trailAppends,
-      foothold: shouldSendFoothold ? this.buildFootholdState(s, now) : undefined,
+      foothold: shouldSendFoothold ? this.footholdStateCached(s, now) : undefined,
     };
 
     s.dirtyUnits.clear();

@@ -12,6 +12,11 @@ Built to run as a single lightweight **Node.js 24** process using built-in `node
 * **60 FPS WebGL MapLibre GL JS** map with client-side dead-reckoning interpolation, aircraft breadcrumb trails, SAM engagement rings, airbases, bullseyes, F10 marks, and active in-flight missiles.
 * **MAP / ALT / SAT Basemaps:** Instant zero-flicker switching between Esri Dark Gray Tactical, OpenTopoMap (ALT), and Esri World Imagery (SAT).
 * **Pilot Tools:** BRAA / Range Ruler (`R` hotkey), live cursor Lat/Lon DMS + **MGRS** + **Bullseye BRAA** readout, unit search, telemetry inspector (Alt MSL, GS, Mach, Heading, Fuel, Health, Emitter status), and **Follow Camera**.
+* **Mission picture:** the mission editor's drawings (lines, shapes, text) and, on request, trigger zones; a **wind & weather** layer with wind arrows at the surface, 10k, 20k and 30k ft plus airfield temperature, QNH and wind; and **sensor rings** showing which units each side has actually detected (radar, visual, optics, IRST, RWR, datalink).
+* **Weapons & targeting:** click any missile or bomb for its target, time to impact and (for bombs) the predicted impact point; radar-lock and guidance lines; JTAC and script laser spots with their codes.
+* **3D view:** terrain in 3D with aircraft drawn at their altitude and SAM threat domes (right-drag to tilt).
+* **Fog of war for the public map:** per server (`fogOfWar` in `servers.json`, default on for Foothold), the public sees only what the other side has detected or what is within sensor range of its players; admins always see everything.
+* **Replay:** the last hour of every server is kept in memory; the timeline under the map replays it at 1–60× with shots and kills marked.
 * **Multi-Server Switcher:** Monitor all of your DCS servers from one browser tab with automatic theater panning (Afghanistan, Syria, Caucasus, Persian Gulf, Sinai, Nevada, Marianas, Kola, South Atlantic, Iraq, Normandy, The Channel, Germany CW).
 
 ### 🚩 Native Leka's Foothold 6.6+ Campaign Mode
@@ -183,7 +188,8 @@ See **[deploy/.env.example](deploy/.env.example)** and **[deploy/servers.example
 | :--- | :--- | :--- |
 | `PORT` | `8080` | Web UI, REST API, and WebSocket port |
 | `UDP_PORT` | `41234` | UDP telemetry ingest port from DCS hooks |
-| `INGEST_TOKEN` | *(empty)* | Shared secret between Lua hooks and relay |
+| `INGEST_TOKEN` | *(empty)* | Shared secret between Lua hooks and relay. Without it, UDP ingest only listens on 127.0.0.1 |
+| `UDP_BIND` | `0.0.0.0` with a token, `127.0.0.1` without | Address the UDP ingest listens on |
 | `ADMIN_PASSWORD` | *(empty)* | Password protecting `/api/admin/*` and the `ADMIN` / `SETUP` UI |
 | `PUBLIC_MAP_URL` | `http://localhost:8080` | Public URL used in Discord embeds and `/map` deep links |
 | `MOCK_DCS` | `false` | Set `true` to run the 3-server local simulator |

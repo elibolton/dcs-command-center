@@ -1,0 +1,378 @@
+-- Behaviour test for the DCS hook and its mission collector, outside DCS.
+--
+--   lua5.1 dcs-hook/test/hook_test.lua [path/to/dcs-moving-map-hook.lua]
+--
+-- Loads the real hook with the GameGUI API (DCS, net, lfs, LuaSocket) stubbed, lets it inject the real
+-- mission collector through a stubbed a_do_script into a stubbed mission world, then drives frames and
+-- UDP commands and checks what comes out of the telemetry socket. Exits non-zero on the first failure.
+
+local HOOK_PATH = (arg and arg[1]) or HOOK_PATH or "dcs-hook/dcs-moving-map-hook.lua"
+local IS_51 = _VERSION == "Lua 5.1"
+math.atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+package.cpath = package.cpath or "" -- absent in some embedded Lua builds
+
+local failures, checks = 0, 0
+local function check(cond, what)
+    checks = checks + 1
+    if not cond then
+        failures = failures + 1
+        print("FAIL: " .. what)
+    end
+end
+
+local function loadIn(code, name, env)
+    if setfenv then
+        local f, err = loadstring(code, name)
+        if f and env then setfenv(f, env) end
+        return f, err
+    end
+    return load(code, name, "t", env or _G)
+end
+
+-- ---------------------------------------------------------------------------------------------------
+-- A minimal JSON encoder for net.lua2json (sorted keys, so packets are predictable)
+local function toJson(v)
+    local t = type(v)
+    if t == "nil" then return "null" end
+    if t == "boolean" then return v and "true" or "false" end
+    if t == "number" then
+        if v == math.floor(v) and math.abs(v) < 1e15 then return string.format("%d", v) end
+        return string.format("%.14g", v)
+    end
+    if t == "string" then
+        return '"' .. v:gsub('[%c"\\]', function(c)
+            local map = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+            return map[c] or string.format("\\u%04x", c:byte())
+        end) .. '"'
+    end
+    if t == "table" then
+        if #v > 0 or next(v) == nil then
+            local parts = {}
+            for i = 1, #v do parts[i] = toJson(v[i]) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+        table.sort(keys)
+        local parts = {}
+        for _, k in ipairs(keys) do parts[#parts + 1] = toJson(k) .. ":" .. toJson(v[k]) end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    error("cannot encode " .. t)
+end
+
+-- ---------------------------------------------------------------------------------------------------
+-- GameGUI side: DCS, net, lfs, LuaSocket
+local T = 100            -- DCS.getRealTime
+local LOG = {}
+local SENT = {}          -- telemetry datagrams, in order
+local INBOX = {}         -- command datagrams waiting to be received
+local CMD_TABLES = {}    -- datagram text -> decoded table (net.json2lua)
+local KICKED = {}
+local PAUSE_ERROR = false
+
+local PLAYERS = {
+    [1] = { id = 1, name = "Server", ucid = "host" },
+    [2] = { id = 2, name = "Maverick", ucid = "ucid-maverick", side = 2, slot = "601" },
+}
+
+DCS = {
+    isServer = function() return true end,
+    getRealTime = function() return T end,
+    getModelTime = function() return T - 100 end,
+    getPause = function()
+        if PAUSE_ERROR then error("boom from getPause") end
+        return false
+    end,
+    getMissionName = function() return "Test Mission" end,
+    getMissionFilename = function() return "C:\\Missions\\test.miz" end,
+    getCurrentMission = function() return { mission = { theatre = "Caucasus" } } end,
+    setPause = function() end,
+    setUserCallbacks = function(cb) CALLBACKS = cb end,
+}
+
+net = {
+    log = function(msg) LOG[#LOG + 1] = msg end,
+    lua2json = toJson,
+    json2lua = function(s)
+        local t = CMD_TABLES[s]
+        if not t then error("not JSON") end
+        return t
+    end,
+    get_player_list = function() return { 1, 2 } end,
+    get_player_info = function(id) return PLAYERS[id] end,
+    kick = function(id, reason) KICKED[#KICKED + 1] = { id = id, reason = reason } end,
+    send_chat = function() end,
+    send_chat_to = function() end,
+    force_player_slot = function() end,
+    load_mission = function() return true end,
+}
+
+-- The trigger state ("mission" for net.dostring_in) shares the string table with the scripting engine,
+-- which is how the hook gets results back. Here both are environments in one Lua state.
+local SSE_ENV = _G
+local function aDoScript(code)
+    if not IS_51 then code = code:gsub("%%z", "\\0") end -- %z is gone after Lua 5.1
+    local f = loadIn(code, "a_do_script", SSE_ENV)
+    if f then pcall(f) end
+end
+local TRIGGER_ENV = setmetatable({ a_do_script = aDoScript }, { __index = _G })
+net.dostring_in = function(state, code)
+    local f, err = loadIn(code, "dostring_in", TRIGGER_ENV)
+    if not f then return err, false end
+    local ok, res = pcall(f)
+    if not ok then return tostring(res), false end
+    return res, true
+end
+
+package.preload.lfs = function() return { writedir = function() return "C:\\Saved Games\\DCS\\" end } end
+package.preload.socket = function()
+    return {
+        udp = function()
+            local s = {}
+            function s:settimeout() end
+            function s:setpeername() return 1 end
+            function s:setsockname() return 1 end
+            function s:send(data) SENT[#SENT + 1] = data return #data end
+            function s:receive() return table.remove(INBOX, 1) end
+            function s:close() end
+            return s
+        end,
+    }
+end
+
+-- The hook reads its config with io.open + dofile: hand it one with a token
+local CONFIG = { serverId = "test-server", serverName = "Test", token = "s3cret", batchSize = 20 }
+local realOpen, realDofile = io and io.open, dofile
+io = io or {}
+io.open = function(path, mode)
+    if tostring(path):find("dcs%-moving%-map%-config%.lua$") then
+        return { close = function() end }
+    end
+    return realOpen and realOpen(path, mode) or nil
+end
+dofile = function(path)
+    if tostring(path):find("dcs%-moving%-map%-config%.lua$") then return CONFIG end
+    return realDofile(path)
+end
+
+-- ---------------------------------------------------------------------------------------------------
+-- Mission side: the scripting engine's world
+local COSL = math.cos(math.rad(42))
+local HANDLER
+world = {
+    event = { S_EVENT_SHOT = 1, S_EVENT_HIT = 2, S_EVENT_KILL = 3, S_EVENT_CRASH = 4, S_EVENT_DEAD = 5,
+              S_EVENT_EJECTION = 6, S_EVENT_TAKEOFF = 7, S_EVENT_LAND = 8, S_EVENT_PILOT_DEAD = 9,
+              S_EVENT_BASE_CAPTURED = 10 },
+    addEventHandler = function(h) HANDLER = h end,
+    getAirbases = function()
+        return { { getDesc = function() return { category = 0 } end, getPoint = function() return { x = 0, y = 20, z = 0 } end,
+                   getName = function() return "Senaki-Kolkhi" end, getCoalition = function() return 2 end } }
+    end,
+    getMarkPanels = function() return {} end,
+}
+coalition = { side = { NEUTRAL = 0, RED = 1, BLUE = 2 }, getMainRefPoint = function() return nil end }
+coord = { LOtoLL = function(p) return 42 + p.x / 111320, 42 + p.z / (111320 * COSL), p.y end }
+timer = { getTime = function() return T - 100 end, getAbsTime = function() return 43200 + T end }
+env = { info = function() end, mission = {
+    drawings = { layers = {
+        { name = "Blue", visible = true, objects = {
+            { primitiveType = "Line", mapX = 1000, mapY = 2000, points = { { x = 0, y = 0 }, { x = 500, y = 500 } },
+              colorString = "0x0000ffff", thickness = 4, style = "dash", closed = false },
+            { primitiveType = "TextBox", mapX = 0, mapY = 0, text = "FARP North", fontSize = 14, colorString = "0xffffffff" },
+        } },
+        { name = "Red", visible = false, objects = { { primitiveType = "TextBox", mapX = 0, mapY = 0, text = "hidden layer" } } },
+    } },
+    triggers = { zones = { { name = "CAP zone", x = 10000, y = 10000, radius = 20000, type = 0, color = { 1, 0, 0, 0.15 } } } },
+    weather = { clouds = { base = 1200, thickness = 800, density = 6 }, visibility = { distance = 80000 } },
+} }
+land = { getHeight = function() return 20 end }
+atmosphere = {
+    getWind = function() return { x = 5, y = 0, z = -5 } end,
+    getTemperatureAndPressure = function(p) return 288.15 - 0.0065 * p.y, 101325 end,
+}
+Object = { Category = { UNIT = 1, WEAPON = 2 }, getCategory = function(o) return o.cat or 1 end }
+Controller = { Detection = { VISUAL = 1, OPTIC = 2, RADAR = 4, IRST = 8, RWR = 16, DLINK = 32 } }
+Unit = { SensorType = { OPTIC = 0, RADAR = 1, IRST = 2, RWR = 3 } }
+Group = { Category = { AIRPLANE = 0, HELICOPTER = 1, GROUND = 2, SHIP = 3, TRAIN = 4 } }
+StaticObject = {}
+Airbase = { Category = { AIRDROME = 0, HELIPAD = 1, SHIP = 2 } }
+
+local function mkUnit(id, name, typeName, side, pos, opts)
+    opts = opts or {}
+    local u = {}
+    function u:isExist() return true end
+    function u:isActive() return true end
+    function u:getID() return id end
+    function u:getName() return name end
+    function u:getTypeName() return typeName end
+    function u:getCoalition() return side end
+    function u:getPlayerName() return opts.player end
+    function u:getPoint() return { x = pos.x, y = pos.y, z = pos.z } end
+    function u:getPosition() return { p = u:getPoint(), x = { x = 1, y = 0, z = 0 }, y = { x = 0, y = 1, z = 0 }, z = { x = 0, y = 0, z = 1 } } end
+    function u:getVelocity() return opts.vel or { x = 0, y = 0, z = 0 } end
+    function u:getFuel() return 0.75 end
+    function u:getLife() return 10 end
+    function u:getLife0() return 10 end
+    function u:getRadar() return opts.radar == true, nil end
+    function u:hasSensors() return opts.radar == true end
+    function u:getDesc() return { attributes = opts.radar and { ["Air Defence"] = true } or {} } end
+    return u
+end
+local function mkGroup(name, units, detected)
+    return {
+        getName = function() return name end,
+        getUnits = function() return units end,
+        getController = function()
+            return { getDetectedTargets = function(_, method)
+                if detected and (method == nil or method == Controller.Detection.RADAR) then return detected end
+                return {}
+            end }
+        end,
+    }
+end
+local viper = mkUnit(601, "Viper 1-1", "F-16C_50", 2, { x = 20000, y = 6000, z = 5000 }, { player = "Maverick", vel = { x = 200, y = 0, z = 0 } })
+local sam = mkUnit(701, "SA-10 SR", "S-300PS 64H6E sr", 1, { x = 40000, y = 30, z = 9000 }, { radar = true })
+local tank = mkUnit(702, "Tank 1", "T-72B", 1, { x = 41000, y = 30, z = 9500 })
+local GROUPS = {
+    [2] = { [0] = { mkGroup("Viper flight", { viper }) } },
+    [1] = { [2] = { mkGroup("SA-10", { sam }, { { object = viper } }), mkGroup("Armor", { tank }) } },
+}
+coalition.getGroups = function(side, cat) return (GROUPS[side] and GROUPS[side][cat]) or {} end
+
+-- ---------------------------------------------------------------------------------------------------
+-- Helpers over the captured traffic
+local function packets(typeName, from)
+    local out = {}
+    for i = from or 1, #SENT do
+        if SENT[i]:find('"type":"' .. typeName .. '"', 1, true) then out[#out + 1] = SENT[i] end
+    end
+    return out
+end
+local function anyContains(list, text)
+    for _, p in ipairs(list) do if p:find(text, 1, true) then return true end end
+    return false
+end
+local function logged(text)
+    for _, l in ipairs(LOG) do if l:find(text, 1, true) then return true end end
+    return false
+end
+local cmdSeq = 0
+local function sendCommand(cmd)
+    cmdSeq = cmdSeq + 1
+    local raw = "cmd#" .. cmdSeq
+    CMD_TABLES[raw] = cmd
+    INBOX[#INBOX + 1] = raw
+end
+local function frames(n, dt)
+    for _ = 1, n do
+        T = T + (dt or 0.1)
+        CALLBACKS.onSimulationFrame()
+    end
+end
+local function ackFor(cmdId)
+    for i = #SENT, 1, -1 do
+        if SENT[i]:find('"type":"cmd_ack"', 1, true) and SENT[i]:find('"cmdId":"' .. cmdId .. '"', 1, true) then return SENT[i] end
+    end
+end
+
+-- ===================================================================================================
+-- 1. Loading
+local hookSource = HOOK_SOURCE -- set by a runner without file access
+if not hookSource then
+    local fh = assert(realOpen(HOOK_PATH, "r"), "cannot read " .. HOOK_PATH)
+    hookSource = fh:read("*a")
+    fh:close()
+end
+assert(loadIn(hookSource, "@" .. HOOK_PATH, _G))()
+check(CALLBACKS ~= nil, "hook registers its callbacks with DCS.setUserCallbacks")
+check(logged("UDP telemetry ready"), "hook opens the telemetry socket")
+check(logged("Loaded config"), "hook reads the config file")
+
+-- 2. Mission start: reset, collector injection, first full picture
+CALLBACKS.onMissionLoadEnd()
+check(#packets("mission_reset") == 1, "mission load sends one mission_reset")
+check(logged("Mission collector injected"), "collector injects through a_do_script and reports OK")
+check(_G.__DCSMovingMap ~= nil, "collector publishes _G.__DCSMovingMap in the scripting engine")
+local units = packets("units")
+check(anyContains(units, '"scope":"air"') and anyContains(units, '"id":"601"'), "air units batch carries the player's F-16")
+check(anyContains(units, '"player":"Maverick"'), "player name is reported")
+check(anyContains(units, '"scope":"ground"') and anyContains(units, '"id":"701"') and anyContains(units, '"radar":true'),
+    "ground batch carries the SAM radar with radar on")
+for _, p in ipairs(SENT) do
+    check(p:find('"token":"s3cret"', 1, true) ~= nil, "every packet carries the ingest token")
+    check(p:find('"serverId":"test-server"', 1, true) ~= nil, "every packet carries the server id")
+    check(p:find('"v":2', 1, true) ~= nil, "every packet carries protocol version 2")
+    local idx, total = p:match('"batchIndex":(%d+),"batchTotal":(%d+)')
+    if idx then check(tonumber(idx) >= 1 and tonumber(idx) <= tonumber(total), "batch index within its total") end
+end
+
+-- 3. Running frames: the periodic categories all go out, heavy scans in separate frames
+local mark = #SENT + 1
+HANDLER:onEvent({ id = world.event.S_EVENT_SHOT, initiator = viper, time = T - 100, weapon = {
+    isExist = function() return true end, getTypeName = function() return "Mk_82" end,
+    getDesc = function() return { category = 3 } end, getPoint = function() return { x = 20000, y = 5900, z = 5000 } end,
+    getPosition = function() return { x = { x = 1, y = 0, z = 0 } } end,
+    getVelocity = function() return { x = 200, y = -5, z = 0 } end, getTarget = function() return nil end,
+} })
+frames(120, 0.1) -- 12 s
+check(#packets("meta", mark) >= 3, "meta heartbeat every ~2 s")
+check(anyContains(packets("weapons", mark), '"Mk_82"'), "a released bomb is tracked in the weapons feed")
+local det = packets("detections", mark)
+check(anyContains(det, '"601"'), "the SAM radar's detection of the F-16 is reported")
+local drawings = packets("drawings", mark)
+check(anyContains(drawings, "FARP North"), "visible mission drawings are sent")
+check(not anyContains(drawings, "hidden layer"), "drawings on hidden layers are not sent")
+check(anyContains(drawings, "CAP zone"), "trigger zones are sent")
+check(#packets("weather_grid", mark) >= 1, "the wind grid is sent")
+check(#packets("events", mark) >= 1, "the shot event is drained into the event feed")
+
+-- 4. Commands over the command socket
+local function freshAcks() return #packets("cmd_ack") end
+local before = freshAcks()
+sendCommand({ action = "kick", target = "Maverick", cmdId = "c0" }) -- no token
+frames(1)
+check(#KICKED == 0 and freshAcks() == before, "a command without the token is dropped silently")
+
+sendCommand({ action = "kick", target = "Maverick", cmdId = "c1", token = "s3cret", reason = "test" })
+frames(1)
+check(#KICKED == 1 and KICKED[1].id == 2, "kick reaches net.kick with the player's id")
+check((ackFor("c1") or ""):find('"ok":true', 1, true) ~= nil, "a successful kick is acknowledged ok")
+
+sendCommand({ action = "kick", target = "Nobody", cmdId = "c2", token = "s3cret" })
+frames(1)
+local nack = ackFor("c2") or ""
+check(nack:find('"ok":false', 1, true) and nack:find("Player not found", 1, true), "kicking an unknown player is acknowledged as failed")
+
+sendCommand({ action = "launch_nukes", cmdId = "c3", token = "s3cret" })
+frames(1)
+check(((ackFor("c3") or ""):find('"ok":false', 1, true)) ~= nil, "an unknown command is acknowledged as failed")
+
+-- Multi-part ban sync swaps the list only once every part has arrived
+check(CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5) == nil, "nobody is banned at first")
+sendCommand({ action = "sync_bans", syncId = "s1", parts = 2, part = 1, bans = { ["ucid-bad"] = "griefing" }, token = "s3cret" })
+frames(1)
+check(CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5) == nil, "half a ban sync changes nothing")
+sendCommand({ action = "sync_bans", syncId = "s1", parts = 2, part = 2, bans = { ["ucid-other"] = "x" }, token = "s3cret" })
+frames(1)
+local allowed, why = CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5)
+check(allowed == false and tostring(why):find("griefing", 1, true), "a banned UCID is refused once the sync completes")
+
+-- A datagram that isn't JSON is ignored, and the frame carries on
+INBOX[#INBOX + 1] = "garbage"
+local okFrame = pcall(frames, 1)
+check(okFrame, "a malformed command datagram doesn't break the frame")
+
+-- 5. Nothing in a frame may raise into DCS
+PAUSE_ERROR = true
+local okGuard = pcall(frames, 3)
+PAUSE_ERROR = false
+check(okGuard, "an error inside the frame is caught by the hook")
+check(logged("[ERROR] onSimulationFrame"), "the caught frame error is logged")
+
+print(string.format("%d checks, %d failed", checks, failures))
+if failures > 0 then
+    if os and os.exit then os.exit(1) end
+    error("hook test failed")
+end
+return "ok"

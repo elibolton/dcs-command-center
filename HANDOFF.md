@@ -36,7 +36,15 @@
 │   ├── types.ts                     # Shared TypeScript protocol & domain types
 │   ├── udpIngest.ts                 # UDP :41234 telemetry receiver with token auth & stats
 │   ├── worldState.ts                # In-memory multi-server state, trails, Foothold watchdog alerts
-│   ├── wsHub.ts                     # WebSocket broadcaster (snapshots + 1s deltas)
+│   ├── wsHub.ts                     # WebSocket broadcaster (snapshots + 500 ms deltas, per-message deflate, admin vs public feed)
+│   ├── httpSupport.ts               # Security headers, rate limits, gzip, static file serving
+│   ├── routes/                      # publicRoutes.ts (health, replay, stats), adminRoutes.ts (/api/admin/*), context.ts
+│   ├── worldParsing.ts              # Hook packet validation/parsing, unit-change test, spatial grid
+│   ├── unitClasses.ts               # Shared unit-type patterns (SAM, tanker, AWACS, carrier, ...)
+│   ├── fogOfWar.ts                  # Public-map fog of war: detections/sensor ranges, memory of last-seen, message filters
+│   ├── replay.ts                    # Last-hour replay recorder (fog-filtered for the public)
+│   ├── footholdStats.ts             # Foothold campaign statistics
+│   ├── footholdPersistence.ts       # Keeps Foothold saving enabled in MissionScripting.lua (io/lfs only)
 │   ├── commandBridge.ts             # Outbound UDP command sender (:41235+) to DCS Lua hooks
 │   ├── database.ts                  # Built-in node:sqlite (players, combat_log, bans, watchlist, infractions, chat)
 │   ├── serverManager.ts             # Windows DCS_server.exe & DCS_updater.exe manager, PID adoption, RAM, autoStart, watchdog
@@ -61,7 +69,11 @@
 │   │   ├── ZoneStrikeBrief.tsx      # Click-a-zone strike card with UFC/CDU DDM/DMS/MGRS/Bullseye coords
 │   │   ├── CockpitStrip.tsx         # Compact HUD strip for pinned player jet
 │   │   ├── TopBar.tsx, LayerPanel.tsx, UnitInspector.tsx, EventFeed.tsx, CoordBar.tsx
-│   └── lib/{geo,icons,samRanges,theaters}.ts
+│   ├── components/ReplayBar.tsx, WeaponInspector.tsx, FootholdCampaign.tsx, FogNotice.tsx, MapListPanel.tsx
+│   ├── components/AdminLogsTab.tsx, AdminMissionsTab.tsx, AdminModerationTab.tsx  # admin console tabs
+│   ├── hooks/useDialogFocus.ts      # Focus in/out and Escape for the side panels
+│   ├── hooks/useReplay.ts           # Replay index/frame loading and play clock
+│   └── lib/                         # air3dLayer, geo, icons, mapLayers, mapList, mapStyle, mgrsGrid, missionOverlays, motion, northUpControl, replay, samRanges, search, targeting, theaters, view3d
 └── deploy/
     ├── start-guided-setup.ps1       # Zero-disruption Guided Setup launcher
     ├── install-windows.ps1          # Firewall rules + DCSCommandCenter Scheduled Task installer
@@ -74,7 +86,8 @@
 ## 3. What Has Been Verified vs. Live Testing Status
 
 ### Verified Passing
-- **Unit Tests:** `npm test` — **51/51 passing** (46 server across 6 files, including process-level crash tests in `server/test/http.test.ts`; 5 web).
+- **Lua Tests:** `dcs-hook/test/hook_test.lua` loads the real hook and collector with DCS stubbed and checks the telemetry packets and command handling (token check, kick, ban sync, frame error guard). CI runs it with Lua 5.1: `lua5.1 dcs-hook/test/hook_test.lua dcs-hook/dcs-moving-map-hook.lua`.
+- **Unit Tests:** `npm test` runs the server suite (vitest, including process-level crash, auth-matrix and header tests in `server/test/http.test.ts`) and the web suite (map logic: motion smoothing, targeting and bomb ballistics, overlays, replay, search, the live-update merge, log filtering). Run it for the current count.
 - **Build & CI:** `npm run build` (`tsc` + `vite build`) clean; GitHub Actions CI (`.github/workflows/ci.yml`) green on Node 24.
 - **Live on Windows Server 2025 (`192.168.4.169:8080`):**
   - Backend running cleanly (~5% VM CPU), Web UI reachable from Mac browser.
@@ -287,4 +300,38 @@ Next, **restart each DCS server** so missions load with `io`/`lfs`. Check:
 - **Every mission this server loads can now read and write files.** Only run missions you trust. That matters most for `.miz` uploads through the admin console.
 - **Undo** with `.\deploy\enable-foothold-persistence.ps1 -Revert`, or copy `Scripts\MissionScripting.lua.dcscc-original` back. Set `FOOTHOLD_PERSISTENCE=false` too, or the next start re-applies it.
 - **Campaigns that already reset aren't recovered.** Saving starts from the current in-mission state.
+
+---
+
+## 7. Operations Runbook
+
+**Where things are logged**
+- Command Center: stdout/stderr of the `DCSCommandCenter` scheduled task. The installer starts `node` directly, so that output is discarded. To keep it, with the previous run's log rotated on each start, point the task at PowerShell instead (run once, elevated):
+  ```powershell
+  $repo = 'C:\dcs-command-center'
+  $cmd = "`$log = '$repo\data\service.log'; if (Test-Path `$log) { Move-Item `$log `"`$log.1`" -Force }; " +
+         "& node '$repo\server\dist\index.js' *> `$log"
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -Command $cmd" -WorkingDirectory $repo
+  Set-ScheduledTask -TaskName DCSCommandCenter -Action $action
+  ```
+  That keeps the current run (`service.log`) and the one before (`service.log.1`). Startup prints `[Security]` lines for placeholder secrets and the UDP bind address.
+- Hook: each server's `Saved Games\<server>\Logs\dcs.log`, lines tagged `[DCSMovingMap]` (`[ERROR]` for frame or command failures, logged at most every 30 s). The admin console's **Live dcs.log** tab tails the same file.
+
+**Restoring a backup**
+Backups are `data\backups\dcs-backup-<time>.tar.gz` (every 6 h, the newest `BACKUP_KEEP` = 14 kept; also downloadable from Admin → Missions & Backups). Each holds `dcs-command.db` (stats, bans, watchlist, sessions), `saves\<serverId>\*.lua` (that server's Foothold `Missions\Saves` files) and `manifest.json`.
+1. Stop the Command Center: `Stop-ScheduledTask -TaskName DCSCommandCenter`.
+2. Unpack into an empty folder: `mkdir C:\restore; tar -xzf C:\dcs-command-center\data\backups\dcs-backup-<time>.tar.gz -C C:\restore`.
+3. Database: keep the current one aside (`Move-Item data\dcs-command.db data\dcs-command.db.before-restore`), copy `C:\restore\dcs-command.db` into `data\`, and delete any `dcs-command.db-wal` / `-shm` next to it.
+4. Foothold progress (only if you mean to roll the campaign back): stop that DCS server first, then copy `C:\restore\saves\<serverId>\*` into its `Saved Games\<server>\Missions\Saves\`. The Command Center never writes there itself; this step is always manual.
+5. Start the Command Center again: `Start-ScheduledTask -TaskName DCSCommandCenter`. Admins sign in again only if the restored database predates their session.
+
+**When the hook protocol changes** (`PROTOCOL_VERSION` in `dcs-moving-map-hook.lua`, now 2)
+1. Update the Command Center first (`git pull`, `npm run build`, restart the task). It accepts older hooks.
+2. Copy the new hook into every server with `deploy\update-hooks.ps1` (it replaces only `dcs-moving-map-hook.lua`; configs stay).
+3. Restart each DCS server. Until then the admin server card shows "This server runs an older map hook".
+
+**Security checklist**
+- Real `ADMIN_PASSWORD` and `INGEST_TOKEN` (the `change-me` examples are refused).
+- Admin work over HTTPS (Caddy or Cloudflare Tunnel): over plain HTTP from another machine the console shows a warning, because the sign-in crosses the network unencrypted.
+- UDP 41234 open only to the DCS machines (`-RemoteAddress`), or not at all when DCS runs on the same VM.
 

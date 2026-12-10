@@ -338,3 +338,41 @@ describe('WorldStateManager & UdpIngestServer', () => {
     expect(state.getSnapshot('s')!.drawings).toHaveLength(1);
   });
 });
+
+describe('unit updates and batches', () => {
+  const tank = (over: Record<string, unknown> = {}) => ({
+    id: 'g1', name: 'T-72', group: 'Armor', type: 'T-72B', coalition: 'red', cat: 'ground', lat: 43, lon: 41, alt: 100, hdg: 0, spd: 0, life: 1, ...over,
+  });
+  const ground = (state: WorldStateManager, seq: number, items: unknown[]) =>
+    state.ingestPacket({ v: 1, serverId: 's', type: 'units', scope: 'ground', seq, items });
+
+  it('only re-sends ground units that changed', () => {
+    const state = new WorldStateManager();
+    ground(state, 1, [tank()]);
+    expect(state.flushDelta('s')?.unitsUpserted).toHaveLength(1);
+    ground(state, 2, [tank()]);
+    expect(state.flushDelta('s')?.unitsUpserted ?? []).toHaveLength(0);
+    ground(state, 3, [tank({ life: 0.5 })]);
+    expect(state.flushDelta('s')?.unitsUpserted).toHaveLength(1);
+  });
+
+  it('ignores nonsense batch numbers and late parts of an older batch', () => {
+    const state = new WorldStateManager();
+    const part = (batchId: number, batchIndex: number, batchTotal: number, id: string) =>
+      state.ingestPacket({ v: 1, serverId: 's', type: 'units', scope: 'ground', seq: batchId, batchId, batchIndex, batchTotal, items: [tank({ id })] });
+    part(5, 7, 2, 'bad'); // index beyond total
+    part(6, 1, 1e9, 'huge'); // absurd total
+    part(10, 1, 2, 'a');
+    part(9, 2, 2, 'late'); // older batch: must not reset the one being built
+    part(10, 2, 2, 'b');
+    const ids = (state.getSnapshot('s')?.units ?? []).map((u) => u.id).sort();
+    expect(ids).toEqual(['a', 'b']);
+  });
+
+  it('refuses unbounded numbers of made-up servers', () => {
+    const state = new WorldStateManager();
+    for (let i = 0; i < 100; i++) state.ingestPacket({ v: 1, serverId: `fake-${i}`, type: 'meta', seq: 1 });
+    state.ingestPacket({ v: 1, serverId: 'x'.repeat(200), type: 'meta', seq: 1 });
+    expect(state.getAllSummaries().length).toBeLessThanOrEqual(32);
+  });
+});

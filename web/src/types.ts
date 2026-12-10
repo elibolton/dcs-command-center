@@ -385,6 +385,7 @@ export interface ServerLiveDetails {
   startTime: number;
   paused: boolean;
   simFps?: number;
+  hookProtocol?: number;
   playerCount: number;
   unitCount: number;
   airCount: number;

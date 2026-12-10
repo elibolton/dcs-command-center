@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Box, ChevronLeft, ChevronRight, Layers, Ruler } from 'lucide-react';
+import { Box, ChevronLeft, ChevronRight, Layers, List, Ruler } from 'lucide-react';
 import { BasemapMode, LayerFilters, WeatherGrid } from '../types';
 
 export const WIND_LEVELS = ['SFC', '10k', '20k', '30k'];
@@ -31,6 +31,8 @@ interface LayerPanelProps {
   onChangeBasemap: (mode: BasemapMode) => void;
   onToggleFilter: (key: keyof LayerFilters) => void;
   onToggleRuler: () => void;
+  /** Opens the map's contents as a list (text alternative to the map) */
+  onOpenList?: () => void;
   /** Wind arrows: which altitude (index into WIND_LEVELS) */
   windLevel: number;
   onWindLevel: (level: number) => void;
@@ -48,6 +50,7 @@ export function LayerPanel({
   onChangeBasemap,
   onToggleFilter,
   onToggleRuler,
+  onOpenList,
   windLevel,
   onWindLevel,
   weatherGrid,
@@ -60,7 +63,7 @@ export function LayerPanel({
         <button
           onClick={() => setCollapsed(false)}
           className="flex items-center gap-1.5 rounded-xl bg-slate-950/90 px-2.5 py-2 text-xs font-semibold text-slate-200 shadow-lg ring-1 ring-slate-800 backdrop-blur-md hover:ring-sky-500/60"
-          title="Expand Layer Controls"
+          title="Expand Layer Controls" aria-label="Expand Layer Controls"
         >
           <Layers className="h-4 w-4 text-sky-400" />
           <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
@@ -72,7 +75,7 @@ export function LayerPanel({
               ? 'border-amber-400 bg-amber-500/20 text-amber-300'
               : 'border-transparent bg-slate-950/90 text-slate-300 ring-1 ring-slate-800 hover:ring-slate-600'
           }`}
-          title="BRAA Ruler Tool (R)"
+          title="BRAA Ruler Tool (R)" aria-label="BRAA Ruler Tool (R)"
         >
           <Ruler className="h-4 w-4" />
         </button>
@@ -117,7 +120,7 @@ export function LayerPanel({
         <button
           onClick={() => setCollapsed(true)}
           className="rounded-md p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
-          title="Collapse panel"
+          title="Collapse panel" aria-label="Collapse panel"
         >
           <ChevronLeft className="h-4 w-4" />
         </button>
@@ -135,7 +138,7 @@ export function LayerPanel({
         ).map(([mode, label, title]) => (
           <button
             key={mode}
-            title={title}
+            title={title} aria-label={title}
             onClick={() => onChangeBasemap(mode)}
             className={`rounded-md py-1 text-[11px] font-medium transition-colors ${
               basemap === mode ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
@@ -150,6 +153,10 @@ export function LayerPanel({
         onClick={onToggle3d}
         aria-pressed={view3d}
         title={
+          softwareGl
+            ? 'This computer has no graphics acceleration, so 3D will be slow here.'
+            : 'Terrain in 3D, aircraft at their altitude, SAM threat domes. Right-drag (or two fingers) to tilt and rotate.'
+        } aria-label={
           softwareGl
             ? 'This computer has no graphics acceleration, so 3D will be slow here.'
             : 'Terrain in 3D, aircraft at their altitude, SAM threat domes. Right-drag (or two fingers) to tilt and rotate.'
@@ -254,8 +261,17 @@ export function LayerPanel({
       >
         <Ruler className="h-3.5 w-3.5" />
         {rulerActive ? 'Ruler on · Esc to exit' : 'BRAA ruler'}
-        {!rulerActive && <kbd className="ml-1 rounded bg-slate-800 px-1 font-mono text-[10px] text-slate-400">R</kbd>}
+        {!rulerActive && <kbd className="ml-1 rounded bg-slate-800 px-1 font-mono text-[11px] text-slate-400">R</kbd>}
       </button>
+      {onOpenList && (
+        <button
+          onClick={onOpenList}
+          className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+        >
+          <List className="h-3.5 w-3.5" aria-hidden="true" />
+          List view
+        </button>
+      )}
     </aside>
   );
 }

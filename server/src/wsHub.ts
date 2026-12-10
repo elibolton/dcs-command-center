@@ -1,4 +1,4 @@
-import { Server as HttpServer } from 'node:http';
+import { Server as HttpServer, IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { filterWeapons, FogMode, FogOfWar, FogSetting, resolveFogMode, stripEventPosition } from './fogOfWar.js';
 import type { ReplayRecorder } from './replay.js';
@@ -13,11 +13,15 @@ interface ClientMeta {
   alive: boolean;
   /** Authenticated with an admin token: gets the unfiltered feed even with fog of war on */
   admin: boolean;
+  /** Address used to rate-limit failed admin sign-ins */
+  ip: string;
 }
 
 export interface WsHubOptions {
-  /** Validates an admin session token or password */
-  isAdminToken?: (token: string) => boolean;
+  /** Validates an admin session token (rate-limited per client address) */
+  isAdminToken?: (token: string, ip: string) => boolean;
+  /** The real client address behind a proxy */
+  clientIp?: (req: IncomingMessage) => string;
   /** The server's stored fog-of-war setting (servers.json) */
   fogSetting?: (serverId: string) => FogSetting | undefined;
   /** Keeps the replay history */
@@ -44,6 +48,8 @@ export class WsBroadcastHub {
   private readonly fog = new FogOfWar();
   /** Fog mode each server's public clients were last synced with */
   private lastFogMode = new Map<string, FogMode>();
+  /** Serialized snapshot per server and audience, valid until that server's next delta */
+  private snapshotCache = new Map<string, string>();
 
   constructor(
     httpServer: HttpServer,
@@ -51,14 +57,29 @@ export class WsBroadcastHub {
     private readonly options: WsHubOptions = {}
   ) {
     // Clients only ever send tiny subscribe/ping frames; cap frames at 16 KB (ws defaults to 100 MB)
-    this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 16 * 1024 });
+    // Compress the larger frames (snapshots, ground batches): unit JSON shrinks ~5x
+    this.wss = new WebSocketServer({
+      server: httpServer,
+      path: '/ws',
+      maxPayload: 16 * 1024,
+      perMessageDeflate: { threshold: 1024, zlibDeflateOptions: { level: 3 } },
+    });
     this.wss.on('error', (err) => console.error('[WS] Server error:', err));
     this.setup();
   }
 
+  /** Drops the fog-of-war memory kept for a server that no longer exists. */
+  public forgetServer(serverId: string): void {
+    this.fog.forget(serverId);
+    this.lastFogMode.delete(serverId);
+    this.snapshotCache.delete(`${serverId}|admin`);
+    this.snapshotCache.delete(`${serverId}|public`);
+  }
+
   private setup(): void {
-    this.wss.on('connection', (ws) => {
-      const client: ClientMeta = { ws, subscribedServerId: null, needsSnapshot: false, alive: true, admin: false };
+    this.wss.on('connection', (ws, req) => {
+      const ip = this.options.clientIp?.(req) ?? req.socket.remoteAddress ?? 'unknown';
+      const client: ClientMeta = { ws, subscribedServerId: null, needsSnapshot: false, alive: true, admin: false, ip };
       ws.on('pong', () => {
         client.alive = true;
       });
@@ -71,10 +92,20 @@ export class WsBroadcastHub {
       const summaries = this.state.getAllSummaries();
       this.send(ws, { type: 'servers', servers: this.summariesFor(client, summaries) });
 
-      // Auto-subscribe to the first online server if one exists
-      const firstOnline = summaries.find((s) => s.online) ?? summaries[0];
-      if (firstOnline) {
-        this.subscribeClient(client, firstOnline.serverId);
+      // Subscribe to the server the client asked for in the URL (a reconnect), else the first online one.
+      // Without this a reconnecting client briefly got another server's snapshot.
+      let wanted: string | null = null;
+      try {
+        wanted = new URL(req.url ?? '/ws', 'http://x').searchParams.get('serverId');
+      } catch {
+        wanted = null;
+      }
+      const first =
+        (wanted && wanted.length <= 64 && summaries.find((s) => s.serverId === wanted)) ||
+        summaries.find((s) => s.online) ||
+        summaries[0];
+      if (first) {
+        this.subscribeClient(client, first.serverId);
       }
 
       ws.on('message', (raw) => {
@@ -84,8 +115,10 @@ export class WsBroadcastHub {
             this.subscribeClient(client, msg.serverId);
           } else if (msg.type === 'ping') {
             this.send(ws, { type: 'pong', ts: Date.now() });
-          } else if (msg.type === 'auth' && typeof msg.token === 'string' && msg.token.length <= 512) {
-            const admin = Boolean(this.options.isAdminToken?.(msg.token));
+          } else if (msg.type === 'auth') {
+            // Every auth message gets exactly one reply, in order (the client matches replies to tokens)
+            const valid = typeof msg.token === 'string' && msg.token.length > 0 && msg.token.length <= 512;
+            const admin = valid && Boolean(this.options.isAdminToken?.(msg.token, client.ip));
             const changed = admin !== client.admin;
             client.admin = admin;
             this.send(ws, { type: 'auth', admin });
@@ -116,6 +149,9 @@ export class WsBroadcastHub {
           this.lastFogMode.set(s.serverId, mode);
         }
         const delta = this.state.flushDelta(s.serverId);
+        // Anything that changed is in this delta now: cached snapshots for the server are out of date
+        this.snapshotCache.delete(`${s.serverId}|admin`);
+        this.snapshotCache.delete(`${s.serverId}|public`);
         if (!delta) {
           this.recordReplay(s, mode, []);
           continue;
@@ -204,15 +240,23 @@ export class WsBroadcastHub {
 
   private subscribeClient(client: ClientMeta, serverId: string): void {
     client.subscribedServerId = serverId;
-    const snap = this.state.getSnapshot(serverId);
-    if (!snap) return;
-    const mode = this.fogModeFor(snap.summary);
-    let data: ServerSnapshot = { ...snap, summary: { ...snap.summary, fogOfWar: mode } };
-    if (!client.admin && mode !== 'off') {
-      const inputs = this.state.getFogInputs(serverId);
-      if (inputs) data = this.fog.filterSnapshot(snap, mode, inputs);
+    // Many viewers reconnecting at once (a server or network restart) share one built snapshot until
+    // the next delta, instead of each copying and fog-filtering every unit
+    const key = `${serverId}|${client.admin ? 'admin' : 'public'}`;
+    let json = this.snapshotCache.get(key);
+    if (json === undefined) {
+      const snap = this.state.getSnapshot(serverId);
+      if (!snap) return;
+      const mode = this.fogModeFor(snap.summary);
+      let data: ServerSnapshot = { ...snap, summary: { ...snap.summary, fogOfWar: mode } };
+      if (!client.admin && mode !== 'off') {
+        const inputs = this.state.getFogInputs(serverId);
+        if (inputs) data = this.fog.filterSnapshot(snap, mode, inputs);
+      }
+      json = JSON.stringify({ type: 'snapshot', data: { ...data, players: publicPlayers(data.players) ?? [] } });
+      this.snapshotCache.set(key, json);
     }
-    this.send(client.ws, { type: 'snapshot', data: { ...data, players: publicPlayers(data.players) ?? [] } });
+    if (client.ws.readyState === WebSocket.OPEN) client.ws.send(json);
   }
 
   /** Adds this tick to the replay history (the recorder keeps one frame per 2 s). */

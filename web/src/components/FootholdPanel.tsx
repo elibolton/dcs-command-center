@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { FootholdState, FootholdZone, PlayerInfo, UnitState } from '../types';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 
 export type FootholdTab = 'zones' | 'assets' | 'pilots' | 'watchdog';
 
@@ -41,6 +42,7 @@ export function FootholdPanel({
   onSelectUnit,
   onSetMyUnit,
 }: FootholdPanelProps) {
+  const dialogRef = useDialogFocus<HTMLElement>(onClose, open);
   const [tab, setTab] = useState<FootholdTab>('zones');
 
   if (!open) return null;
@@ -55,7 +57,7 @@ export function FootholdPanel({
   }
 
   return (
-    <aside className="pointer-events-auto absolute top-16 right-3 z-20 flex w-88 max-w-[calc(100vw-24px)] max-h-[calc(100vh-110px)] flex-col rounded-lg border border-slate-700/80 bg-slate-950/94 shadow-2xl backdrop-blur-md overflow-hidden">
+    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Foothold campaign"} className="pointer-events-auto absolute top-16 right-3 z-20 flex w-88 max-w-[calc(100vw-24px)] max-h-[calc(100vh-110px)] flex-col rounded-lg border border-slate-700/80 bg-slate-950/94 shadow-2xl backdrop-blur-md overflow-hidden">
       {/* Header */}
       <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
         <div className="flex items-center gap-2">
@@ -67,7 +69,7 @@ export function FootholdPanel({
         <button
           onClick={onClose}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          title="Close Foothold Command"
+          title="Close Foothold Command" aria-label="Close Foothold Command"
         >
           <X className="h-4 w-4" />
         </button>
@@ -129,7 +131,7 @@ export function FootholdPanel({
             <span>{label}</span>
             {count > 0 && (
               <span
-                className={`rounded-full px-1.5 text-[9px] font-mono ${
+                className={`rounded-full px-1.5 text-[11px] font-mono ${
                   id === 'watchdog' && count > 0
                     ? 'bg-amber-500/25 text-amber-300'
                     : 'bg-slate-800 text-slate-300'
@@ -164,23 +166,23 @@ export function FootholdPanel({
                   />
                   <span className="truncate text-xs font-semibold text-slate-100">{z.name}</span>
                   {z.needsCapture && (
-                    <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold text-amber-300">
+                    <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[11px] font-bold text-amber-300">
                       CAPTURE
                     </span>
                   )}
                   {!z.needsCapture && z.isFrontline && z.side === 'red' && (
-                    <span className="rounded bg-red-500/15 px-1 py-0.5 text-[9px] font-bold text-red-300">
+                    <span className="rounded bg-red-500/15 px-1 py-0.5 text-[11px] font-bold text-red-300">
                       FRONT
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 text-[10px] font-mono text-slate-400">
+                <div className="mt-0.5 text-[11px] font-mono text-slate-400">
                   L{z.level}/{z.maxLevel}
                   {z.defenders.total > 0 && ` · ${z.defenders.total} def`}
                   {z.defenders.sam > 0 && ` (${z.defenders.sam} SAM)`}
                 </div>
               </div>
-              <span className="shrink-0 text-[10px] text-slate-500">Brief →</span>
+              <span className="shrink-0 text-[11px] text-slate-500">Brief →</span>
             </button>
           ))}
 
@@ -188,7 +190,7 @@ export function FootholdPanel({
           <div className="p-2.5 space-y-3">
             {/* Active JTACs */}
             <div>
-              <div className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+              <div className="mb-1 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-emerald-400">
                 <Target className="h-3 w-3" /> Active JTAC Laser ({foothold.jtacs.length})
               </div>
               {foothold.jtacs.length === 0 ? (
@@ -202,7 +204,7 @@ export function FootholdPanel({
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-bold text-emerald-200 truncate">{j.name}</div>
-                      <div className="text-[10px] text-slate-300 truncate">
+                      <div className="text-[11px] text-slate-300 truncate">
                         Target: {j.targetName} {j.targetType ? `(${j.targetType})` : ''}
                       </div>
                     </div>
@@ -216,7 +218,7 @@ export function FootholdPanel({
 
             {/* Active CSAR Beacons */}
             <div>
-              <div className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-orange-400">
+              <div className="mb-1 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-orange-400">
                 <HeartPulse className="h-3 w-3" /> CSAR Beacons ({foothold.csars.length})
               </div>
               {foothold.csars.length === 0 ? (
@@ -230,9 +232,9 @@ export function FootholdPanel({
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-bold text-orange-200 truncate">{c.pilotName}</div>
-                      <div className="text-[10px] font-mono text-orange-300/90">{c.freq}</div>
+                      <div className="text-[11px] font-mono text-orange-300/90">{c.freq}</div>
                     </div>
-                    <span className="text-[10px] text-orange-300">{c.zoneName || 'Locate'}</span>
+                    <span className="text-[11px] text-orange-300">{c.zoneName || 'Locate'}</span>
                   </button>
                 ))
               )}
@@ -240,7 +242,7 @@ export function FootholdPanel({
 
             {/* Active Side Missions */}
             <div>
-              <div className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-amber-400">
+              <div className="mb-1 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-amber-400">
                 <Crosshair className="h-3 w-3" /> Active Missions ({foothold.sideMissions.length})
               </div>
               {foothold.sideMissions.length === 0 ? (
@@ -254,7 +256,7 @@ export function FootholdPanel({
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-amber-100 truncate">{m.title}</div>
-                      <div className="text-[10px] text-slate-400">{m.kind}</div>
+                      <div className="text-[11px] text-slate-400">{m.kind}</div>
                     </div>
                     {m.reward > 0 && (
                       <span className="shrink-0 font-mono text-[11px] font-bold text-amber-300">
@@ -268,7 +270,7 @@ export function FootholdPanel({
 
             {/* Tankers, AWACS, Carriers */}
             <div>
-              <div className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-sky-400">
+              <div className="mb-1 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-sky-400">
                 <Radio className="h-3 w-3" /> Support Assets ({foothold.supportAssets.length})
               </div>
               {foothold.supportAssets.map((a) => (
@@ -280,9 +282,9 @@ export function FootholdPanel({
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-100 truncate">
                       {a.name}{' '}
-                      <span className="text-[10px] uppercase text-sky-400">({a.role})</span>
+                      <span className="text-[11px] uppercase text-sky-400">({a.role})</span>
                     </div>
-                    <div className="text-[10px] font-mono text-slate-400">
+                    <div className="text-[11px] font-mono text-slate-400">
                       {[
                         a.tacan && `TCN ${a.tacan}`,
                         a.freq,
@@ -322,13 +324,13 @@ export function FootholdPanel({
                         <Users className="h-3 w-3 text-emerald-400 shrink-0" />
                         <span className="truncate text-xs font-bold text-slate-100">{p.name}</span>
                         {contrib?.rank && (
-                          <span className="flex items-center gap-0.5 rounded bg-slate-800 px-1 py-0.5 text-[9px] text-slate-300">
+                          <span className="flex items-center gap-0.5 rounded bg-slate-800 px-1 py-0.5 text-[11px] text-slate-300">
                             <Award className="h-2.5 w-2.5 text-amber-400" />
                             {contrib.rank}
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex items-center gap-2 text-[10px] font-mono text-slate-400">
+                      <div className="mt-0.5 flex items-center gap-2 text-[11px] font-mono text-slate-400">
                         <span>{u?.type || p.slot || 'Spectator'}</span>
                         {p.ping !== undefined && <span>{p.ping}ms</span>}
                         {contrib && contrib.credits > 0 && (
@@ -341,12 +343,12 @@ export function FootholdPanel({
                     {u && (
                       <button
                         onClick={() => onSetMyUnit(isMe ? null : u.id)}
-                        className={`shrink-0 flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-bold ${
+                        className={`shrink-0 flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-bold ${
                           isMe
                             ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
                             : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-sky-500'
                         }`}
-                        title="Pin to Cockpit Mode HUD"
+                        title="Pin to Cockpit Mode HUD" aria-label="Pin to Cockpit Mode HUD"
                       >
                         <Plane className="h-3 w-3" />
                         {isMe ? 'MY JET' : 'Cockpit'}

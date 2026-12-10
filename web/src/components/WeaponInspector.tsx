@@ -1,6 +1,7 @@
 import { Crosshair, Locate, Target, X } from 'lucide-react';
 import { LaserSpot, UnitState, WeaponState } from '../types';
 import { formatMgrs, haversineDistanceNm, metersToFeet, msToKnots, msToMachApprox } from '../lib/geo';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 
 interface WeaponInspectorProps {
   weapon: WeaponState;
@@ -34,6 +35,7 @@ export function WeaponInspector({
   onSelectUnit,
   onClose,
 }: WeaponInspectorProps) {
+  const dialogRef = useDialogFocus<HTMLElement>(onClose);
   const target = w.tgt ? units.get(w.tgt) : undefined;
   const launcherUnit = [...units.values()].find((u) => u.name === w.launcher || u.player === w.launcher);
   const kind = [
@@ -64,12 +66,12 @@ export function WeaponInspector({
         : 'bg-slate-600/30 text-slate-300 border-slate-500/40';
 
   return (
-    <aside className="pointer-events-auto absolute top-16 right-3 z-20 w-72 rounded-xl bg-slate-950/92 p-3.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Weapon details"} className="pointer-events-auto absolute top-16 right-3 z-20 w-72 rounded-xl bg-slate-950/92 p-3.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-2.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h2 className="truncate text-sm font-bold text-yellow-200">{w.type}</h2>
-            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase ${coalBadge}`}>
+            <span className={`rounded border px-1.5 py-0.5 text-[11px] font-bold uppercase ${coalBadge}`}>
               {w.coalition}
             </span>
           </div>
@@ -81,7 +83,7 @@ export function WeaponInspector({
         <button
           onClick={onClose}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          title="Close"
+          title="Close" aria-label="Close"
         >
           <X className="h-4 w-4" />
         </button>
@@ -90,19 +92,19 @@ export function WeaponInspector({
       {!ended && (
         <div className="mt-3 grid grid-cols-3 gap-2 text-center">
           <div className="rounded-lg bg-slate-900/70 p-2 ring-1 ring-slate-800">
-            <div className="text-[10px] uppercase text-slate-500">Alt MSL</div>
+            <div className="text-[11px] uppercase text-slate-500">Alt MSL</div>
             <div className="font-mono text-sm font-bold text-slate-100">{metersToFeet(w.alt).toLocaleString()}</div>
-            <div className="font-mono text-[10px] text-slate-400">ft</div>
+            <div className="font-mono text-[11px] text-slate-400">ft</div>
           </div>
           <div className="rounded-lg bg-slate-900/70 p-2 ring-1 ring-slate-800">
-            <div className="text-[10px] uppercase text-slate-500">Speed</div>
+            <div className="text-[11px] uppercase text-slate-500">Speed</div>
             <div className="font-mono text-sm font-bold text-slate-100">{msToKnots(totalSpd)}</div>
-            <div className="font-mono text-[10px] text-slate-400">M{msToMachApprox(totalSpd, w.alt)}</div>
+            <div className="font-mono text-[11px] text-slate-400">M{msToMachApprox(totalSpd, w.alt)}</div>
           </div>
           <div className="rounded-lg bg-slate-900/70 p-2 ring-1 ring-slate-800">
-            <div className="text-[10px] uppercase text-slate-500">{w.impact ? 'Impact' : 'Intercept'}</div>
+            <div className="text-[11px] uppercase text-slate-500">{w.impact ? 'Impact' : 'Intercept'}</div>
             <div className="font-mono text-sm font-bold text-slate-100">{secs !== null ? `${w.iapprox ? '~' : ''}${secs}s` : '—'}</div>
-            <div className="font-mono text-[10px] text-slate-400">{distNm !== null ? `${distNm.toFixed(1)} nm` : 'unknown'}</div>
+            <div className="font-mono text-[11px] text-slate-400">{distNm !== null ? `${distNm.toFixed(1)} nm` : 'unknown'}</div>
           </div>
         </div>
       )}

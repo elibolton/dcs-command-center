@@ -10,6 +10,7 @@ import {
   initialBearingDeg,
   metersToFeet,
 } from '../lib/geo';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 
 interface ZoneStrikeBriefProps {
   zone: FootholdZone | null;
@@ -26,6 +27,7 @@ export function ZoneStrikeBrief({
   onSelectUnit,
   onClose,
 }: ZoneStrikeBriefProps) {
+  const dialogRef = useDialogFocus<HTMLElement>(onClose, Boolean(zone));
   const [copied, setCopied] = useState(false);
 
   if (!zone) return null;
@@ -68,16 +70,16 @@ export function ZoneStrikeBrief({
         : 'bg-amber-500/25 text-amber-200 border-amber-400/60';
 
   return (
-    <aside className="pointer-events-auto absolute top-16 right-3 z-20 w-80 max-h-[calc(100vh-120px)] overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/92 p-3.5 shadow-2xl backdrop-blur-md">
+    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Zone strike brief"} className="pointer-events-auto absolute top-16 right-3 z-20 w-80 max-h-[calc(100vh-120px)] overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/92 p-3.5 shadow-2xl backdrop-blur-md">
       <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-800">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <h2 className="truncate text-sm font-bold text-slate-100">{zone.name}</h2>
-            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase ${sideBadge}`}>
+            <span className={`rounded border px-1.5 py-0.5 text-[11px] font-bold uppercase ${sideBadge}`}>
               {zone.side === 'neutral' ? 'NEUTRAL' : zone.side}
             </span>
             {zone.isFrontline && (
-              <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-300">
+              <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-bold uppercase text-amber-300">
                 FRONTLINE
               </span>
             )}
@@ -89,7 +91,7 @@ export function ZoneStrikeBrief({
         <button
           onClick={onClose}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          title="Close Strike Brief"
+          title="Close Strike Brief" aria-label="Close Strike Brief"
         >
           <X className="h-4 w-4" />
         </button>
@@ -112,18 +114,18 @@ export function ZoneStrikeBrief({
       {/* Zone Status Grid */}
       <div className="mt-3 grid grid-cols-3 gap-2 text-center">
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-          <div className="text-[10px] uppercase text-slate-500">UPGRADE</div>
+          <div className="text-[11px] uppercase text-slate-500">UPGRADE</div>
           <div className="font-mono text-sm font-bold text-slate-100">
             L{zone.level}/{zone.maxLevel}
           </div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-          <div className="text-[10px] uppercase text-slate-500">ELEV</div>
+          <div className="text-[11px] uppercase text-slate-500">ELEV</div>
           <div className="font-mono text-sm font-bold text-slate-100">{elevFt.toLocaleString()}</div>
-          <div className="text-[9px] font-mono text-slate-400">ft MSL</div>
+          <div className="text-[11px] font-mono text-slate-400">ft MSL</div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-          <div className="text-[10px] uppercase text-slate-500">CRITICAL</div>
+          <div className="text-[11px] uppercase text-slate-500">CRITICAL</div>
           <div
             className={`font-mono text-sm font-bold ${
               zone.criticalTotal > 0 && zone.criticalAlive < zone.criticalTotal
@@ -139,12 +141,12 @@ export function ZoneStrikeBrief({
       {/* Pilot UFC / CDU Target Coordinates */}
       <div className="mt-3 rounded border border-slate-800 bg-slate-900/65 p-2.5">
         <div className="mb-1.5 flex items-center justify-between">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
             UFC / CDU Coordinates
           </span>
           <button
             onClick={copyCoords}
-            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 hover:border-sky-500"
+            className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[11px] font-semibold text-slate-200 hover:border-sky-500"
           >
             {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
             {copied ? 'Copied' : 'Copy'}
@@ -175,26 +177,26 @@ export function ZoneStrikeBrief({
       {/* Defender Breakdown */}
       <div className="mt-3">
         <div className="mb-1.5 flex items-center justify-between">
-          <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+          <span className="flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
             <ShieldAlert className="h-3.5 w-3.5 text-red-400" />
             Garrison Defenders ({zone.defenders.total})
           </span>
         </div>
         <div className="grid grid-cols-4 gap-1.5 text-center font-mono text-[11px]">
           <div className="rounded border border-slate-800 bg-slate-900/60 py-1">
-            <div className="text-[9px] text-red-400">SAM</div>
+            <div className="text-[11px] text-red-400">SAM</div>
             <div className="font-bold text-slate-100">{zone.defenders.sam}</div>
           </div>
           <div className="rounded border border-slate-800 bg-slate-900/60 py-1">
-            <div className="text-[9px] text-amber-400">ARMOR</div>
+            <div className="text-[11px] text-amber-400">ARMOR</div>
             <div className="font-bold text-slate-100">{zone.defenders.armor}</div>
           </div>
           <div className="rounded border border-slate-800 bg-slate-900/60 py-1">
-            <div className="text-[9px] text-slate-400">INF</div>
+            <div className="text-[11px] text-slate-400">INF</div>
             <div className="font-bold text-slate-100">{zone.defenders.infantry}</div>
           </div>
           <div className="rounded border border-slate-800 bg-slate-900/60 py-1">
-            <div className="text-[9px] text-sky-400">HELI</div>
+            <div className="text-[11px] text-sky-400">HELI</div>
             <div className="font-bold text-slate-100">{zone.defenders.air}</div>
           </div>
         </div>
@@ -209,9 +211,9 @@ export function ZoneStrikeBrief({
               >
                 <div className="min-w-0">
                   <div className="truncate font-semibold text-slate-200">{u.name}</div>
-                  <div className="truncate text-[10px] text-slate-500">{u.type}</div>
+                  <div className="truncate text-[11px] text-slate-500">{u.type}</div>
                 </div>
-                <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                <span className="shrink-0 font-mono text-[11px] text-slate-400">
                   {Math.round(u.life * 100)}%
                 </span>
               </button>

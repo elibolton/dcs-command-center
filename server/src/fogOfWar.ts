@@ -1,16 +1,5 @@
-import {
-  Coalition,
-  MapMark,
-  MissionEvent,
-  Detection,
-  MapDrawing,
-  ServerDelta,
-  ServerSnapshot,
-  ServerSummary,
-  TrailPoint,
-  UnitState,
-  WeaponState,
-} from './types.js';
+import { Coalition, Detection, FootholdState, MapDrawing, MapMark, MissionEvent, ServerDelta, ServerSnapshot, ServerSummary, TrailPoint, UnitState, WeaponState } from './types.js';
+import { AWACS_PATTERN } from './unitClasses.js';
 
 /**
  * Fog of war for the public map feed.
@@ -73,7 +62,6 @@ export const FOG_MEMORY_MS = {
   air: 20_000,
 };
 
-const AWACS_PATTERN = /E-3A|E-2C|E-2D|A-50|KJ-2000|AWACS/i;
 /** Planes/helis moving slower than this are treated as parked: no radar, only eyes. */
 const AIRBORNE_MS = 30;
 
@@ -339,6 +327,7 @@ export class FogOfWar {
       drawings: snap.drawings && filterDrawings(snap.drawings, hidden),
       detections: snap.detections?.filter((d) => d.side !== hidden && this.isLive(serverId, d.tgt)),
       marks: filterMarks(snap.marks, hidden),
+      foothold: snap.foothold && filterFoothold(snap.foothold, hidden, (id) => this.isLive(serverId, id)),
       events: snap.events.map((e) => stripEventPosition(e, hidden)),
       trails,
     };
@@ -364,6 +353,7 @@ export class FogOfWar {
       drawings: delta.drawings && filterDrawings(delta.drawings, hidden),
       detections: delta.detections?.filter((d) => d.side !== hidden && this.isLive(serverId, d.tgt)),
       marks: delta.marks ? filterMarks(delta.marks, hidden) : undefined,
+      foothold: delta.foothold && filterFoothold(delta.foothold, hidden, (id) => this.isLive(serverId, id)),
       newEvents: delta.newEvents.map((e) => stripEventPosition(e, hidden)),
       trailAppends,
     };
@@ -387,6 +377,30 @@ export function filterWeapons(weapons: WeaponState[], units: UnitState[], hidden
 export function filterDrawings(drawings: MapDrawing[], hidden: Coalition): MapDrawing[] {
   const hiddenLayer = hidden === 'red' ? 'red' : 'blue';
   return drawings.filter((d) => d.kind !== 'zone' && d.layer.toLowerCase() !== hiddenLayer);
+}
+
+const NO_DEFENDERS = { total: 0, sam: 0, armor: 0, infantry: 0, air: 0, unitIds: [] as string[] };
+
+/**
+ * Foothold campaign data without the hidden side's secrets: what defends its zones, where its tankers,
+ * AWACS and carriers are, its crates, and alerts that would place its units. Zone ownership and level stay:
+ * Foothold shows those to both sides on the F10 map.
+ */
+export function filterFoothold(f: FootholdState, hidden: Coalition, isLive: (unitId: string) => boolean): FootholdState {
+  const hiddenZones = new Set(f.zones.filter((z) => z.side === hidden).map((z) => z.name));
+  return {
+    ...f,
+    zones: f.zones.map((z) =>
+      z.side === hidden
+        ? { ...z, defenders: { ...NO_DEFENDERS, unitIds: [] } }
+        : { ...z, defenders: { ...z.defenders, unitIds: z.defenders.unitIds.filter(isLive) } }
+    ),
+    supportAssets: f.supportAssets.filter((a) => a.coalition !== hidden),
+    ctldCrates: f.ctldCrates.filter((c) => c.coalition !== hidden),
+    alerts: f.alerts.filter(
+      (a) => !(a.zoneName && hiddenZones.has(a.zoneName)) && !(a.unitId && !isLive(a.unitId))
+    ),
+  };
 }
 
 /** The hidden side's own F10 marks are its private planning. */

@@ -875,7 +875,7 @@ export class MockDcsSimulator {
       if (srv.foothold) this.pushFoothold(srv);
       this.state.ingestPacket(
         {
-          v: 1,
+          v: 2,
           serverId: srv.serverId,
           type: 'events',
           seq: ++srv.seq,
@@ -932,7 +932,7 @@ export class MockDcsSimulator {
         if (distDeg < 0.012) {
           this.state.ingestPacket(
             {
-              v: 1,
+              v: 2,
               serverId: srv.serverId,
               type: 'events',
               seq: ++srv.seq,
@@ -996,7 +996,7 @@ export class MockDcsSimulator {
           });
           this.state.ingestPacket(
             {
-              v: 1,
+              v: 2,
               serverId: srv.serverId,
               type: 'events',
               seq: ++srv.seq,
@@ -1088,7 +1088,7 @@ export class MockDcsSimulator {
         items.push({ side: sensor.coalition, tgt: t.id, m: isAwacs ? 'rd' : 'r', by: sensor.group || sensor.name });
       }
     }
-    this.state.ingestPacket({ v: 1, serverId: srv.serverId, type: 'detections', seq: ++srv.seq, items }, true);
+    this.state.ingestPacket({ v: 2, serverId: srv.serverId, type: 'detections', seq: ++srv.seq, items }, true);
   }
 
   /** A few editor drawings and trigger zones, and a wind grid that veers and strengthens with height. */
@@ -1114,7 +1114,7 @@ export class MockDcsSimulator {
       d('d4', 'Common', 'text', [[cLon, la0 - 0.1]], { color: '0xffffffff', text: 'Tanker track ARCO', size: 14 }),
       d('z1', 'Trigger zones', 'zone', ring(la0, lo0, 0.12), { color: '0xff8800ff', style: 'dash', width: 1, text: 'SPAWN-RED-1', size: 10 }),
     ];
-    this.state.ingestPacket({ v: 1, serverId: srv.serverId, type: 'drawings', seq: ++srv.seq, items }, true);
+    this.state.ingestPacket({ v: 2, serverId: srv.serverId, type: 'drawings', seq: ++srv.seq, items }, true);
 
     const grid: Array<[number, number, number, number, number]> = [];
     for (let i = 0; i < 7; i++) {
@@ -1133,7 +1133,7 @@ export class MockDcsSimulator {
       cloudBaseFt: 4500, cloudTopFt: 7200, cloudPreset: 'Preset7', cloudDensity: 6, precip: 0,
       fog: false, fogVisM: 0, fogTopFt: 0, visibilityM: 80000, dust: false, turbulence: 0,
     };
-    this.state.ingestPacket({ v: 1, serverId: srv.serverId, type: 'weather_grid', seq: ++srv.seq, items: [weatherGrid] }, true);
+    this.state.ingestPacket({ v: 2, serverId: srv.serverId, type: 'weather_grid', seq: ++srv.seq, items: [weatherGrid] }, true);
   }
 
   private pushMeta(srv: SimServer): void {
@@ -1150,7 +1150,7 @@ export class MockDcsSimulator {
 
     this.state.ingestPacket(
       {
-        v: 1,
+        v: 2,
         serverId: srv.serverId,
         serverName: srv.serverName,
         missionName: srv.missionName,
@@ -1171,11 +1171,11 @@ export class MockDcsSimulator {
 
   private pushStatic(srv: SimServer): void {
     this.state.ingestPacket(
-      { v: 1, serverId: srv.serverId, type: 'airbases', seq: ++srv.seq, items: srv.airbases },
+      { v: 2, serverId: srv.serverId, type: 'airbases', seq: ++srv.seq, items: srv.airbases },
       true
     );
     this.state.ingestPacket(
-      { v: 1, serverId: srv.serverId, type: 'marks', seq: ++srv.seq, items: srv.marks },
+      { v: 2, serverId: srv.serverId, type: 'marks', seq: ++srv.seq, items: srv.marks },
       true
     );
   }
@@ -1185,7 +1185,7 @@ export class MockDcsSimulator {
     if (!fh) return;
     this.state.ingestPacket(
       {
-        v: 1,
+        v: 2,
         serverId: srv.serverId,
         type: 'foothold_meta',
         seq: ++srv.seq,
@@ -1203,7 +1203,7 @@ export class MockDcsSimulator {
     );
     this.state.ingestPacket(
       {
-        v: 1,
+        v: 2,
         serverId: srv.serverId,
         type: 'foothold_zones',
         seq: ++srv.seq,
@@ -1219,7 +1219,7 @@ export class MockDcsSimulator {
     );
     this.state.ingestPacket(
       {
-        v: 1,
+        v: 2,
         serverId: srv.serverId,
         type: 'units',
         scope,
@@ -1279,7 +1279,7 @@ export class MockDcsSimulator {
     const l = this.mockLaser(srv);
     this.state.ingestPacket(
       {
-        v: 1,
+        v: 2,
         serverId: srv.serverId,
         type: 'lasers',
         seq: ++srv.seq,
@@ -1294,7 +1294,7 @@ export class MockDcsSimulator {
   private pushWeapons(srv: SimServer): void {
     this.state.ingestPacket(
       {
-        v: 1,
+        v: 2,
         serverId: srv.serverId,
         type: 'weapons',
         seq: ++srv.seq,

@@ -27,7 +27,7 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
       <button
         onClick={replay.open}
         className="pointer-events-auto absolute bottom-12 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg ring-1 ring-slate-700 backdrop-blur-md hover:ring-sky-500/60"
-        title="Replay the last hour"
+        title="Replay the last hour" aria-label="Replay the last hour"
       >
         <History className="h-3.5 w-3.5 text-sky-300" />
         Replay
@@ -45,13 +45,13 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
   return (
     <div className="pointer-events-auto absolute bottom-12 left-1/2 z-30 w-[min(720px,calc(100%-24px))] -translate-x-1/2 rounded-xl bg-slate-950/92 px-3 py-2 shadow-2xl ring-1 ring-sky-500/40 backdrop-blur-md">
       <div className="flex items-center gap-2 text-xs text-slate-300">
-        <span className="flex items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-sky-200">
+        <span className="flex items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-sky-200">
           <History className="h-3 w-3" /> Replay
         </span>
         <button
           onClick={() => replay.seek(replay.t - 30_000)}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-          title="Back 30 s"
+          title="Back 30 s" aria-label="Back 30 s"
         >
           <SkipBack className="h-3.5 w-3.5" />
         </button>
@@ -59,14 +59,14 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
           onClick={() => replay.setPlaying(!replay.playing)}
           disabled={start === null}
           className="rounded-full bg-sky-500/25 p-1.5 text-sky-100 hover:bg-sky-500/40 disabled:opacity-40"
-          title={replay.playing ? 'Pause' : 'Play'}
+          title={replay.playing ? 'Pause' : 'Play'} aria-label={replay.playing ? 'Pause' : 'Play'}
         >
           {replay.playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
         </button>
         <button
           onClick={() => replay.seek(replay.t + 30_000)}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-          title="Forward 30 s"
+          title="Forward 30 s" aria-label="Forward 30 s"
         >
           <SkipForward className="h-3.5 w-3.5" />
         </button>
@@ -88,11 +88,11 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
         <button
           onClick={replay.close}
           className="flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-500/25"
-          title="Back to the live map"
+          title="Back to the live map" aria-label="Back to the live map"
         >
           <Radio className="h-3 w-3" /> Live
         </button>
-        <button onClick={replay.close} className="rounded p-1 text-slate-500 hover:text-slate-200" title="Close replay">
+        <button onClick={replay.close} className="rounded p-1 text-slate-500 hover:text-slate-200" title="Close replay" aria-label="Close replay">
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
@@ -123,7 +123,7 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
         />
         <div className="pointer-events-none absolute bottom-0 left-0 h-1 rounded bg-sky-400/30" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
       </div>
-      <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
+      <div className="mt-0.5 flex justify-between text-[11px] text-slate-500">
         <span>{start !== null ? clock(start) : ''}</span>
         <span>
           {replay.loading && 'Loading…'}

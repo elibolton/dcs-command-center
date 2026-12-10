@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  filterFoothold,
   detectUnits,
   filterDrawings,
   filterMarks,
@@ -298,5 +299,37 @@ describe('filterDrawings', () => {
   it("hides the hidden side's layer and all trigger zones", () => {
     const out = filterDrawings([d('Blue'), d('Red'), d('Common'), d('Trigger zones', 'zone')], 'red');
     expect(out.map((x) => x.layer)).toEqual(['Blue', 'Common']);
+  });
+});
+
+describe('filterFoothold', () => {
+  const def = (ids: string[]) => ({ total: ids.length, sam: 1, armor: 1, infantry: 0, air: 0, unitIds: ids });
+  const zone = (name: string, side: 'red' | 'blue', ids: string[]) =>
+    ({ name, side, lat: 0, lon: 0, altM: 0, radiusM: 1, level: 2, maxLevel: 3, active: true, criticalAlive: 1, criticalTotal: 1, isFrontline: true, needsCapture: false, needsRepair: false, defenders: def(ids) });
+  const f = {
+    active: true, blueCredits: 1, redCredits: 1, blueZones: 1, redZones: 1, neutralZones: 0, totalZones: 2,
+    zones: [zone('Kutaisi', 'blue', ['b1']), zone('Sochi', 'red', ['r1', 'r2'])],
+    connections: [], playerContributions: {}, jtacs: [], csars: [], sideMissions: [],
+    ctldCrates: [{ id: 'c1', name: 'SA-11', coalition: 'red' as const, lat: 1, lon: 1 }, { id: 'c2', name: 'FOB', coalition: 'blue' as const, lat: 1, lon: 1 }],
+    supportAssets: [
+      { unitId: 'r9', name: 'Ilyushin', role: 'tanker' as const, type: 'IL-78M', coalition: 'red' as const, altFt: 20000, lat: 1, lon: 1 },
+      { unitId: 'b9', name: 'Texaco', role: 'tanker' as const, type: 'KC-135', coalition: 'blue' as const, altFt: 20000, lat: 1, lon: 1 },
+    ],
+    alerts: [
+      { id: 'a1', severity: 'warn' as const, kind: 'lone_defender' as const, title: '', detail: '', zoneName: 'Sochi' },
+      { id: 'a2', severity: 'warn' as const, kind: 'stalled_convoy' as const, title: '', detail: '', unitId: 'r5', lat: 1, lon: 1 },
+      { id: 'a3', severity: 'info' as const, kind: 'critical_damaged' as const, title: '', detail: '', zoneName: 'Kutaisi' },
+    ],
+  };
+
+  it("hides the hidden side's defenders, support aircraft, crates and alerts", () => {
+    const out = filterFoothold(f, 'red', (id) => id.startsWith('b'));
+    const sochi = out.zones.find((z) => z.name === 'Sochi')!;
+    expect(sochi.defenders).toEqual({ total: 0, sam: 0, armor: 0, infantry: 0, air: 0, unitIds: [] });
+    expect(sochi.level).toBe(2); // ownership and level stay: Foothold shows them to everyone
+    expect(out.zones.find((z) => z.name === 'Kutaisi')!.defenders.unitIds).toEqual(['b1']);
+    expect(out.supportAssets.map((a) => a.unitId)).toEqual(['b9']);
+    expect(out.ctldCrates.map((c) => c.id)).toEqual(['c2']);
+    expect(out.alerts.map((a) => a.id)).toEqual(['a3']);
   });
 });

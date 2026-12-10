@@ -14,7 +14,8 @@
 local lfs = require("lfs")
 
 local LOG_PREFIX = "[DCSMovingMap] "
-local PROTOCOL_VERSION = 1
+-- 2: drawings, wind grid, detections, lasers, frame guards
+local PROTOCOL_VERSION = 2
 
 -- Default configuration (overridden by dcs-moving-map-config.lua)
 local cfg = {
@@ -41,6 +42,10 @@ local cfg = {
 
 local function logInfo(msg)
     net.log(LOG_PREFIX .. tostring(msg))
+end
+
+local function logError(msg)
+    net.log(LOG_PREFIX .. "[ERROR] " .. tostring(msg))
 end
 
 local function logDebug(msg)
@@ -187,6 +192,12 @@ local function sendRawBatchLines(msgType, rawLines, extraFields)
     end
 
     for idx, itemsJson in ipairs(chunks) do
+        -- A part too big for one datagram would be lost and the whole batch with it: send it empty
+        -- instead (the batch still completes, minus that part) and say so in dcs.log
+        if #itemsJson > 64000 then
+            logError("Dropping oversized " .. tostring(msgType) .. " batch part " .. idx .. "/" .. total .. " (" .. #itemsJson .. " bytes); lower batchSize")
+            itemsJson = "[]"
+        end
         local payload = string.format(
             '{"v":%d,"serverId":%s%s,"type":%s,"seq":%d,"batchId":%d,"batchIndex":%d,"batchTotal":%d%s,"items":%s}',
             PROTOCOL_VERSION,
@@ -1282,6 +1293,8 @@ if not _G.__DCSMovingMap then
                             local all = ctrl:getDetectedTargets()
                             if type(all) ~= "table" or #all == 0 then return end
                             local gName = grp:getName() or ""
+                            -- getDetectedTargets() without a filter doesn't say HOW a target is seen, so
+                            -- ask once per sensor type, but only for groups that see anything at all
                             for _, m in ipairs(DETECT_METHODS) do
                                 local list = ctrl:getDetectedTargets(m[2])
                                 if type(list) == "table" then
@@ -2371,9 +2384,32 @@ function callbacks.onPlayerDisconnect(id)
     end
 end
 
+local lastFrameErrorAt = -1000
+local frameBody
+
 function callbacks.onSimulationFrame()
+    -- Nothing in here may ever break the server's frame: log (at most every 30 s) and carry on
+    local ok, err = pcall(frameBody)
+    if not ok then
+        local t = DCS.getRealTime()
+        if t - lastFrameErrorAt > 30 then
+            lastFrameErrorAt = t
+            logError("onSimulationFrame: " .. tostring(err))
+        end
+    end
+end
+
+frameBody = function()
     if not DCS.isServer() then return end
-    pollIncomingCommands()
+    -- Its own guard: a bad command packet must not stop the telemetry below on every frame
+    local okCmd, errCmd = pcall(pollIncomingCommands)
+    if not okCmd then
+        local t = DCS.getRealTime()
+        if t - lastFrameErrorAt > 30 then
+            lastFrameErrorAt = t
+            logError("pollIncomingCommands: " .. tostring(errCmd))
+        end
+    end
 
     local now = DCS.getRealTime()
     local isPaused = (DCS.getPause() == true)
@@ -2429,7 +2465,12 @@ function callbacks.onSimulationFrame()
         pushCategory("lasers", "(_G.__DCSMovingMap.getLasers and _G.__DCSMovingMap.getLasers() or '[]')")
     end
 
+    -- The heavier scans (ground units, detections, drawings, Foothold) never share a frame: one that is
+    -- due waits a frame or two rather than stacking onto another and causing a hitch
+    local heavyDone = false
+
     if now - lastGround >= cfg.groundInterval then
+        heavyDone = true
         lastGround = now
         pushCategory("units", "_G.__DCSMovingMap.getGroundUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "ground" })
     end
@@ -2440,19 +2481,21 @@ function callbacks.onSimulationFrame()
         pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
     end
 
-    if now - lastDetect >= cfg.detectInterval then
+    if not heavyDone and now - lastDetect >= cfg.detectInterval then
+        heavyDone = true
         lastDetect = now
         pushCategory("detections", "(_G.__DCSMovingMap.getDetections and _G.__DCSMovingMap.getDetections(40) or '[]')")
     end
 
     -- Drawings, trigger zones and the wind grid change rarely: once a minute (and right after a mission load)
-    if now - lastDrawing >= cfg.drawingInterval then
+    if not heavyDone and now - lastDrawing >= cfg.drawingInterval then
+        heavyDone = true
         lastDrawing = now
         pushCategory("drawings", "(_G.__DCSMovingMap.getDrawings and _G.__DCSMovingMap.getDrawings(20) or '[]')")
         pushCategory("weather_grid", "(_G.__DCSMovingMap.getWindGrid and _G.__DCSMovingMap.getWindGrid() or '[]')")
     end
 
-    if now - lastFoothold >= cfg.footholdInterval then
+    if not heavyDone and now - lastFoothold >= cfg.footholdInterval then
         lastFoothold = now
         pushFoothold()
     end

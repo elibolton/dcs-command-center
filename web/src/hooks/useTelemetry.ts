@@ -6,6 +6,7 @@ import {
   MapMark,
   MissionEvent,
   PlayerInfo,
+  ServerDelta,
   ServerSnapshot,
   ServerSummary,
   TrailPoint,
@@ -43,6 +44,8 @@ export interface TelemetryWorld {
   trails: Map<string, TrailPoint[]>;
   foothold?: FootholdState;
   revision: number;
+  /** Changes only when a unit at rest (parked, ground, ship, fog-stale) is added, changed or removed */
+  staticRevision: number;
   /** Signed in as admin: this viewer gets the full picture even with fog of war on */
   isAdmin: boolean;
   subscribe: (serverId: string) => void;
@@ -57,6 +60,46 @@ export function notifyAdminAuthChanged(): void {
 
 const MAX_TRAIL_POINTS = 75;
 const MAX_EVENTS = 150;
+
+/**
+ * Merges a delta's units and trail points into the client's maps (in place). `clockOffset` turns server
+ * times into this browser's clock. Returns whether any unit at rest was added, changed or removed.
+ */
+export function applyUnitDelta(
+  units: Map<string, UnitState>,
+  trails: Map<string, TrailPoint[]>,
+  d: Pick<ServerDelta, 'unitsUpserted' | 'unitsRemoved' | 'trailAppends'>,
+  clockOffset: number,
+  maxTrailPoints = MAX_TRAIL_POINTS
+): boolean {
+  let restChanged = false;
+  for (const u of d.unitsUpserted) {
+    const prev = units.get(u.id);
+    if (isAtRest(u) || (prev && isAtRest(prev))) restChanged = true;
+    units.set(u.id, { ...u, updatedAt: u.updatedAt + clockOffset });
+  }
+  for (const id of d.unitsRemoved) {
+    const prev = units.get(id);
+    if (prev && isAtRest(prev)) restChanged = true;
+    units.delete(id);
+    trails.delete(id);
+  }
+  for (const [id, pt] of Object.entries(d.trailAppends)) {
+    let list = trails.get(id);
+    if (!list) {
+      list = [];
+      trails.set(id, list);
+    }
+    list.push(pt);
+    if (list.length > maxTrailPoints) list.shift();
+  }
+  return restChanged;
+}
+
+/** Drawn from the map's units-at-rest layer: matches TacticalMap's idea of a moving unit */
+export function isAtRest(u: Pick<UnitState, 'cat' | 'spd' | 'fogStale'>): boolean {
+  return Boolean(u.fogStale) || (u.cat !== 'plane' && u.cat !== 'heli' && u.spd <= 2);
+}
 
 export function useTelemetry(): TelemetryWorld {
   const [connected, setConnected] = useState(false);
@@ -80,6 +123,10 @@ export function useTelemetry(): TelemetryWorld {
   const [events, setEvents] = useState<MissionEvent[]>([]);
   const [foothold, setFoothold] = useState<FootholdState | undefined>();
   const [revision, setRevision] = useState(0);
+  const [staticRevision, setStaticRevision] = useState(0);
+  /** The admin token last sent over the socket (so a rejection only clears that one) */
+  /** Tokens sent in auth messages on this socket, oldest first: the server answers each, in order */
+  const sentTokensRef = useRef<string[]>([]);
   const [isAdmin, setIsAdmin] = useState(false);
 
   const unitsRef = useRef<Map<string, UnitState>>(new Map());
@@ -106,6 +153,7 @@ export function useTelemetry(): TelemetryWorld {
       unitsRef.current = new Map();
       trailsRef.current = new Map();
       setRevision((r) => r + 1);
+      setStaticRevision((r) => r + 1);
     }
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'subscribe', serverId }));
@@ -150,19 +198,26 @@ export function useTelemetry(): TelemetryWorld {
       }
       trailsRef.current = tMap;
       setRevision((r) => r + 1);
+      setStaticRevision((r) => r + 1);
     };
 
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws`;
+      // On a reconnect, ask for the server we were on so the first snapshot is that one
+      const want = activeServerRef.current ? `?serverId=${encodeURIComponent(activeServerRef.current)}` : '';
+      const wsUrl = `${proto}//${window.location.host}/ws${want}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
         setConnected(true);
         const token = localStorage.getItem('dcs_admin_token');
-        if (token) ws.send(JSON.stringify({ type: 'auth', token }));
+        sentTokensRef.current = [];
+        if (token) {
+          sentTokensRef.current.push(token);
+          ws.send(JSON.stringify({ type: 'auth', token }));
+        }
         if (activeServerRef.current) {
           ws.send(JSON.stringify({ type: 'subscribe', serverId: activeServerRef.current }));
         }
@@ -173,6 +228,12 @@ export function useTelemetry(): TelemetryWorld {
           const msg = JSON.parse(evt.data) as WsServerMessage;
           if (msg.type === 'auth') {
             setIsAdmin(msg.admin);
+            // An expired or revoked session: stop sending it (each try counts as a failed sign-in)
+            // ...but only the token this reply is about: a fresh sign-in may have stored a new one meanwhile
+            const answered = sentTokensRef.current.shift();
+            if (!msg.admin && answered && localStorage.getItem('dcs_admin_token') === answered) {
+              localStorage.removeItem('dcs_admin_token');
+            }
           } else if (msg.type === 'servers') {
             setServers(msg.servers);
           } else if (msg.type === 'snapshot') {
@@ -200,25 +261,7 @@ export function useTelemetry(): TelemetryWorld {
             if (d.marks) setMarks(d.marks);
             if (d.foothold) setFoothold(d.foothold);
 
-            const uMap = unitsRef.current;
-            for (const u of d.unitsUpserted) {
-              uMap.set(u.id, { ...u, updatedAt: u.updatedAt + off });
-            }
-            for (const id of d.unitsRemoved) {
-              uMap.delete(id);
-              trailsRef.current.delete(id);
-            }
-
-            const tMap = trailsRef.current;
-            for (const [id, pt] of Object.entries(d.trailAppends)) {
-              let list = tMap.get(id);
-              if (!list) {
-                list = [];
-                tMap.set(id, list);
-              }
-              list.push(pt);
-              if (list.length > MAX_TRAIL_POINTS) list.shift();
-            }
+            if (applyUnitDelta(unitsRef.current, trailsRef.current, d, off)) setStaticRevision((r) => r + 1);
 
             if (d.newEvents.length > 0) {
               setEvents((prev) => {
@@ -251,7 +294,9 @@ export function useTelemetry(): TelemetryWorld {
     const reauth = () => {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'auth', token: localStorage.getItem('dcs_admin_token') ?? '' }));
+        const token = localStorage.getItem('dcs_admin_token') ?? '';
+        sentTokensRef.current.push(token);
+        ws.send(JSON.stringify({ type: 'auth', token }));
       }
     };
     const onStorage = (e: StorageEvent) => {
@@ -289,6 +334,7 @@ export function useTelemetry(): TelemetryWorld {
     trails: trailsRef.current,
     foothold,
     revision,
+    staticRevision,
     isAdmin,
     subscribe,
   };

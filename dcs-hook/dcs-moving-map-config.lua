@@ -38,6 +38,8 @@ return {
     staticInterval   = 10.0,  -- Airbase coalition ownership & F10 user marks
     footholdInterval = 4.0,   -- Leka's Foothold zones, credits, JTAC/CSAR/CTLD/radios
     eventInterval    = 0.5,   -- Combat / takeoff / landing / kill event drain
+    detectInterval   = 5.0,   -- What each side's radars, eyes and datalinks detect
+    drawingInterval  = 60.0,  -- Mission editor drawings, trigger zones and the wind grid
 
     -- Max units per UDP datagram (keeps packets well under MTU/datagram limits)
     batchSize = 20,

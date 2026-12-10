@@ -11,12 +11,8 @@ import {
   PilotRecord,
   WatchlistRecord,
 } from './types.js';
+import { AIR_PATTERN, SAM_PATTERN, SHIP_PATTERN } from './unitClasses.js';
 
-const SAM_PATTERN =
-  /S-300|40B6|5P85|Patriot|S-200|SNR_75|S_75|SA-11|Buk|9A310|Hawk|NASAMS|Kub|1S91|2P25|S-125|Tor|9A331|Osa|9A33|2S6|Tunguska|Roland|Rapier|Strela|Gepard|Shilka|ZSU-23/i;
-const AIR_PATTERN =
-  /F-16|F-15|F-14|FA-18|A-10|AV8|JF-17|M-2000|MiG-|Su-|Tu-|B-52|E-3|E-2|KC-|C-130|AH-64|UH-|CH-47|Mi-8|Mi-24|Ka-50|SA342|F-4|F-5|Mirage|Tornado|Typhoon|AJS37/i;
-const SHIP_PATTERN = /CVN|Arleigh|Ticonderoga|Krivak|Neustrashimy|MOSCOW|PIOTR|Stennis|Tarawa|Frigate|Cruiser|Destroyer/i;
 
 export type LeaderboardMetric =
   | 'total_kills'
@@ -334,14 +330,18 @@ export class CommandDatabase {
     return rows.map((r) => this.mapPilotRow(r));
   }
 
-  public findPilot(query: string): PilotRecord | null {
+  /**
+   * Pilot lookup by callsign. `allowUcid` also matches a UCID exactly: only for admins (Discord admin
+   * commands), since on a public route it would confirm whether a UCID belongs to a known pilot.
+   */
+  public findPilot(query: string, allowUcid = false): PilotRecord | null {
     const q = query.trim();
     if (!q) return null;
     const row = this.db
       .prepare(
-        `SELECT * FROM players WHERE lower(last_name) = lower(?) OR ucid = ? OR lower(last_name) LIKE lower(?) ORDER BY last_seen DESC LIMIT 1`
+        `SELECT * FROM players WHERE lower(last_name) = lower(?) OR (? AND ucid = ?) OR lower(last_name) LIKE lower(?) ORDER BY last_seen DESC LIMIT 1`
       )
-      .get(q, q, `%${q}%`) as Record<string, unknown> | undefined;
+      .get(q, allowUcid ? 1 : 0, q, `%${q}%`) as Record<string, unknown> | undefined;
     return row ? this.mapPilotRow(row) : null;
   }
 
@@ -359,14 +359,35 @@ export class CommandDatabase {
     return (byUcid.length > 0 ? byUcid : rows).map((r) => this.mapPilotRow(r));
   }
 
-  public getRecentCombat(limit = 50, serverId?: string): CombatLogEntry[] {
-    const rows = (
-      serverId
-        ? this.db
-            .prepare(`SELECT * FROM combat_log WHERE server_id = ? ORDER BY ts DESC LIMIT ?`)
-            .all(serverId, limit)
-        : this.db.prepare(`SELECT * FROM combat_log ORDER BY ts DESC LIMIT ?`).all(limit)
-    ) as Record<string, unknown>[];
+  /**
+   * Newest combat entries. `delayedServers` maps server ids to a cutoff time: their entries newer than
+   * that are left out (the public feed of fog-of-war servers runs behind, so it can't report the hidden
+   * side's units as they fight).
+   */
+  /**
+   * Latest combat rows, newest first. With `delay`, rows newer than `delay.cutoff` are left out except
+   * for the servers in `delay.liveServers` (the public feed of fog-of-war servers runs behind). The
+   * filter is in SQL, before LIMIT, so a busy delayed server can't crowd the feed out.
+   */
+  public getRecentCombat(
+    limit = 50,
+    serverId?: string,
+    delay?: { cutoff: number; liveServers: string[] }
+  ): CombatLogEntry[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (serverId) {
+      where.push('server_id = ?');
+      args.push(serverId);
+    }
+    if (delay) {
+      const live = delay.liveServers.map(() => '?').join(', ');
+      where.push(live ? `(ts <= ? OR server_id IN (${live}))` : 'ts <= ?');
+      args.push(delay.cutoff, ...delay.liveServers);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM combat_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ts DESC LIMIT ?`)
+      .all(...args, limit) as Record<string, unknown>[];
 
     return rows.map((r) => ({
       id: Number(r.id),
@@ -479,6 +500,16 @@ export class CommandDatabase {
       addedBy: String(r.added_by),
       createdAt: Number(r.created_at),
     };
+  }
+
+  /** Sizes of the ban list and watchlist (for badges: no need to load the rows) */
+  public countBansAndWatchlist(): { bans: number; watchlist: number } {
+    const now = Date.now();
+    const bans = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM bans WHERE expires_at IS NULL OR expires_at > ?`)
+      .get(now) as { n: number };
+    const watch = this.db.prepare(`SELECT COUNT(*) AS n FROM watchlist`).get() as { n: number };
+    return { bans: Number(bans.n), watchlist: Number(watch.n) };
   }
 
   public listWatchlist(): WatchlistRecord[] {

@@ -9,7 +9,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DcsCommandBridge } from '../src/commandBridge.js';
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const tsxBin = path.resolve(serverDir, '../node_modules/.bin/tsx');
 
 /**
  * Boots the real Command Center (production mode, password + ingest token set) and throws the inputs
@@ -25,7 +24,8 @@ describe('Command Center process survives hostile input', () => {
 
   beforeAll(async () => {
     fs.writeFileSync(path.join(tmp, 'servers.json'), '[]');
-    proc = spawn(tsxBin, ['src/index.ts'], {
+    // node --import tsx works the same on Windows (where .bin/tsx is a .cmd shim spawn can't run)
+    proc = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
       cwd: serverDir,
       env: {
         ...process.env,
@@ -111,7 +111,72 @@ describe('Command Center process survives hostile input', () => {
     expect((await attempt('203.0.113.9', 'correct horse')).status).toBe(200);
   });
 
-  it('shuts down cleanly on SIGTERM', async () => {
+  it('locks every admin and setup route, and never takes the password itself as a credential', async () => {
+    const routes: Array<[string, string]> = [
+      ['GET', '/api/admin/players'],
+      ['GET', '/api/admin/overview'],
+      ['POST', '/api/admin/logout'],
+      ['GET', '/api/admin/backups'],
+      ['POST', '/api/admin/backups'],
+      ['GET', '/api/admin/backups/x.zip'],
+      ['POST', '/api/admin/dcs-update'],
+      ['POST', '/api/admin/chat'],
+      ['POST', '/api/admin/kick'],
+      ['POST', '/api/admin/spectate'],
+      ['POST', '/api/admin/bans'],
+      ['DELETE', '/api/admin/bans/abc'],
+      ['POST', '/api/admin/watchlist'],
+      ['DELETE', '/api/admin/watchlist/abc'],
+      ['POST', '/api/admin/servers/s1/action'],
+      ['GET', '/api/admin/scheduler/s1'],
+      ['GET', '/api/admin/missions/s1'],
+      ['GET', '/api/admin/foothold/s1'],
+      ['GET', '/api/admin/logs/s1'],
+      ['GET', '/api/admin/anything-new'],
+      ['GET', '/api/setup/discover'],
+      ['POST', '/api/setup/backup-now'],
+      ['POST', '/api/setup/apply'],
+    ];
+    const credentials: Array<Record<string, string>> = [
+      {},
+      { Authorization: 'Bearer correct horse' },
+      { 'x-admin-password': 'correct horse' },
+      { Authorization: 'Bearer not-a-session' },
+    ];
+    for (const [method, route] of routes) {
+      for (const headers of credentials) {
+        const res = await fetch(`${base}${route}`, { method, headers, body: method === 'GET' ? undefined : '{}' });
+        expect(`${method} ${route} ${JSON.stringify(headers)} -> ${res.status}`).toBe(
+          `${method} ${route} ${JSON.stringify(headers)} -> 401`
+        );
+      }
+    }
+  });
+
+  it('sends hardening headers and never serves the password-protected feed over the WebSocket for a password', async () => {
+    const res = await fetch(`${base}/api/health`);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'self'");
+    const { WebSocket } = await import('ws');
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const reply = await new Promise<{ type: string; admin?: boolean }>((resolve, reject) => {
+      ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token: 'correct horse' })));
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type: string; admin?: boolean };
+        if (msg.type === 'auth') resolve(msg);
+      });
+      ws.on('error', reject);
+    });
+    ws.close();
+    expect(reply.admin).toBe(false);
+  });
+
+  it('answers junk query values without a server error', async () => {
+    expect((await fetch(`${base}/api/stats/leaderboard?limit=abc`)).status).toBe(200);
+  });
+
+  // Windows has no SIGTERM: kill() there ends the process outright
+  it.skipIf(process.platform === 'win32')('shuts down cleanly on SIGTERM', async () => {
     const exited = new Promise<number | null>((r) => proc.once('exit', (code) => r(code)));
     proc.kill('SIGTERM');
     const code = await Promise.race([exited, new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 12_000))]);

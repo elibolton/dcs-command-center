@@ -87,7 +87,7 @@ export function StatsView() {
             <button
               onClick={() => void loadData(metric)}
               className="rounded border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white"
-              title="Refresh stats"
+              title="Refresh stats" aria-label="Refresh stats"
             >
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             </button>
@@ -120,29 +120,29 @@ export function StatsView() {
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-6 font-mono text-xs">
               <div className="rounded bg-slate-900/80 p-2">
-                <div className="text-[10px] text-slate-500">FLIGHT HRS</div>
+                <div className="text-[11px] text-slate-500">FLIGHT HRS</div>
                 <div className="text-sm font-bold text-sky-300">
                   {(selectedPilot.flightSec / 3600).toFixed(1)}h
                 </div>
               </div>
               <div className="rounded bg-slate-900/80 p-2">
-                <div className="text-[10px] text-slate-500">AIR KILLS</div>
+                <div className="text-[11px] text-slate-500">AIR KILLS</div>
                 <div className="text-sm font-bold text-slate-100">{selectedPilot.killsAir}</div>
               </div>
               <div className="rounded bg-slate-900/80 p-2">
-                <div className="text-[10px] text-slate-500">SAM KILLS</div>
+                <div className="text-[11px] text-slate-500">SAM KILLS</div>
                 <div className="text-sm font-bold text-red-300">{selectedPilot.killsSam}</div>
               </div>
               <div className="rounded bg-slate-900/80 p-2">
-                <div className="text-[10px] text-slate-500">GROUND</div>
+                <div className="text-[11px] text-slate-500">GROUND</div>
                 <div className="text-sm font-bold text-amber-300">{selectedPilot.killsGround}</div>
               </div>
               <div className="rounded bg-slate-900/80 p-2">
-                <div className="text-[10px] text-slate-500">LANDINGS</div>
+                <div className="text-[11px] text-slate-500">LANDINGS</div>
                 <div className="text-sm font-bold text-emerald-300">{selectedPilot.landings}</div>
               </div>
               <div className="rounded bg-slate-900/80 p-2">
-                <div className="text-[10px] text-slate-500">DEATHS / EJECT</div>
+                <div className="text-[11px] text-slate-500">DEATHS / EJECT</div>
                 <div className="text-sm font-bold text-slate-300">
                   {selectedPilot.deaths} / {selectedPilot.ejections}
                 </div>
@@ -172,7 +172,7 @@ export function StatsView() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 bg-slate-950/40 font-mono text-[10px] uppercase text-slate-400">
+                <thead className="border-b border-slate-800 bg-slate-950/40 font-mono text-[11px] uppercase text-slate-400">
                   <tr>
                     <th className="px-3 py-2">#</th>
                     <th className="px-3 py-2">Pilot</th>
@@ -198,7 +198,7 @@ export function StatsView() {
                           <div className="flex items-center gap-2">
                             <span className="font-bold text-slate-100">{p.lastName}</span>
                             {p.footholdRank && (
-                              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-300">
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-amber-300">
                                 {p.footholdRank}
                               </span>
                             )}
@@ -246,11 +246,11 @@ export function StatsView() {
                       </span>{' '}
                       {c.target && <span className="text-red-300">{c.target}</span>}
                     </span>
-                    <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                    <span className="shrink-0 font-mono text-[11px] text-slate-500">
                       {new Date(c.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
                   </div>
-                  <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
+                  <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-400">
                     {c.weapon && (
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-300">
                         {c.weapon}

@@ -18,8 +18,9 @@ import {
   Wind,
   X,
 } from 'lucide-react';
-import { AppView, FootholdState, ServerSummary, UnitState, WeatherInfo } from '../types';
+import { AppView, FootholdState, FootholdZone, ServerSummary, UnitState, WeatherInfo } from '../types';
 import { formatBearing, formatMissionClock } from '../lib/geo';
+import { moveActive, SearchResult, searchMap } from '../lib/search';
 
 interface TopBarProps {
   activeView: AppView;
@@ -35,6 +36,8 @@ interface TopBarProps {
   revision: number;
   onSelectServer: (serverId: string) => void;
   onJumpToUnit: (unit: UnitState) => void;
+  /** Opens a Foothold zone's strike brief (zones are searchable too) */
+  onJumpToZone?: (zone: FootholdZone) => void;
   onToggleFootholdPanel: () => void;
 }
 
@@ -52,28 +55,31 @@ export function TopBar({
   revision,
   onSelectServer,
   onJumpToUnit,
+  onJumpToZone,
   onToggleFootholdPanel,
 }: TopBarProps) {
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
+  /** Highlighted search result (arrow keys) */
+  const [activeResult, setActiveResult] = useState(0);
 
-  const searchResults = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [];
-    const matches: UnitState[] = [];
-    for (const u of units.values()) {
-      if (
-        u.player.toLowerCase().includes(q) ||
-        u.name.toLowerCase().includes(q) ||
-        u.type.toLowerCase().includes(q) ||
-        u.group.toLowerCase().includes(q)
-      ) {
-        matches.push(u);
-      }
-      if (matches.length >= 10) break;
-    }
-    return matches;
-  }, [query, units, revision]);
+  const searchResults = useMemo(
+    () => searchMap(query, units.values(), onJumpToZone ? (foothold?.zones ?? []) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- units is mutated in place; revision tracks it
+    [query, units, revision, foothold, onJumpToZone]
+  );
+
+  const choose = (r: SearchResult) => {
+    if (r.kind === 'unit') onJumpToUnit(r.unit);
+    else onJumpToZone?.(r.zone);
+    setQuery('');
+  };
+
+  // The relay is up but this DCS server stopped sending (crashed, restarting, mission loading)
+  const quiet = Boolean(summary && !summary.online);
+  const lastDataTime = summary?.lastSeen
+    ? new Date(summary.lastSeen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : 'unknown';
 
   return (
     <header className="pointer-events-auto absolute top-3 left-3 right-3 z-30 flex flex-nowrap items-center justify-between gap-2 rounded-xl bg-slate-950/90 px-3 py-1.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
@@ -99,7 +105,7 @@ export function TopBar({
             <button
               key={id}
               onClick={() => onChangeView(id)}
-              title={label.charAt(0) + label.slice(1).toLowerCase()}
+              title={label.charAt(0) + label.slice(1).toLowerCase()} aria-label={label.charAt(0) + label.slice(1).toLowerCase()}
               className={`flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors ${
                 activeView === id ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -131,7 +137,7 @@ export function TopBar({
           </select>
 
           {summary?.simulated && (
-            <span className="shrink-0 rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+            <span className="shrink-0 rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-amber-300">
               SIM
             </span>
           )}
@@ -169,14 +175,14 @@ export function TopBar({
                 ? 'border-sky-400 bg-sky-500/25 text-sky-100'
                 : 'border-sky-500/40 bg-sky-500/12 text-sky-200 hover:border-sky-400'
             }`}
-            title="Open Leka's Foothold Campaign & Admin Command"
+            title="Open Leka's Foothold Campaign & Admin Command" aria-label="Open Leka's Foothold Campaign & Admin Command"
           >
             <Flag className="h-3.5 w-3.5 text-sky-400" />
             <span className="font-mono">
               {foothold.blueZones}/{foothold.totalZones}
             </span>
             {foothold.alerts.length > 0 && (
-              <span className="flex items-center gap-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[10px] text-amber-300">
+              <span className="flex items-center gap-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[11px] text-amber-300">
                 <AlertTriangle className="h-2.5 w-2.5" />
                 {foothold.alerts.length}
               </span>
@@ -190,18 +196,41 @@ export function TopBar({
             <Search className="h-3.5 w-3.5 text-slate-400 mr-1.5 shrink-0" />
             <input
               type="text"
+              role="combobox"
+              aria-label="Find a pilot, unit or Foothold zone"
+              aria-autocomplete="list"
+              aria-expanded={searchFocused && searchResults.length > 0}
+              aria-controls="unit-search-results"
+              aria-activedescendant={
+                searchFocused && searchResults[activeResult] ? `unit-result-${searchResults[activeResult].id}` : undefined
+              }
               value={query}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Find pilot, unit, SAM..."
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActiveResult(0);
+              }}
+              onKeyDown={(e) => {
+                if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && searchResults.length) {
+                  e.preventDefault();
+                  const key = e.key;
+                  setActiveResult((i) => moveActive(key, i, searchResults.length));
+                } else if (e.key === 'Enter' && searchResults[activeResult]) {
+                  e.preventDefault();
+                  choose(searchResults[activeResult]);
+                } else if (e.key === 'Escape') {
+                  setQuery('');
+                }
+              }}
+              placeholder="Find pilot, unit, zone..."
               className="w-24 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none sm:w-36 xl:w-44"
             />
             {query && (
               <button
                 onClick={() => setQuery('')}
                 className="text-slate-400 hover:text-slate-200"
-                title="Clear search"
+                title="Clear search" aria-label="Clear search"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -209,35 +238,46 @@ export function TopBar({
           </div>
 
           {searchFocused && searchResults.length > 0 && (
-            <div className="absolute right-0 mt-1 w-64 rounded-md border border-slate-700 bg-slate-950/95 shadow-2xl overflow-hidden z-30">
-              {searchResults.map((u) => (
+            <div
+              id="unit-search-results"
+              role="listbox"
+              aria-label="Matching units"
+              className="absolute right-0 mt-1 w-64 rounded-md border border-slate-700 bg-slate-950/95 shadow-2xl overflow-hidden z-30"
+            >
+              {searchResults.map((r, i) => (
                 <button
-                  key={u.id}
-                  onMouseDown={() => {
-                    onJumpToUnit(u);
-                    setQuery('');
-                  }}
-                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-slate-800/80 border-b border-slate-800/60 last:border-b-0"
+                  key={r.id}
+                  id={`unit-result-${r.id}`}
+                  role="option"
+                  aria-selected={i === activeResult}
+                  tabIndex={-1}
+                  onMouseDown={() => choose(r)}
+                  className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-slate-800/80 border-b border-slate-800/60 last:border-b-0 ${i === activeResult ? 'bg-slate-800/80' : ''}`}
                 >
                   <div>
                     <div className="font-semibold text-slate-100">
-                      {u.player || u.name}
+                      {r.kind === 'unit' ? r.unit.player || r.unit.name : r.zone.name}
                     </div>
-                    <div className="text-[10px] text-slate-400">
-                      {u.type} · {u.group}
+                    <div className="text-[11px] text-slate-400">
+                      {r.kind === 'unit' ? `${r.unit.type} · ${r.unit.group}` : `Foothold zone · level ${r.zone.level}/${r.zone.maxLevel}`}
                     </div>
                   </div>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                      u.coalition === 'blue'
-                        ? 'bg-sky-500/20 text-sky-300'
-                        : u.coalition === 'red'
-                          ? 'bg-red-500/20 text-red-300'
-                          : 'bg-slate-700 text-slate-300'
-                    }`}
-                  >
-                    {u.coalition}
-                  </span>
+                  {(() => {
+                    const side = r.kind === 'unit' ? r.unit.coalition : r.zone.side;
+                    return (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[11px] font-bold uppercase ${
+                          side === 'blue'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : side === 'red'
+                              ? 'bg-red-500/20 text-red-300'
+                              : 'bg-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {side}
+                      </span>
+                    );
+                  })()}
                 </button>
               ))}
             </div>
@@ -262,16 +302,28 @@ export function TopBar({
           </div>
         )}
 
-        {/* Relay WS Status */}
+        {/* Connection to the Command Center, and whether the DCS server is still sending */}
         <div
+          role="status"
+          title={
+            !connected
+              ? 'No connection to the Command Center: reconnecting'
+              : quiet
+                ? `No data from this DCS server since ${lastDataTime}`
+                : 'Receiving live data'
+          }
           className={`flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-            connected
-              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-              : 'bg-red-500/15 text-red-300 border border-red-500/30'
+            !connected
+              ? 'bg-red-500/15 text-red-300 border border-red-500/30'
+              : quiet
+                ? 'bg-amber-500/15 text-amber-200 border border-amber-500/30'
+                : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
           }`}
         >
-          {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-          <span className="hidden sm:inline">{connected ? 'Live' : 'Offline'}</span>
+          {connected ? <Wifi className="h-3 w-3" aria-hidden="true" /> : <WifiOff className="h-3 w-3" aria-hidden="true" />}
+          <span className="hidden sm:inline">
+            {!connected ? 'Offline' : quiet ? `No data since ${lastDataTime}` : 'Live'}
+          </span>
         </div>
       </div>
     </header>

@@ -1,6 +1,29 @@
 @import "tailwindcss";
 @import "maplibre-gl/dist/maplibre-gl.css";
 
+/* Secondary text sits on near-black panels: the stock slate-500 is ~3.9:1 there, this is ~5:1 (WCAG AA) */
+@theme {
+  --color-slate-500: #7d8ca3;
+}
+
+/* A visible keyboard focus ring everywhere, including fields that hide the browser outline */
+:focus-visible {
+  outline: 2px solid #38bdf8 !important;
+  outline-offset: 2px;
+}
+.maplibregl-canvas:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
 @layer base {
   html,
   body,

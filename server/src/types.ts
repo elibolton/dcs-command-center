@@ -405,6 +405,7 @@ export interface ServerLiveDetails {
   startTime: number;
   paused: boolean;
   simFps?: number;
+  hookProtocol?: number;
   playerCount: number;
   unitCount: number;
   airCount: number;
@@ -543,6 +544,8 @@ export interface ServerSummary {
   weaponCount: number;
   lastSeen: number;
   simFps?: number;
+  /** Protocol version of the server's DCS hook */
+  hookProtocol?: number;
   paused?: boolean;
   simulated?: boolean;
   isFoothold?: boolean;

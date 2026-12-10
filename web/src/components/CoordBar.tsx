@@ -47,7 +47,7 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
           )}
           <button
             onClick={onClearRuler}
-            className="ml-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-sans font-bold uppercase text-amber-200 hover:bg-amber-500/35"
+            className="ml-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-sans font-bold uppercase text-amber-200 hover:bg-amber-500/35"
           >
             Exit
           </button>
@@ -61,11 +61,11 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
             <span>
               {formatDms(cursor.lat, true)} {formatDms(cursor.lon, false)}
             </span>
-            <span className="text-slate-600">|</span>
+            <span className="text-slate-500">|</span>
             <span className="text-slate-200">MGRS {formatMgrs(cursor.lat, cursor.lon)}</span>
             {blueBullseye && (
               <>
-                <span className="hidden sm:inline text-slate-600">|</span>
+                <span className="hidden sm:inline text-slate-500">|</span>
                 <span className="hidden sm:inline text-sky-300">
                   BULLS{' '}
                   {formatBearing(

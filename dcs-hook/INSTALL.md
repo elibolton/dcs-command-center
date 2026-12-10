@@ -35,15 +35,20 @@ return {
     serverName = "Syria PvE Ops",      -- Shown in the web map dropdown
     host       = "127.0.0.1",          -- Relay backend IP (or LAN / Tailscale IP)
     port       = 41234,                -- Must match UDP_PORT on the relay backend
+    commandHost = "127.0.0.1",         -- Where this hook listens for admin commands
+    commandPort = 41235,               -- Unique per server: 41235, 41236, ...
     token      = "your-secret-token",  -- Must match INGEST_TOKEN on the relay backend
-    airInterval    = 1.0,
-    weaponInterval = 0.5,
-    groundInterval = 5.0,
-    metaInterval   = 2.0,
-    staticInterval = 10.0,
-    eventInterval  = 0.5,
-    batchSize      = 20,
-    debug          = false,
+    airInterval      = 1.0,
+    weaponInterval   = 0.5,
+    groundInterval   = 5.0,
+    metaInterval     = 2.0,
+    staticInterval   = 10.0,
+    footholdInterval = 4.0,
+    eventInterval    = 0.5,
+    detectInterval   = 5.0,            -- What each side's sensors detect (optional; default 5)
+    drawingInterval  = 60.0,           -- Mission drawings and wind grid (optional; default 60)
+    batchSize        = 20,
+    debug            = false,
 }
 ```
 
@@ -78,9 +83,9 @@ Open **PowerShell as Administrator** on Windows Server 2025:
    ```powershell
    New-NetFirewallRule -DisplayName "DCS Moving Map Web UI" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
    ```
-2. **Only if DCS runs on a different machine than the Node.js relay**, allow UDP 41234 from the DCS server IP:
+2. **Only if DCS runs on a different machine than the Node.js relay**, allow UDP 41234 from that machine only (replace the address), and set `INGEST_TOKEN`: without a token the relay only listens on 127.0.0.1:
    ```powershell
-   New-NetFirewallRule -DisplayName "DCS Moving Map UDP Ingest" -Direction Inbound -Protocol UDP -LocalPort 41234 -Action Allow
+   New-NetFirewallRule -DisplayName "DCS Moving Map UDP Ingest" -Direction Inbound -Protocol UDP -LocalPort 41234 -RemoteAddress 192.168.1.50 -Action Allow
    ```
 
 ---

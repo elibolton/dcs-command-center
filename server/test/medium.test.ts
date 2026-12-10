@@ -35,8 +35,8 @@ describe('career stats accuracy', () => {
     // Gun hits are not stored
     db.recordEvent('s1', 'S', ev({ kind: 'hit', target: 'Bravo', receivedAt: 1_200_000 }), lookup);
 
-    expect(db.findPilot(UCID_B)?.deaths).toBe(1);
-    expect(db.findPilot(UCID_A)?.totalKills).toBe(1);
+    expect(db.findPilot(UCID_B, true)?.deaths).toBe(1);
+    expect(db.findPilot(UCID_A, true)?.totalKills).toBe(1);
     expect(db.getRecentCombat(50).some((e) => e.kind === 'hit')).toBe(false);
     db.close();
   });
@@ -45,7 +45,7 @@ describe('career stats accuracy', () => {
     const db = new CommandDatabase(':memory:');
     db.recordEvent('s1', 'S', ev({ kind: 'crash', actor: 'Bravo', receivedAt: 1_000_000 }), lookup);
     db.recordEvent('s1', 'S', ev({ kind: 'crash', actor: 'Bravo', receivedAt: 2_000_000 }), lookup);
-    expect(db.findPilot(UCID_B)?.deaths).toBe(2);
+    expect(db.findPilot(UCID_B, true)?.deaths).toBe(2);
     db.close();
   });
 });
@@ -59,7 +59,7 @@ describe('TK points decay', () => {
     // 2 days later at 10/day: 25 - 20 = 5, plus 15
     expect(db.addTkPoints(UCID_A, 'Alpha', 15, t0 + 2 * day)).toBe(20);
     // read 1 day after that: 20 - 10 = 10
-    expect(db.findPilot(UCID_A)?.tkPoints).toBe(10);
+    expect(db.findPilot(UCID_A, true)?.tkPoints).toBe(10);
     db.close();
   });
 });
@@ -186,5 +186,28 @@ describe('scheduler safety', () => {
     expect(restarts).toEqual([]);
     expect(sched.getStatus('s1')?.pendingRestart).toBe(false);
     sched.close();
+  });
+});
+
+describe('public pilot lookup', () => {
+  it('finds pilots by callsign but not by UCID unless asked (admin only)', () => {
+    const db = new CommandDatabase(':memory:');
+    db.recordEvent('s1', 'S', ev({ target: 'Bravo', targetCoalition: 'red', targetType: 'F-16C_50' }), lookup);
+    expect(db.findPilot('alpha')).not.toBeNull();
+    expect(db.findPilot(UCID_A)).toBeNull();
+    expect(db.findPilot(UCID_A, true)).not.toBeNull();
+  });
+});
+
+describe('public combat delay', () => {
+  it('filters before the limit, so a busy delayed server cannot empty the feed', () => {
+    const db = new CommandDatabase(':memory:');
+    for (let i = 0; i < 5; i++) db.recordEvent('quiet', 'Q', ev({ target: `Old${i}`, targetCoalition: 'red', receivedAt: 1_000 + i }), lookup);
+    for (let i = 0; i < 300; i++) db.recordEvent('busy', 'B', ev({ target: `New${i}`, targetCoalition: 'red', receivedAt: 900_000 + i }), lookup);
+    const delayed = db.getRecentCombat(50, undefined, { cutoff: 500_000, liveServers: [] });
+    expect(delayed.map((e) => e.serverId)).toEqual(Array(5).fill('quiet'));
+    const busyLive = db.getRecentCombat(50, undefined, { cutoff: 500_000, liveServers: ['busy'] });
+    expect(busyLive).toHaveLength(50);
+    expect(db.getRecentCombat(50, 'busy', { cutoff: 500_000, liveServers: [] })).toEqual([]);
   });
 });

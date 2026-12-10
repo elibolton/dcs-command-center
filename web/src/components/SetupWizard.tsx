@@ -333,19 +333,19 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                       <Server className="h-4 w-4 text-sky-400" />
                       <span className="text-xs font-bold text-slate-100">{s.savedGamesName}</span>
                       {s.footholdSaves.length > 0 && (
-                        <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-bold text-emerald-300">
                           {s.footholdSaves.length} Foothold Save{s.footholdSaves.length === 1 ? '' : 's'} Protected
                         </span>
                       )}
                       {s.hasDcsServerBot && (
-                        <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                        <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-bold text-sky-300">
                           DCSServerBot Detected · Side-by-Side Safe
                         </span>
                       )}
                     </div>
-                    <div className="mt-1 font-mono text-[10px] text-slate-500 truncate">{s.savedGamesPath}</div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-500 truncate">{s.savedGamesPath}</div>
                     {s.footholdSaves.length > 0 && (
-                      <div className="mt-1 font-mono text-[10px] text-emerald-400/80">
+                      <div className="mt-1 font-mono text-[11px] text-emerald-400/80">
                         Untouched saves: {s.footholdSaves.join(', ')}
                       </div>
                     )}
@@ -420,7 +420,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                       <button
                         onClick={() => setServers((prev) => prev.filter((_, i) => i !== idx))}
                         className="text-slate-500 hover:text-red-400"
-                        title="Remove"
+                        title="Remove" aria-label="Remove"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -429,7 +429,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
                     <div>
-                      <label className="block text-[10px] uppercase text-slate-500">Display Name</label>
+                      <label className="block text-[11px] uppercase text-slate-500">Display Name</label>
                       <input
                         value={s.serverName}
                         onChange={(e) => updateServerField(idx, 'serverName', e.target.value)}
@@ -437,7 +437,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] uppercase text-slate-500">Server ID (no spaces)</label>
+                      <label className="block text-[11px] uppercase text-slate-500">Server ID (no spaces)</label>
                       <input
                         value={s.serverId}
                         onChange={(e) => updateServerField(idx, 'serverId', e.target.value)}
@@ -445,7 +445,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] uppercase text-slate-500">Command UDP Port</label>
+                      <label className="block text-[11px] uppercase text-slate-500">Command UDP Port</label>
                       <input
                         type="number"
                         value={s.commandPort}
@@ -457,7 +457,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs">
                     <div>
-                      <label className="block text-[10px] uppercase text-slate-500">Saved Games Folder Path</label>
+                      <label className="block text-[11px] uppercase text-slate-500">Saved Games Folder Path</label>
                       <input
                         value={s.savedGamesPath}
                         onChange={(e) => updateServerField(idx, 'savedGamesPath', e.target.value)}
@@ -465,7 +465,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] uppercase text-slate-500">DCS_server.exe Path</label>
+                      <label className="block text-[11px] uppercase text-slate-500">DCS_server.exe Path</label>
                       <input
                         value={s.dcsExePath}
                         onChange={(e) => updateServerField(idx, 'dcsExePath', e.target.value)}
@@ -519,7 +519,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
               <div>
-                <label className="block text-[10px] font-bold uppercase text-slate-400">Web Admin Password</label>
+                <label className="block text-[11px] font-bold uppercase text-slate-400">Web Admin Password</label>
                 <input
                   type="password"
                   value={adminPassword}
@@ -527,12 +527,12 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                   placeholder="Choose a strong admin password"
                   className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                 />
-                <p className="mt-1 text-[10px] text-slate-500">
+                <p className="mt-1 text-[11px] text-slate-500">
                   Required to unlock the ADMIN tab (MAP &amp; STATS remain viewable by your pilots).
                 </p>
               </div>
               <div>
-                <label className="block text-[10px] font-bold uppercase text-slate-400">
+                <label className="block text-[11px] font-bold uppercase text-slate-400">
                   Public Map URL (for Discord Links)
                 </label>
                 <input
@@ -541,12 +541,12 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                   placeholder="https://map.yourdomain.com"
                   className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
                 />
-                <p className="mt-1 text-[10px] text-slate-500">
+                <p className="mt-1 text-[11px] text-slate-500">
                   Used in Discord embeds &amp; <code>/map &lt;zone&gt;</code> deep links.
                 </p>
               </div>
               <div>
-                <label className="block text-[10px] font-bold uppercase text-slate-400">
+                <label className="block text-[11px] font-bold uppercase text-slate-400">
                   Shared UDP Ingest Token (Auto-Generated)
                 </label>
                 <input
@@ -557,7 +557,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="block text-[10px] font-bold uppercase text-slate-400">Web Port</label>
+                  <label className="block text-[11px] font-bold uppercase text-slate-400">Web Port</label>
                   <input
                     type="number"
                     value={port}
@@ -566,7 +566,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-bold uppercase text-slate-400">UDP Port</label>
+                  <label className="block text-[11px] font-bold uppercase text-slate-400">UDP Port</label>
                   <input
                     type="number"
                     value={udpPort}
@@ -575,7 +575,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-bold uppercase text-slate-400">Daily Update</label>
+                  <label className="block text-[11px] font-bold uppercase text-slate-400">Daily Update</label>
                   <select
                     value={autoUpdateHourUtc}
                     onChange={(e) => setAutoUpdateHourUtc(e.target.value)}
@@ -652,7 +652,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                 ] as const
               ).map(([key, label, type, ph]) => (
                 <div key={key}>
-                  <label className="block text-[10px] font-bold uppercase text-slate-400">{label}</label>
+                  <label className="block text-[11px] font-bold uppercase text-slate-400">{label}</label>
                   <input
                     type={type}
                     value={discord[key]}
@@ -753,7 +753,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                         >
                           <div>
                             <span className="font-bold text-slate-100">{srv.serverName}</span>{' '}
-                            <span className="font-mono text-[10px] text-slate-500">({srv.serverId})</span>
+                            <span className="font-mono text-[11px] text-slate-500">({srv.serverId})</span>
                           </div>
                           {live ? (
                             <span className="flex items-center gap-1.5 font-mono text-[11px] font-bold text-emerald-300">

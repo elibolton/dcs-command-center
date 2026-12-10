@@ -13,6 +13,7 @@ import {
   msToMachApprox,
 } from '../lib/geo';
 import { matchSamSpec } from '../lib/samRanges';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 
 interface UnitInspectorProps {
   unit: UnitState | null;
@@ -38,6 +39,7 @@ export function UnitInspector({
   onToggleMyUnit,
   onClose,
 }: UnitInspectorProps) {
+  const dialogRef = useDialogFocus<HTMLElement>(onClose, Boolean(unit));
   if (!unit) return null;
 
   const altFt = metersToFeet(unit.alt);
@@ -63,14 +65,14 @@ export function UnitInspector({
         : 'bg-slate-600/30 text-slate-300 border-slate-500/40';
 
   return (
-    <aside className="pointer-events-auto absolute top-16 right-3 z-20 w-72 rounded-lg border border-slate-700/80 bg-slate-950/92 p-3.5 shadow-2xl backdrop-blur-md">
+    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={`Unit details: ${unit.player || unit.name}`} className="pointer-events-auto absolute top-16 right-3 z-20 w-72 rounded-lg border border-slate-700/80 bg-slate-950/92 p-3.5 shadow-2xl backdrop-blur-md">
       <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-800">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h2 className="truncate text-sm font-bold text-slate-100">
               {unit.player || unit.name}
             </h2>
-            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase ${coalBadge}`}>
+            <span className={`rounded border px-1.5 py-0.5 text-[11px] font-bold uppercase ${coalBadge}`}>
               {unit.coalition}
             </span>
           </div>
@@ -84,7 +86,7 @@ export function UnitInspector({
         <button
           onClick={onClose}
           className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          title="Close Inspector"
+          title="Close Inspector" aria-label="Close Inspector"
         >
           <X className="h-4 w-4" />
         </button>
@@ -93,19 +95,19 @@ export function UnitInspector({
       {/* Primary Flight Telemetry */}
       <div className="mt-3 grid grid-cols-3 gap-2 text-center">
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-          <div className="text-[10px] uppercase text-slate-500">ALT MSL</div>
+          <div className="text-[11px] uppercase text-slate-500">ALT MSL</div>
           <div className="font-mono text-sm font-bold text-slate-100">{altFt.toLocaleString()}</div>
-          <div className="text-[10px] font-mono text-slate-400">ft</div>
+          <div className="text-[11px] font-mono text-slate-400">ft</div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-          <div className="text-[10px] uppercase text-slate-500">GS</div>
+          <div className="text-[11px] uppercase text-slate-500">GS</div>
           <div className="font-mono text-sm font-bold text-slate-100">{kts}</div>
-          <div className="text-[10px] font-mono text-slate-400">{mach ? `M${mach}` : 'kts'}</div>
+          <div className="text-[11px] font-mono text-slate-400">{mach ? `M${mach}` : 'kts'}</div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
-          <div className="text-[10px] uppercase text-slate-500">HDG</div>
+          <div className="text-[11px] uppercase text-slate-500">HDG</div>
           <div className="font-mono text-sm font-bold text-slate-100">{formatBearing(unit.hdg)}°</div>
-          <div className="text-[10px] font-mono text-slate-400">TRUE</div>
+          <div className="text-[11px] font-mono text-slate-400">TRUE</div>
         </div>
       </div>
 

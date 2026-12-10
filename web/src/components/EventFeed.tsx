@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp } from 'lucide-react';
 import { MissionEvent } from '../types';
 import { formatMissionClock } from '../lib/geo';
@@ -102,12 +102,23 @@ export function collapseEvents(events: MissionEvent[], limit = 40): FeedRow[] {
   return rows;
 }
 
+/** Event kinds read out by screen readers as they happen */
+const ANNOUNCED = new Set<string>(['kill', 'dead', 'crash', 'eject', 'base_captured', 'pilot_dead']);
+
 export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProps) {
   const [open, setOpen] = useState(true);
   const rows = collapseEvents(events);
+  // Screen readers hear the important moments (kills, losses, captures), not every shot or takeoff
+  const announce = useMemo(() => {
+    const last = [...events].reverse().find((e) => ANNOUNCED.has(e.kind));
+    return last ? eventLabel(last).text : '';
+  }, [events]);
 
   return (
-    <section className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <section aria-label="Mission log" className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {announce}
+      </div>
       <button
         onClick={() => setOpen((o) => !o)}
         className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-semibold text-slate-200 hover:bg-slate-900/70"
@@ -138,16 +149,16 @@ export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProp
                     clickable ? 'hover:bg-slate-800/60 cursor-pointer' : 'cursor-default'
                   }`}
                 >
-                  <span className={`shrink-0 rounded border px-1 py-0.5 font-mono text-[9px] font-bold ${color}`}>
+                  <span className={`shrink-0 rounded border px-1 py-0.5 font-mono text-[11px] font-bold ${color}`}>
                     {badge}
                   </span>
                   <span className="flex-1 truncate text-slate-200">{text}</span>
                   {count > 1 && (
-                    <span className="shrink-0 rounded-full bg-slate-800 px-1.5 font-mono text-[10px] text-slate-400">
+                    <span className="shrink-0 rounded-full bg-slate-800 px-1.5 font-mono text-[11px] text-slate-400">
                       ×{count}
                     </span>
                   )}
-                  <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                  <span className="shrink-0 font-mono text-[11px] text-slate-500">
                     {formatMissionClock(startTime, ev.t).slice(0, 5)}
                   </span>
                 </button>

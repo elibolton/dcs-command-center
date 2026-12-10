@@ -19,6 +19,7 @@ import { useTelemetry } from "./hooks/useTelemetry";
 import { FogNotice } from "./components/FogNotice";
 import { WeaponInspector } from "./components/WeaponInspector";
 import { ReplayBar } from "./components/ReplayBar";
+import { MapListPanel } from "./components/MapListPanel";
 import { useReplay } from "./hooks/useReplay";
 import {
   AppView,
@@ -99,6 +100,7 @@ export function App() {
         weapons: replay.weapons,
         trails: replay.trails,
         revision: -replay.revision,
+        staticRevision: -replay.revision,
         events: replay.events,
         lasers: [] as typeof telemetry.lasers,
         detections: [] as typeof telemetry.detections,
@@ -141,6 +143,7 @@ export function App() {
   const [selectedZoneName, setSelectedZoneName] = useState<string | null>(null);
   const [myUnitId, setMyUnitId] = useState<string | null>(null);
   const [footholdPanelOpen, setFootholdPanelOpen] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
   const [followUnit, setFollowUnit] = useState(false);
   const [cursor, setCursor] = useState<LatLon | null>(null);
   const [flyToTarget, setFlyToTarget] = useState<{
@@ -227,7 +230,9 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
         e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLSelectElement
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
       )
         return;
       if (activeView !== "map") return;
@@ -348,7 +353,17 @@ export function App() {
   const followedUnitId = followUnit ? (selectedUnitId ?? myUnitId) : null;
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden bg-slate-950">
+    <main id="main-content" className="relative h-screen w-screen overflow-hidden bg-slate-950">
+      <a
+        href="#map-region"
+        onClick={(e) => {
+          e.preventDefault();
+          document.querySelector<HTMLElement>('.maplibregl-canvas')?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-sky-500 focus:px-3 focus:py-2 focus:text-sm focus:font-semibold focus:text-slate-950"
+      >
+        Skip to the map
+      </a>
       {/* Lazy-mounted WebGL map; pauses all animation & GeoJSON updates when viewing Setup/Admin/Stats */}
       {hasVisitedMap && (
         <div
@@ -362,6 +377,7 @@ export function App() {
             <TacticalMap
               active={activeView === "map"}
               revision={shown.revision}
+              staticRevision={shown.staticRevision}
               serverId={telemetry.activeServerId}
               theatre={telemetry.summary?.theatre}
               basemap={basemap}
@@ -435,6 +451,7 @@ export function App() {
         revision={telemetry.revision}
         onSelectServer={handleSelectServer}
         onJumpToUnit={handleJumpToUnit}
+        onJumpToZone={handleSelectZoneFromPanel}
         onToggleFootholdPanel={() => {
           setActiveView("map");
           setFootholdPanelOpen((open) => {
@@ -479,6 +496,7 @@ export function App() {
             filters={filters}
             isFoothold={Boolean(telemetry.foothold?.active)}
             rulerActive={ruler.active}
+            onOpenList={() => setListOpen(true)}
             onChangeBasemap={setBasemap}
             onToggleFilter={handleToggleFilter}
             onToggleRuler={() =>
@@ -552,6 +570,20 @@ export function App() {
               }}
             />
           )}
+
+          <MapListPanel
+            open={listOpen}
+            units={shown.units}
+            revision={shown.revision}
+            zones={telemetry.foothold?.zones ?? []}
+            airbases={telemetry.airbases}
+            filters={filters}
+            bullseye={telemetry.blueBullseye}
+            onSelectUnit={handleJumpToUnit}
+            onSelectZone={handleSelectZoneFromPanel}
+            onFlyTo={(lat, lon) => setFlyToTarget({ lat, lon, zoom: 10, ts: Date.now() })}
+            onClose={() => setListOpen(false)}
+          />
 
           <ReplayBar replay={replay} />
 

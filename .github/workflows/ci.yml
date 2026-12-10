@@ -8,7 +8,12 @@ on:
 
 jobs:
   test-and-build:
-    runs-on: ubuntu-latest
+    # The Command Center runs on Windows Server: test there too (paths, line endings, process handling)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,6 +26,19 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Lua syntax check of the DCS hook and its mission collector (Lua 5.1, as in DCS)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq lua5.1
+          luac5.1 -p dcs-hook/dcs-moving-map-hook.lua dcs-hook/dcs-moving-map-config.lua
+          awk '/MISSION_COLLECTOR_LUA = \[=\[/{f=1;next} /^\]=\]/{f=0} f' dcs-hook/dcs-moving-map-hook.lua > /tmp/collector.lua
+          test -s /tmp/collector.lua
+          luac5.1 -p /tmp/collector.lua
+
+      - name: Lua behaviour test of the hook and collector (stubbed DCS, real Lua 5.1)
+        if: runner.os == 'Linux'
+        run: lua5.1 dcs-hook/test/hook_test.lua dcs-hook/dcs-moving-map-hook.lua
 
       - name: Run unit tests
         run: npm test

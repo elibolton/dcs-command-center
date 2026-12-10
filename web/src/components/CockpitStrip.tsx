@@ -87,7 +87,7 @@ export function CockpitStrip({
         <button
           onClick={() => onJumpToThreat(nearestThreat!.unit)}
           className="flex items-center gap-1 rounded bg-red-500/15 border border-red-500/40 px-2 py-0.5 font-mono text-[11px] text-red-200 hover:bg-red-500/25"
-          title="Click to jump to nearest threat"
+          title="Click to jump to nearest threat" aria-label="Click to jump to nearest threat"
         >
           <ShieldAlert className="h-3 w-3 text-red-400" />
           <span>
@@ -115,7 +115,7 @@ export function CockpitStrip({
         <button
           onClick={onExit}
           className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          title="Exit Cockpit Mode"
+          title="Exit Cockpit Mode" aria-label="Exit Cockpit Mode"
         >
           <X className="h-3.5 w-3.5" />
         </button>
