@@ -49,7 +49,26 @@
 }
 
 .maplibregl-ctrl-bottom-right {
-  bottom: 28px !important;
+  /* Sits on top of the bottom stack (replay, ruler, coordinates), measured by useHudInsets */
+  bottom: var(--hud-bottom, 28px) !important;
+}
+
+/* Very short screens (phone on its side), or no room between the bars (useHudInsets sets
+   hud-tight): pinch and drag do the job, the panels need the room */
+@media (max-height: 520px) {
+  .maplibregl-ctrl-bottom-right .maplibregl-ctrl-group {
+    display: none;
+  }
+}
+/* Replay open on a short screen: the timeline matters more than the fog notice and readout */
+@media (max-height: 500px) {
+  [data-hud="bottom"]:has(.replay-open) .hud-optional {
+    display: none;
+  }
+}
+.hud-tight .maplibregl-ctrl-bottom-right .maplibregl-ctrl-group,
+.hud-tight .maplibregl-ctrl-bottom-right .maplibregl-ctrl-scale {
+  display: none;
 }
 
 /* Custom sleek dark scrollbar */
@@ -76,6 +95,11 @@
    as a home-screen app (viewport-fit=cover); in a normal browser tab the insets are 0. dvh tracks
    Safari's toolbars, which 100vh does not. */
 .app-frame {
+  /* Fallbacks until useHudInsets has measured the bars */
+  --hud-top: 4rem;
+  --panel-top: 4rem;
+  --hud-bottom: 2.5rem;
+  --ctl-h: 0px;
   position: fixed;
   top: env(safe-area-inset-top, 0px);
   right: env(safe-area-inset-right, 0px);
@@ -110,6 +134,7 @@ input,
 @media (pointer: coarse) {
   button:not(.sr-only):not(.maplibregl-ctrl-attrib-button),
   select,
+  summary,
   [role="option"] {
     min-height: 40px;
     min-width: 40px;

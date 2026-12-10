@@ -26,7 +26,7 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
     return (
       <button
         onClick={replay.open}
-        className="pointer-events-auto absolute bottom-12 left-1/2 z-20 flex -translate-x-1/2 max-[900px]:left-auto max-[900px]:right-16 max-[900px]:translate-x-0 items-center gap-1.5 rounded-full bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg ring-1 ring-slate-700 backdrop-blur-md hover:ring-sky-500/60"
+        className="pointer-events-auto order-2 flex items-center gap-1.5 rounded-full bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg ring-1 ring-slate-700 backdrop-blur-md hover:ring-sky-500/60"
         title="Replay the last hour" aria-label="Replay the last hour"
       >
         <History className="h-3.5 w-3.5 text-sky-300" />
@@ -43,8 +43,8 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
   const markers = (index?.events ?? []).filter((e) => EVENT_COLOR[e.event.kind]);
 
   return (
-    <div className="pointer-events-auto absolute bottom-12 left-1/2 z-30 w-[min(720px,calc(100%-24px))] -translate-x-1/2 rounded-xl bg-slate-950/92 px-3 py-2 shadow-2xl ring-1 ring-sky-500/40 backdrop-blur-md">
-      <div className="flex items-center gap-2 text-xs text-slate-300">
+    <div className="replay-open pointer-events-auto -order-1 w-[min(720px,100%)] rounded-xl bg-slate-950/92 px-3 py-2 shadow-2xl ring-1 ring-sky-500/40 backdrop-blur-md">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-slate-300">
         <span className="flex items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-sky-200">
           <History className="h-3 w-3" /> Replay
         </span>

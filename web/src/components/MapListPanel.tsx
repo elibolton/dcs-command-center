@@ -68,7 +68,7 @@ export function MapListPanel(props: MapListPanelProps) {
       role="dialog"
       aria-modal="false"
       aria-label="Map contents as a list"
-      className="pointer-events-auto absolute left-3 top-16 z-30 flex max-h-[calc(100%-9rem)] w-80 flex-col rounded-xl bg-slate-950/95 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md"
+      className="pointer-events-auto flex min-h-24 w-80 max-w-full shrink flex-col overflow-hidden rounded-xl bg-slate-950/95 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md"
     >
       <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
         <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">

@@ -61,7 +61,7 @@ export function CockpitStrip({
   const contrib = foothold?.playerContributions[myUnit.player || myUnit.name];
 
   return (
-    <div className="pointer-events-auto absolute top-16 left-1/2 z-20 -translate-x-1/2 flex flex-nowrap items-center gap-2.5 whitespace-nowrap rounded-lg border border-emerald-500/50 bg-slate-950/92 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-md">
+    <div data-hud="strip" className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-2.5 gap-y-1 whitespace-nowrap rounded-lg border border-emerald-500/50 bg-slate-950/92 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-md">
       <div className="flex items-center gap-1.5 font-bold text-emerald-300">
         <Plane className="h-3.5 w-3.5" />
         <span>{myUnit.player || myUnit.name}</span>

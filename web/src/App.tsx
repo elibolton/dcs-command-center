@@ -15,6 +15,7 @@ import type { RulerState } from "./components/TacticalMap";
 import { TopBar } from "./components/TopBar";
 import { UnitInspector } from "./components/UnitInspector";
 import { ZoneStrikeBrief } from "./components/ZoneStrikeBrief";
+import { useHudInsets } from "./hooks/useHudInsets";
 import { useTelemetry } from "./hooks/useTelemetry";
 import { FogNotice } from "./components/FogNotice";
 import { WeaponInspector } from "./components/WeaponInspector";
@@ -50,7 +51,7 @@ const StatsView = lazy(() =>
 
 function ViewLoading() {
   return (
-    <div className="absolute inset-0 top-16 flex items-center justify-center text-xs uppercase tracking-wider text-slate-500">
+    <div className="absolute inset-0 top-(--hud-top) flex items-center justify-center text-xs uppercase tracking-wider text-slate-500">
       Loading…
     </div>
   );
@@ -351,9 +352,15 @@ export function App() {
       : null;
 
   const followedUnitId = followUnit ? (selectedUnitId ?? myUnitId) : null;
+  // A detail panel takes the right column; on narrow screens the left column makes way for it
+  const detailOpen = Boolean(
+    (footholdPanelOpen && telemetry.foothold) || shownWeapon || selectedZone || selectedUnit,
+  );
+  const frameRef = useRef<HTMLElement>(null);
+  useHudInsets(frameRef);
 
   return (
-    <main id="main-content" className="app-frame overflow-hidden bg-slate-950">
+    <main ref={frameRef} id="main-content" className="app-frame overflow-hidden bg-slate-950">
       <a
         href="#map-region"
         onClick={(e) => {
@@ -466,149 +473,166 @@ export function App() {
 
       {activeView === "map" && (
         <>
-          <CockpitStrip
-            myUnit={myUnit}
-            units={telemetry.units}
-            blueBullseye={telemetry.blueBullseye}
-            foothold={telemetry.foothold}
-            following={followUnit && followedUnitId === myUnitId}
-            onToggleFollow={() => {
-              if (myUnitId) {
-                setSelectedUnitId(myUnitId);
-                setFollowUnit((f) => !f);
-              }
-            }}
-            onJumpToThreat={handleJumpToUnit}
-            onExit={() => {
-              setMyUnitId(null);
-              setFollowUnit(false);
-            }}
-          />
-
-          <LayerPanel
-            basemap={basemap}
-            view3d={view3d}
-            softwareGl={softwareGl}
-            onToggle3d={toggleView3d}
-            windLevel={windLevel}
-            onWindLevel={setWindLevel}
-            weatherGrid={telemetry.weatherGrid}
-            filters={filters}
-            isFoothold={Boolean(telemetry.foothold?.active)}
-            rulerActive={ruler.active}
-            onOpenList={() => setListOpen(true)}
-            onChangeBasemap={setBasemap}
-            onToggleFilter={handleToggleFilter}
-            onToggleRuler={() =>
-              setRuler((prev) => ({
-                active: !prev.active,
-                start: null,
-                end: null,
-                liveCursor: null,
-              }))
-            }
-          />
-
-          {footholdPanelOpen && telemetry.foothold ? (
-            <FootholdPanel
-              open={footholdPanelOpen}
-              foothold={telemetry.foothold}
-              players={telemetry.players}
+          {/* Floating map furniture sits in columns and stacks that are sized from the measured
+              top and bottom bars (useHudInsets), so no panel can slide under another one */}
+          <div className="pointer-events-none absolute inset-x-3 top-(--hud-top) z-30 flex justify-center">
+            <CockpitStrip
+              myUnit={myUnit}
               units={telemetry.units}
-              myUnitId={myUnitId}
-              onClose={() => setFootholdPanelOpen(false)}
-              onSelectZone={handleSelectZoneFromPanel}
-              onJumpToLocation={(lat, lon, zoom) =>
-                setFlyToTarget({ lat, lon, zoom: zoom ?? 9.8, ts: Date.now() })
-              }
-              onSelectUnit={handleSelectUnitId}
-              onSetMyUnit={(id) => setMyUnitId(id)}
-            />
-          ) : shownWeapon ? (
-            <WeaponInspector
-              weapon={shownWeapon}
-              ended={weaponEnded}
-              lasers={shown.lasers}
-              units={shown.units}
-              following={followUnit && Boolean(liveWeapon)}
-              onToggleFollow={() => setFollowUnit((f) => !f)}
-              onSelectUnit={(id) => {
-                setSelectedWeaponId(null);
-                handleSelectUnitId(id);
+              blueBullseye={telemetry.blueBullseye}
+              foothold={telemetry.foothold}
+              following={followUnit && followedUnitId === myUnitId}
+              onToggleFollow={() => {
+                if (myUnitId) {
+                  setSelectedUnitId(myUnitId);
+                  setFollowUnit((f) => !f);
+                }
               }}
-              onClose={() => {
-                setSelectedWeaponId(null);
+              onJumpToThreat={handleJumpToUnit}
+              onExit={() => {
+                setMyUnitId(null);
                 setFollowUnit(false);
               }}
             />
-          ) : selectedZone ? (
-            <ZoneStrikeBrief
-              zone={selectedZone}
-              units={telemetry.units}
-              blueBullseye={telemetry.blueBullseye}
-              onSelectUnit={handleSelectUnitId}
-              onClose={() => setSelectedZoneName(null)}
+          </div>
+
+          {/* Left: layers (or the list) above the mission log. Gives way to a detail panel on narrow screens */}
+          <div
+            className={`pointer-events-none absolute top-(--panel-top) bottom-(--hud-bottom) left-3 z-20 flex w-80 max-w-[calc(100%-5.5rem)] flex-col items-start gap-2 ${
+              detailOpen ? "max-[704px]:hidden" : ""
+            }`}
+          >
+            {listOpen ? (
+              <MapListPanel
+                open={listOpen}
+                units={shown.units}
+                revision={shown.revision}
+                zones={telemetry.foothold?.zones ?? []}
+                airbases={telemetry.airbases}
+                filters={filters}
+                bullseye={telemetry.blueBullseye}
+                onSelectUnit={handleJumpToUnit}
+                onSelectZone={handleSelectZoneFromPanel}
+                onFlyTo={(lat, lon) => setFlyToTarget({ lat, lon, zoom: 10, ts: Date.now() })}
+                onClose={() => setListOpen(false)}
+              />
+            ) : (
+              <LayerPanel
+                basemap={basemap}
+                view3d={view3d}
+                softwareGl={softwareGl}
+                onToggle3d={toggleView3d}
+                windLevel={windLevel}
+                onWindLevel={setWindLevel}
+                weatherGrid={telemetry.weatherGrid}
+                filters={filters}
+                isFoothold={Boolean(telemetry.foothold?.active)}
+                rulerActive={ruler.active}
+                onOpenList={() => setListOpen(true)}
+                onChangeBasemap={setBasemap}
+                onToggleFilter={handleToggleFilter}
+                onToggleRuler={() =>
+                  setRuler((prev) => ({
+                    active: !prev.active,
+                    start: null,
+                    end: null,
+                    liveCursor: null,
+                  }))
+                }
+              />
+            )}
+            <EventFeed
+              events={shown.events}
+              startTime={telemetry.summary?.startTime ?? 0}
+              onSelectLocation={(lat, lon) =>
+                setFlyToTarget({ lat, lon, zoom: 9.5, ts: Date.now() })
+              }
             />
-          ) : (
-            <UnitInspector
-              unit={selectedUnit}
+          </div>
+
+          {/* Right: one detail panel at a time, stopping above the map's own buttons */}
+          <div data-hud="right" className="pointer-events-none absolute top-(--panel-top) right-3 bottom-[calc(var(--hud-bottom)+var(--ctl-h)+8px)] z-20 flex max-w-[calc(100%-24px)] flex-col items-end">
+            {footholdPanelOpen && telemetry.foothold ? (
+              <FootholdPanel
+                open={footholdPanelOpen}
+                foothold={telemetry.foothold}
+                players={telemetry.players}
+                units={telemetry.units}
+                myUnitId={myUnitId}
+                onClose={() => setFootholdPanelOpen(false)}
+                onSelectZone={handleSelectZoneFromPanel}
+                onJumpToLocation={(lat, lon, zoom) =>
+                  setFlyToTarget({ lat, lon, zoom: zoom ?? 9.8, ts: Date.now() })
+                }
+                onSelectUnit={handleSelectUnitId}
+                onSetMyUnit={(id) => setMyUnitId(id)}
+              />
+            ) : shownWeapon ? (
+              <WeaponInspector
+                weapon={shownWeapon}
+                ended={weaponEnded}
+                lasers={shown.lasers}
+                units={shown.units}
+                following={followUnit && Boolean(liveWeapon)}
+                onToggleFollow={() => setFollowUnit((f) => !f)}
+                onSelectUnit={(id) => {
+                  setSelectedWeaponId(null);
+                  handleSelectUnitId(id);
+                }}
+                onClose={() => {
+                  setSelectedWeaponId(null);
+                  setFollowUnit(false);
+                }}
+              />
+            ) : selectedZone ? (
+              <ZoneStrikeBrief
+                zone={selectedZone}
+                units={telemetry.units}
+                blueBullseye={telemetry.blueBullseye}
+                onSelectUnit={handleSelectUnitId}
+                onClose={() => setSelectedZoneName(null)}
+              />
+            ) : (
+              <UnitInspector
+                unit={selectedUnit}
+                blueBullseye={telemetry.blueBullseye}
+                foothold={telemetry.foothold}
+                seenBy={selectedUnit ? shown.detections.filter((d) => d.tgt === selectedUnit.id && d.side !== selectedUnit.coalition) : undefined}
+                followUnit={followUnit}
+                isMyUnit={Boolean(selectedUnit && selectedUnit.id === myUnitId)}
+                onToggleFollow={() => setFollowUnit((f) => !f)}
+                onToggleMyUnit={() => {
+                  if (!selectedUnit) return;
+                  setMyUnitId((prev) =>
+                    prev === selectedUnit.id ? null : selectedUnit.id,
+                  );
+                }}
+                onClose={() => {
+                  setSelectedUnitId(null);
+                  setFollowUnit(false);
+                }}
+              />
+            )}
+          </div>
+
+          {/* Bottom: replay, ruler readout, fog notice and coordinates, wrapping onto rows so they never overlap */}
+          <div data-hud="bottom" className="pointer-events-none absolute inset-x-3 bottom-2 z-30 flex flex-wrap items-center justify-center gap-1.5">
+            <ReplayBar replay={replay} />
+            <CoordBar
+              notice={<FogNotice mode={telemetry.summary?.fogOfWar} isAdmin={telemetry.isAdmin} />}
+              cursor={cursor}
               blueBullseye={telemetry.blueBullseye}
-              foothold={telemetry.foothold}
-              seenBy={selectedUnit ? shown.detections.filter((d) => d.tgt === selectedUnit.id && d.side !== selectedUnit.coalition) : undefined}
-              followUnit={followUnit}
-              isMyUnit={Boolean(selectedUnit && selectedUnit.id === myUnitId)}
-              onToggleFollow={() => setFollowUnit((f) => !f)}
-              onToggleMyUnit={() => {
-                if (!selectedUnit) return;
-                setMyUnitId((prev) =>
-                  prev === selectedUnit.id ? null : selectedUnit.id,
-                );
-              }}
-              onClose={() => {
-                setSelectedUnitId(null);
-                setFollowUnit(false);
-              }}
+              ruler={ruler}
+              onClearRuler={() =>
+                setRuler({
+                  active: false,
+                  start: null,
+                  end: null,
+                  liveCursor: null,
+                })
+              }
             />
-          )}
-
-          <MapListPanel
-            open={listOpen}
-            units={shown.units}
-            revision={shown.revision}
-            zones={telemetry.foothold?.zones ?? []}
-            airbases={telemetry.airbases}
-            filters={filters}
-            bullseye={telemetry.blueBullseye}
-            onSelectUnit={handleJumpToUnit}
-            onSelectZone={handleSelectZoneFromPanel}
-            onFlyTo={(lat, lon) => setFlyToTarget({ lat, lon, zoom: 10, ts: Date.now() })}
-            onClose={() => setListOpen(false)}
-          />
-
-          <ReplayBar replay={replay} />
-
-          <EventFeed
-            events={shown.events}
-            startTime={telemetry.summary?.startTime ?? 0}
-            onSelectLocation={(lat, lon) =>
-              setFlyToTarget({ lat, lon, zoom: 9.5, ts: Date.now() })
-            }
-          />
-
-          <CoordBar
-            notice={<FogNotice mode={telemetry.summary?.fogOfWar} isAdmin={telemetry.isAdmin} />}
-            cursor={cursor}
-            blueBullseye={telemetry.blueBullseye}
-            ruler={ruler}
-            onClearRuler={() =>
-              setRuler({
-                active: false,
-                start: null,
-                end: null,
-                liveCursor: null,
-              })
-            }
-          />
+          </div>
         </>
       )}
 

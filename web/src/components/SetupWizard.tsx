@@ -373,7 +373,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
 
   if (locked) {
     return (
-      <div className="absolute inset-0 top-16 z-20 overflow-y-auto bg-slate-950/96 px-4 pb-10 pt-10">
+      <div className="absolute inset-0 top-(--hud-top) z-20 overflow-y-auto bg-slate-950/96 px-4 pb-10 pt-10">
         <div className="mx-auto max-w-md space-y-3 rounded-lg border border-slate-800 bg-slate-900/80 p-5">
           <div className="flex items-center gap-2 text-sm font-bold text-slate-100">
             <Lock className="h-4 w-4 text-amber-400" /> Unlock Setup
@@ -414,7 +414,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
   }
 
   return (
-    <div className="absolute inset-0 top-16 z-20 overflow-y-auto bg-slate-950/96 px-4 pb-10 pt-3">
+    <div className="absolute inset-0 top-(--hud-top) z-20 overflow-y-auto bg-slate-950/96 px-4 pb-10 pt-3">
       <div className="mx-auto max-w-4xl space-y-4">
         <div className="flex items-start gap-3 rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-3.5">
           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
@@ -637,12 +637,12 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                             <input type="checkbox" checked={s.autoRestart} onChange={(e) => updateServerField(idx, 'autoRestart', e.target.checked)} className="accent-sky-400" />
                             Restart it if it crashes or freezes
                           </label>
-                          <label className="flex items-center gap-1.5">
+                          <label className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                             <span>Scheduled restart:</span>
                             <select
                               value={s.restartIntervalHours}
                               onChange={(e) => updateServerField(idx, 'restartIntervalHours', Number(e.target.value))}
-                              className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px]"
+                              className="min-w-0 max-w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px]"
                             >
                               <option value={0}>Off</option>
                               <option value={6}>Every 6 hours, when empty</option>

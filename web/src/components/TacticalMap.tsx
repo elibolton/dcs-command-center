@@ -127,7 +127,24 @@ export function TacticalMap(props: TacticalMapProps) {
     map.addControl(new maplibregl.NavigationControl({ showCompass: false, showZoom: true }), 'bottom-right');
     // Sits above the zoom buttons: needle points north, click (or N) turns the map north up
     map.addControl(new NorthUpControl(), 'bottom-right');
-    map.addControl(new maplibregl.ScaleControl({ maxWidth: 140, unit: 'nautical' }), 'bottom-right');
+    // The scale bar shares the bottom-right corner with the buttons; on a phone it has to stay
+    // narrow enough to clear the mission log beside it
+    const narrowScreen = window.matchMedia('(max-width: 639px)');
+    let scale: maplibregl.ScaleControl | null = null;
+    const placeScale = () => {
+      if (scale) map.removeControl(scale);
+      scale = new maplibregl.ScaleControl({ maxWidth: narrowScreen.matches ? 64 : 140, unit: 'nautical' });
+      map.addControl(scale, 'bottom-right');
+    };
+    placeScale();
+    narrowScreen.addEventListener('change', placeScale);
+    // MapLibre opens the map credits until the first drag; start folded (the "i" opens them)
+    // so they never cover the corner buttons
+    const foldCredits = () =>
+      containerRef.current?.querySelector('.maplibregl-ctrl-attrib.maplibregl-compact-show')
+        ?.classList.remove('maplibregl-compact-show');
+    map.once('load', foldCredits);
+    map.once('idle', foldCredits);
 
     map.on('load', () => {
       registerTacticalIcons(map);
@@ -246,6 +263,7 @@ export function TacticalMap(props: TacticalMapProps) {
 
     mapRef.current = map;
     return () => {
+      narrowScreen.removeEventListener('change', placeScale);
       loadedRef.current = false;
       setMapReady(false);
       map.remove();

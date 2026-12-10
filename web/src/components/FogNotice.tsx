@@ -19,7 +19,7 @@ export function FogNotice({ mode, isAdmin }: FogNoticeProps) {
   return (
     <div
       title={title}
-      className={`pointer-events-auto flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] shadow-lg ring-1 backdrop-blur-md ${
+      className={`pointer-events-auto flex max-w-full items-center gap-1.5 rounded-full px-3 py-1 text-center text-[11px] shadow-lg ring-1 backdrop-blur-md ${
         isAdmin ? 'bg-amber-950/80 text-amber-200 ring-amber-500/40' : 'bg-slate-950/85 text-slate-300 ring-slate-700'
       }`}
     >

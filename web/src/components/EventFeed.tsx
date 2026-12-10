@@ -115,13 +115,13 @@ export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProp
   }, [events]);
 
   return (
-    <section aria-label="Mission log" className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100%-24px)] overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <section aria-label="Mission log" className="pointer-events-auto mt-auto flex min-h-10 w-80 max-w-full shrink flex-col overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {announce}
       </div>
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-semibold text-slate-200 hover:bg-slate-900/70"
+        className="flex w-full shrink-0 items-center justify-between px-3 py-2 text-left text-xs font-semibold text-slate-200 hover:bg-slate-900/70"
       >
         <span className="flex items-center gap-1.5">
           <Activity className="h-3.5 w-3.5 text-amber-400" />
@@ -131,7 +131,7 @@ export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProp
       </button>
 
       {open && (
-        <div className="max-h-44 overflow-y-auto border-t border-slate-800/80 divide-y divide-slate-800/60">
+        <div className="max-h-[min(11rem,22vh)] min-h-0 overflow-y-auto overscroll-contain border-t border-slate-800/80 divide-y divide-slate-800/60">
           {rows.length === 0 ? (
             <div className="px-3 py-3 text-center text-[11px] text-slate-500">
               No mission events yet...

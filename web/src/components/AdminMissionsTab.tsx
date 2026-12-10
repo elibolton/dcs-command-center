@@ -45,11 +45,11 @@ export function AdminMissionsTab({
               Mission Files (.miz)
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <select
               value={serverId}
               onChange={(e) => onSelectServer(e.target.value)}
-              className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+              className="min-w-0 max-w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
             >
               {managedServers.map((s) => (
                 <option key={s.serverId} value={s.serverId}>

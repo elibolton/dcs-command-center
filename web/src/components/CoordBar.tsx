@@ -30,11 +30,12 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
       : null;
 
   return (
-    <div className="pointer-events-none absolute bottom-2 left-1/2 z-20 -translate-x-1/2 flex flex-col items-center gap-1.5">
-      {notice}
+    <>
+      {notice && <div className="hud-optional order-1 flex max-w-full shrink-0">{notice}</div>}
       {/* BRAA Ruler Readout Pill */}
       {ruler.active && (
-        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-amber-400/60 bg-slate-950/92 px-3.5 py-1 font-mono text-xs text-amber-200 shadow-xl backdrop-blur-md">
+        <div className="order-0 flex basis-full justify-center">
+        <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-amber-400/60 bg-slate-950/92 px-3.5 py-1 font-mono text-xs text-amber-200 shadow-xl backdrop-blur-md">
           {rulerDistNm !== null && rulerBrg !== null ? (
             <>
               <span className="font-bold">BRG {formatBearing(rulerBrg)}°T</span>
@@ -55,10 +56,11 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
             Exit
           </button>
         </div>
+        </div>
       )}
 
       {/* Bottom F10 Cursor Coordinates */}
-      <div className="flex items-center gap-3 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/88 px-3 py-1 font-mono text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
+      <div className="hud-optional order-3 flex max-w-full shrink-0 items-center gap-3 overflow-hidden whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/88 px-3 py-1 font-mono text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
         {cursor ? (
           <>
             <span>
@@ -93,6 +95,6 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
           </span>
         )}
       </div>
-    </div>
+    </>
   );
 }

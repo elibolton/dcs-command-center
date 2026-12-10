@@ -57,7 +57,7 @@ export function FootholdPanel({
   }
 
   return (
-    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Foothold campaign"} className="pointer-events-auto absolute top-16 right-3 z-20 flex w-88 max-w-[calc(100%-24px)] max-h-[calc(100%-110px)] flex-col rounded-lg border border-slate-700/80 bg-slate-950/94 shadow-2xl backdrop-blur-md overflow-hidden">
+    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Foothold campaign"} className="pointer-events-auto flex max-h-full min-h-0 w-88 max-w-full flex-col rounded-lg border border-slate-700/80 bg-slate-950/94 shadow-2xl backdrop-blur-md overflow-hidden">
       {/* Header */}
       <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
         <div className="flex items-center gap-2">

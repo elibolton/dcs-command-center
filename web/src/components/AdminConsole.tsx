@@ -503,7 +503,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
 
   if (authRequired && !authorized) {
     return (
-      <div className="absolute inset-0 top-16 z-20 flex items-center justify-center bg-slate-950/96 p-4">
+      <div className="absolute inset-0 top-(--hud-top) z-20 flex items-center justify-center bg-slate-950/96 p-4">
         <div className="w-full max-w-sm rounded-lg border border-slate-700 bg-slate-900 p-6 shadow-2xl">
           <div className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-slate-100">
             <Lock className="h-4 w-4 text-sky-400" />
@@ -543,7 +543,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   const autoUpdateHour = schedules[0]?.autoUpdateHourUtc ?? null;
 
   return (
-    <div className="absolute inset-0 top-16 z-20 overflow-y-auto bg-slate-950/96 px-4 pb-8 pt-3">
+    <div className="absolute inset-0 top-(--hud-top) z-20 overflow-y-auto bg-slate-950/96 px-4 pb-8 pt-3">
       <div className="mx-auto max-w-6xl space-y-4">
         {insecureAdmin && (
           <div role="note" className="mb-3 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-200">
@@ -1243,13 +1243,13 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
 
             {/* Live Chat Bridge */}
             <div className="flex h-[280px] flex-col rounded-lg border border-slate-800 bg-slate-900/70 overflow-hidden">
-              <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/60 px-3 py-2 text-xs font-bold uppercase tracking-wider text-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-b border-slate-800 bg-slate-950/60 px-3 py-2 text-xs font-bold uppercase tracking-wider text-slate-200">
                 <span className="flex items-center gap-1.5">
                   <MessageSquare className="h-3.5 w-3.5 text-sky-400" />
                   Live DCS ↔ Discord Chat Bridge
                 </span>
                 <span className="font-mono text-[11px] text-slate-500">
-                  In-game cmds: -911 · -linkme · -forgive · -help
+                  In-game cmds: {chatPrefix}911 · {chatPrefix}linkme · {chatPrefix}forgive · {chatPrefix}help
                 </span>
               </div>
               <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
@@ -1290,7 +1290,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                   onChange={(e) => setChatInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && void sendChat()}
                   placeholder="Send message into DCS in-game chat..."
-                  className="flex-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
                 />
                 <button
                   onClick={() => void sendChat()}

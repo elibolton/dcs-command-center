@@ -82,12 +82,12 @@ export function TopBar({
     : 'unknown';
 
   return (
-    <header className="pointer-events-auto absolute top-3 left-3 right-3 z-30 flex flex-nowrap items-center justify-between gap-2 rounded-xl bg-slate-950/90 px-3 py-1.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <header data-hud="header" className="pointer-events-auto absolute top-3 left-3 right-3 z-30 flex flex-wrap items-center justify-between gap-2 md:flex-nowrap rounded-xl bg-slate-950/90 px-3 py-1.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       {/* Left: Brand + View Switcher + Server Switcher. Shrinks first so nothing overlaps. */}
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-        <div className="flex shrink-0 items-center gap-1.5 pr-2 border-r border-slate-800">
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden max-md:basis-full">
+        <div className="flex shrink-0 items-center gap-1.5 pr-2 border-r border-slate-800 max-sm:hidden">
           <Radio className="h-4 w-4 text-sky-400" />
-          <span className="hidden md:inline text-xs font-bold tracking-widest uppercase text-slate-100">
+          <span className="hidden xl:inline text-xs font-bold tracking-widest uppercase text-slate-100">
             DCS CMD
           </span>
         </div>
@@ -111,12 +111,12 @@ export function TopBar({
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">{label.charAt(0) + label.slice(1).toLowerCase()}</span>
+              <span className="hidden xl:inline">{label.charAt(0) + label.slice(1).toLowerCase()}</span>
             </button>
           ))}
         </nav>
 
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 xl:flex-initial">
           <Server className="hidden h-3.5 w-3.5 shrink-0 text-slate-400 sm:block" />
           <select
             aria-label="Select DCS Server"
@@ -137,7 +137,7 @@ export function TopBar({
           </select>
 
           {summary?.simulated && (
-            <span className="shrink-0 rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+            <span className="shrink-0 rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-amber-300 max-lg:hidden">
               SIM
             </span>
           )}
@@ -165,8 +165,8 @@ export function TopBar({
         )}
       </div>
 
-      {/* Right: Foothold Command Toggle + Search + Live Counters + Connection Badge */}
-      <div className="flex shrink-0 items-center gap-2">
+      {/* Right: Foothold Command Toggle + Search + Live Counters + Connection Badge. Its own row on phones */}
+      <div className="flex shrink-0 items-center gap-2 max-md:w-full">
         {foothold?.active && (
           <button
             onClick={onToggleFootholdPanel}
@@ -191,7 +191,7 @@ export function TopBar({
         )}
 
         {/* Search */}
-        <div className="relative">
+        <div className="relative max-md:min-w-0 max-md:flex-1">
           <div className="flex items-center rounded-lg bg-slate-900 px-2 py-1 ring-1 ring-slate-800 focus-within:ring-sky-500">
             <Search className="h-3.5 w-3.5 text-slate-400 mr-1.5 shrink-0" />
             <input
@@ -224,17 +224,18 @@ export function TopBar({
                 }
               }}
               placeholder="Find pilot, unit, zone..."
-              className="w-24 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none sm:w-36 xl:w-44"
+              className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none md:w-36 xl:w-44"
             />
-            {query && (
-              <button
-                onClick={() => setQuery('')}
-                className="text-slate-400 hover:text-slate-200"
-                title="Clear search" aria-label="Clear search"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
+            {/* Always takes its room, so typing never shifts the top bar */}
+            <button
+              onClick={() => setQuery('')}
+              className={`text-slate-400 hover:text-slate-200 ${query ? '' : 'invisible'}`}
+              title="Clear search" aria-label="Clear search"
+              aria-hidden={!query}
+              tabIndex={query ? 0 : -1}
+            >
+              <X className="h-3 w-3" />
+            </button>
           </div>
 
           {searchFocused && searchResults.length > 0 && (
@@ -242,7 +243,7 @@ export function TopBar({
               id="unit-search-results"
               role="listbox"
               aria-label="Matching units"
-              className="absolute right-0 mt-1 w-64 rounded-md border border-slate-700 bg-slate-950/95 shadow-2xl overflow-hidden z-30"
+              className="absolute right-0 mt-1 w-64 max-w-[calc(100vw-24px)] rounded-md border border-slate-700 bg-slate-950/95 shadow-2xl overflow-hidden z-30"
             >
               {searchResults.map((r, i) => (
                 <button

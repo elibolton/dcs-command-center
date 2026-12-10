@@ -50,7 +50,7 @@ export function StatsView() {
   };
 
   return (
-    <div className="absolute inset-0 top-16 z-20 overflow-y-auto bg-slate-950/96 px-4 pb-8 pt-3">
+    <div className="absolute inset-0 top-(--hud-top) z-20 overflow-y-auto bg-slate-950/96 px-4 pb-8 pt-3">
       <div className="mx-auto max-w-6xl space-y-4">
         {/* Header + Search */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/70 p-4">
@@ -66,8 +66,8 @@ export function StatsView() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="flex items-center rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5">
+          <div className="flex w-full items-center gap-2 sm:w-auto">
+            <div className="flex min-w-0 flex-1 items-center rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5">
               <Search className="mr-1.5 h-3.5 w-3.5 text-slate-400" />
               <input
                 type="text"
@@ -75,7 +75,7 @@ export function StatsView() {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void handleSearch()}
                 placeholder="Lookup pilot callsign..."
-                className="w-44 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+                className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none sm:w-44"
               />
             </div>
             <button

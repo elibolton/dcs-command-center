@@ -44,12 +44,12 @@ export function AdminLogsTab({ serverId, servers, onSelectServer, authHeaders }:
   return (
   <div className="rounded-lg border border-slate-800 bg-slate-900/75 overflow-hidden flex flex-col h-[520px]">
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/70 px-3 py-2">
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 max-w-full items-center gap-2">
         <Terminal className="h-4 w-4 text-emerald-400" />
         <select
           value={serverId}
           onChange={(e) => onSelectServer(e.target.value)}
-          className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-100"
+          className="min-w-0 max-w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-100"
         >
           {servers.map((s) => (
             <option key={s.serverId} value={s.serverId}>

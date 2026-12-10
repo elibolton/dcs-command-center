@@ -70,7 +70,7 @@ export function ZoneStrikeBrief({
         : 'bg-amber-500/25 text-amber-200 border-amber-400/60';
 
   return (
-    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Zone strike brief"} className="pointer-events-auto absolute top-16 right-3 z-20 w-80 max-h-[calc(100%-120px)] overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/92 p-3.5 shadow-2xl backdrop-blur-md">
+    <aside ref={dialogRef} tabIndex={-1} aria-modal="false" role="dialog" aria-label={"Zone strike brief"} className="pointer-events-auto max-h-full max-w-full min-h-0 overflow-y-auto overscroll-contain w-80 rounded-lg border border-slate-700/80 bg-slate-950/92 p-3.5 shadow-2xl backdrop-blur-md">
       <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-800">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">

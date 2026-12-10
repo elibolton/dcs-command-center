@@ -69,7 +69,7 @@ export function LayerPanel({
 
   if (collapsed) {
     return (
-      <div className="pointer-events-auto absolute top-16 left-3 z-20 flex flex-col gap-1.5">
+      <div className="pointer-events-auto flex shrink-0 flex-col gap-1.5">
         <button
           onClick={() => setCollapsed(false)}
           className="flex items-center gap-1.5 rounded-xl bg-slate-950/90 px-2.5 py-2 text-xs font-semibold text-slate-200 shadow-lg ring-1 ring-slate-800 backdrop-blur-md hover:ring-sky-500/60"
@@ -121,7 +121,7 @@ export function LayerPanel({
   );
 
   return (
-    <aside className="pointer-events-auto absolute top-16 left-3 z-20 max-h-[calc(100%-21rem)] min-h-40 w-60 overflow-y-auto rounded-xl bg-slate-950/90 p-2.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <aside className="pointer-events-auto min-h-16 w-60 max-w-full shrink overflow-y-auto overscroll-contain rounded-xl bg-slate-950/90 p-2.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <div className="mb-2 flex items-center justify-between px-1">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
           <Layers className="h-3.5 w-3.5 text-sky-400" />

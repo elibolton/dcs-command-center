@@ -70,7 +70,7 @@ export function AdminModerationTab({
               >
                 <div className="min-w-0">
                   <span className="font-bold text-slate-100">{p.name}</span>{' '}
-                  <span className="font-mono text-[11px] text-slate-400">
+                  <span className="break-all font-mono text-[11px] text-slate-400">
                     {p.slot || p.coalition} {p.ucid ? `· ${p.ucid}` : ''}
                   </span>
                 </div>
@@ -158,11 +158,11 @@ export function AdminModerationTab({
             {bans.map((b) => (
               <div
                 key={b.ucid}
-                className="flex items-center justify-between rounded border border-red-500/25 bg-red-950/20 px-2.5 py-1.5 text-xs"
+                className="flex items-center justify-between gap-2 rounded border border-red-500/25 bg-red-950/20 px-2.5 py-1.5 text-xs"
               >
                 <div className="min-w-0">
                   <span className="font-bold text-red-200">{b.playerName || b.ucid}</span>{' '}
-                  <span className="font-mono text-[11px] text-slate-400">({b.ucid})</span>
+                  <span className="break-all font-mono text-[11px] text-slate-400">({b.ucid})</span>
                   <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
                     {b.expiresAt ? `Expires ${new Date(b.expiresAt).toLocaleString()}` : 'PERMANENT'}
                   </span>
@@ -182,7 +182,7 @@ export function AdminModerationTab({
         </div>
       </div>
 
-      {/* Watchlist + TK / -911 Infractions Feed */}
+      {/* Watchlist + TK / 911 Infractions Feed */}
       <div className="space-y-4">
         <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-sky-400">
@@ -219,11 +219,11 @@ export function AdminModerationTab({
             {watchlist.map((w) => (
               <div
                 key={w.ucid}
-                className="flex items-center justify-between rounded border border-sky-500/25 bg-sky-950/20 px-2.5 py-1.5 text-xs"
+                className="flex items-center justify-between gap-2 rounded border border-sky-500/25 bg-sky-950/20 px-2.5 py-1.5 text-xs"
               >
                 <div className="min-w-0">
                   <span className="font-bold text-sky-200">{w.playerName || w.ucid}</span>{' '}
-                  <span className="font-mono text-[11px] text-slate-400">({w.ucid})</span>
+                  <span className="break-all font-mono text-[11px] text-slate-400">({w.ucid})</span>
                   <div className="text-[11px] text-slate-400">{w.note}</div>
                 </div>
                 <button
@@ -241,11 +241,11 @@ export function AdminModerationTab({
           </div>
         </div>
 
-        {/* TK / -911 / Watchlist Alert Log */}
+        {/* TK / 911 / Watchlist Alert Log */}
         <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-400">
             <ShieldAlert className="h-3.5 w-3.5" />
-            TK / -911 / Watchlist Incidents ({infractions.length})
+            TK / 911 / Watchlist Incidents ({infractions.length})
           </div>
           <div className="space-y-1.5 max-h-56 overflow-y-auto">
             {infractions.map((inf) => (
@@ -282,7 +282,7 @@ export function AdminModerationTab({
             ))}
             {infractions.length === 0 && (
               <div className="text-xs text-slate-500">
-                No TK, -911, or Watchlist alerts logged yet.
+                No TK, 911 or watchlist alerts logged yet.
               </div>
             )}
           </div>
