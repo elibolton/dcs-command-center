@@ -191,4 +191,63 @@ describe('WorldStateManager & UdpIngestServer', () => {
     expect(state.getSnapshot('s1')?.units).toHaveLength(0);
     expect(state.getSummary('s1')?.missionName).toBe('Next Mission');
   });
+
+  it('normalizes empty {} from DCS net.lua2json into empty arrays and preserves paused server units', () => {
+    const state = new WorldStateManager();
+    state.ingestPacket({
+      v: 1,
+      serverId: 's-lua',
+      type: 'meta',
+      seq: 1,
+      players: [{ id: 1, ucid: 'u1', name: 'Ghost', coalition: 'blue' }],
+    });
+    state.ingestPacket({
+      v: 1,
+      serverId: 's-lua',
+      type: 'foothold_meta',
+      seq: 2,
+      csars: [{ id: 'c1', pilotName: 'Downed', freq: '251.5', lat: 32.1, lon: 65.1 }],
+    });
+    state.ingestPacket({
+      v: 1,
+      serverId: 's-lua',
+      type: 'units',
+      scope: 'air',
+      seq: 3,
+      items: [
+        {
+          id: 'a1', name: 'Viper 1', group: 'V1', type: 'F-16C_50', player: 'Ghost',
+          coalition: 'blue', cat: 'plane', lat: 32.1, lon: 65.1, alt: 5000, hdg: 0, spd: 200,
+          vs: 0, fuel: 0.8, life: 1, radar: true,
+        },
+      ],
+    });
+    expect(state.getSnapshot('s-lua')?.players).toHaveLength(1);
+    expect(state.getSnapshot('s-lua')?.foothold?.csars).toHaveLength(1);
+
+    // Simulate DCS net.lua2json sending `{}` for empty players & csars when server pauses empty
+    state.ingestPacket({
+      v: 1,
+      serverId: 's-lua',
+      type: 'meta',
+      seq: 4,
+      paused: true,
+      players: {} as unknown as [],
+    });
+    state.ingestPacket({
+      v: 1,
+      serverId: 's-lua',
+      type: 'foothold_meta',
+      seq: 5,
+      csars: {} as unknown as [],
+    });
+
+    expect(state.getSnapshot('s-lua')?.players).toHaveLength(0);
+    expect(state.getSnapshot('s-lua')?.foothold?.csars).toHaveLength(0);
+    expect(state.getSummary('s-lua')?.paused).toBe(true);
+
+    // Paused server units must NOT be pruned even after >12s
+    state.pruneStale(Date.now() + 60_000);
+    expect(state.getSnapshot('s-lua')?.units).toHaveLength(1);
+  });
 });

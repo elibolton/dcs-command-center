@@ -228,6 +228,9 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
       });
       const data = await res.json();
       if (res.ok && data.ok) {
+        if (data.sessionToken) {
+          localStorage.setItem('dcs_admin_token', data.sessionToken);
+        }
         setApplyResult(data);
       } else {
         setError(data.error || 'Failed to apply configuration');

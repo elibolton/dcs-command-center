@@ -75,6 +75,7 @@ interface InternalServerState {
   startTime: number;
   lastSeen: number;
   simFps?: number;
+  paused: boolean;
   weather?: WeatherInfo;
   blueBullseye?: LatLon;
   redBullseye?: LatLon;
@@ -132,6 +133,19 @@ function isAirCategory(cat: UnitCategory): boolean {
   return cat === 'plane' || cat === 'heli';
 }
 
+/**
+ * DCS's net.lua2json serializes empty Lua tables `{}` as JSON `{}` instead of `[]`.
+ * Normalize empty plain objects into empty arrays so cleared lists (0 players, 0 CSARs, etc.)
+ * properly overwrite stale entries.
+ */
+function asArray<T>(val: unknown): T[] | undefined {
+  if (Array.isArray(val)) return val as T[];
+  if (val && typeof val === 'object' && Object.keys(val as Record<string, unknown>).length === 0) {
+    return [];
+  }
+  return undefined;
+}
+
 function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6_371_000;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -184,6 +198,7 @@ export class WorldStateManager {
         missionTime: 0,
         startTime: 0,
         lastSeen: Date.now(),
+        paused: false,
         players: [],
         units: new Map(),
         weapons: new Map(),
@@ -272,16 +287,18 @@ export class WorldStateManager {
         if (typeof pkt.missionTime === 'number') s.missionTime = pkt.missionTime;
         if (typeof pkt.startTime === 'number') s.startTime = pkt.startTime;
         if (typeof pkt.simFps === 'number' && Number.isFinite(pkt.simFps)) s.simFps = pkt.simFps;
+        if (typeof pkt.paused === 'boolean') s.paused = pkt.paused;
         if (pkt.weather) s.weather = pkt.weather;
         if (pkt.blueBullseye) s.blueBullseye = pkt.blueBullseye;
         if (pkt.redBullseye) s.redBullseye = pkt.redBullseye;
-        if (Array.isArray(pkt.players)) {
-          s.players = pkt.players;
+        const playersArr = asArray<PlayerInfo>(pkt.players);
+        if (playersArr !== undefined) {
+          s.players = playersArr;
           s.playersDirty = true;
           const prevTrack = this.lastPlayerTrackAt.get(s.serverId);
           const deltaSec = prevTrack ? Math.min(10, Math.max(0, (now - prevTrack) / 1000)) : 0;
           this.lastPlayerTrackAt.set(s.serverId, now);
-          if (this.hooks.onPlayersHeartbeat && s.players.length > 0) {
+          if (this.hooks.onPlayersHeartbeat && s.players.length > 0 && !s.paused) {
             const ranks: Record<string, string> = {};
             if (s.foothold) {
               for (const [pn, c] of Object.entries(s.foothold.playerContributions)) {
@@ -315,14 +332,19 @@ export class WorldStateManager {
         fh.active = true;
         if (typeof pkt.blueCredits === 'number') fh.blueCredits = pkt.blueCredits;
         if (typeof pkt.redCredits === 'number') fh.redCredits = pkt.redCredits;
-        if (Array.isArray(pkt.connections)) fh.connections = pkt.connections;
+        const conns = asArray<FootholdConnection>(pkt.connections);
+        if (conns !== undefined) fh.connections = conns;
         if (pkt.playerContributions && typeof pkt.playerContributions === 'object') {
           fh.playerContributions = pkt.playerContributions;
         }
-        if (Array.isArray(pkt.jtacs)) fh.jtacs = pkt.jtacs;
-        if (Array.isArray(pkt.csars)) fh.csars = pkt.csars;
-        if (Array.isArray(pkt.sideMissions)) fh.sideMissions = pkt.sideMissions;
-        if (Array.isArray(pkt.ctldCrates)) fh.ctldCrates = pkt.ctldCrates;
+        const jtacs = asArray<FootholdJtac>(pkt.jtacs);
+        if (jtacs !== undefined) fh.jtacs = jtacs;
+        const csars = asArray<FootholdCsar>(pkt.csars);
+        if (csars !== undefined) fh.csars = csars;
+        const sideMissions = asArray<FootholdSideMission>(pkt.sideMissions);
+        if (sideMissions !== undefined) fh.sideMissions = sideMissions;
+        const ctldCrates = asArray<CtldCrate>(pkt.ctldCrates);
+        if (ctldCrates !== undefined) fh.ctldCrates = ctldCrates;
         if (pkt.supportHints && typeof pkt.supportHints === 'object') {
           fh.supportHints = pkt.supportHints;
         }
@@ -380,7 +402,7 @@ export class WorldStateManager {
   }
 
   private collectBatch(s: InternalServerState, key: string, pkt: UdpBasePacket): unknown[] | null {
-    const items = Array.isArray(pkt.items) ? pkt.items : [];
+    const items = asArray<unknown>(pkt.items) ?? [];
     const total = pkt.batchTotal ?? 1;
     const index = pkt.batchIndex ?? 1;
     const batchId = pkt.batchId ?? pkt.seq;
@@ -846,6 +868,8 @@ export class WorldStateManager {
       if (s.online && now - s.lastSeen > SERVER_OFFLINE_MS) {
         s.online = false;
       }
+      // Never prune units while DCS server is intentionally paused ("pause when empty")
+      if (s.paused) continue;
       for (const [id, u] of s.units.entries()) {
         const limit = isAirCategory(u.cat) ? STALE_AIR_MS : STALE_GROUND_MS;
         if (now - u.updatedAt > limit) {
@@ -917,6 +941,7 @@ export class WorldStateManager {
       weaponCount: s.weapons.size,
       lastSeen: s.lastSeen,
       simFps: s.simFps,
+      paused: s.paused,
       simulated: s.simulated,
       isFoothold: Boolean(s.foothold?.active),
       footholdProgress,

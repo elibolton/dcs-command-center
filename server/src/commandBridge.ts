@@ -29,7 +29,11 @@ export class DcsCommandBridge {
   private socket = dgram.createSocket('udp4');
   private targets = new Map<string, { host: string; port: number; simulated: boolean }>();
 
-  constructor(private readonly token?: string) {}
+  constructor(private token?: string) {}
+
+  public setToken(token?: string): void {
+    this.token = token || undefined;
+  }
 
   public registerTarget(cfg: ManagedServerConfig): void {
     this.targets.set(cfg.serverId, {

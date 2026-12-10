@@ -21,6 +21,10 @@ export class UdpIngestServer {
     this.socket = dgram.createSocket('udp4');
   }
 
+  public setToken(token?: string): void {
+    this.options.token = token || undefined;
+  }
+
   public start(): Promise<void> {
     return new Promise((resolve, reject) => {
       this.socket.on('error', (err) => {

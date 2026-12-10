@@ -399,6 +399,7 @@ export interface ServerSummary {
   weaponCount: number;
   lastSeen: number;
   simFps?: number;
+  paused?: boolean;
   simulated?: boolean;
   isFoothold?: boolean;
   footholdProgress?: { blue: number; red: number; neutral: number; total: number; blueCredits: number };
@@ -465,6 +466,7 @@ export interface UdpBasePacket {
   missionTime?: number;
   startTime?: number;
   simFps?: number;
+  paused?: boolean;
   weather?: WeatherInfo;
   blueBullseye?: LatLon;
   redBullseye?: LatLon;

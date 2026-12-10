@@ -31,10 +31,33 @@ const FREEZE_TIMEOUT_MS = 120_000;
 export class DcsServerManager {
   private servers = new Map<string, ManagedRuntime>();
   private watchdogTimer?: NodeJS.Timeout;
+  private cpuSampleTimer?: NodeJS.Timeout;
+  private prevCpuTotals: { idle: number; total: number } | null = null;
+  private cachedCpuPct = 0;
   private dcsUpdating = false;
   private listeners = new Set<ServerLifecycleListener>();
 
-  constructor(private readonly worldState: WorldStateManager) {}
+  constructor(private readonly worldState: WorldStateManager) {
+    this.sampleCpu();
+    this.cpuSampleTimer = setInterval(() => this.sampleCpu(), 3000);
+  }
+
+  private sampleCpu(): void {
+    let idle = 0;
+    let total = 0;
+    for (const cpu of os.cpus()) {
+      idle += cpu.times.idle;
+      total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+    }
+    if (this.prevCpuTotals) {
+      const dIdle = idle - this.prevCpuTotals.idle;
+      const dTotal = total - this.prevCpuTotals.total;
+      if (dTotal > 0) {
+        this.cachedCpuPct = Math.min(100, Math.max(0, Math.round((1 - dIdle / dTotal) * 100)));
+      }
+    }
+    this.prevCpuTotals = { idle, total };
+  }
 
   public onLifecycleEvent(cb: ServerLifecycleListener): void {
     this.listeners.add(cb);
@@ -92,13 +115,14 @@ export class DcsServerManager {
     for (const rt of this.servers.values()) {
       if (rt.config.simulated || !rt.desiredRunning || !rt.config.autoRestart) continue;
 
-      // Freeze detection: process running for >3 mins, but telemetry silent for >2 mins
+      // Freeze detection: process running for >3 mins, NOT intentionally paused, telemetry silent >2 mins
       const summary = this.worldState.getSummary(rt.config.serverId);
       const uptime = rt.startedAt ? now - rt.startedAt : 0;
       if (
         rt.state === 'running' &&
         uptime > 180_000 &&
         summary &&
+        !summary.paused &&
         now - summary.lastSeen > FREEZE_TIMEOUT_MS
       ) {
         rt.state = 'crashed';
@@ -131,13 +155,10 @@ export class DcsServerManager {
   public getHostTelemetry(): HostTelemetry {
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
-    const load1 = os.loadavg()[0] || 0;
-    const cpuCount = Math.max(1, os.cpus().length);
-    const cpuLoadPct = Math.min(100, Math.round((load1 / cpuCount) * 100));
     return {
       platform: `${os.platform()} ${os.release()}`,
       hostname: os.hostname(),
-      cpuLoadPct,
+      cpuLoadPct: this.cachedCpuPct,
       memUsedPct: Math.round(((totalMem - freeMem) / totalMem) * 100),
       memTotalGb: Math.round((totalMem / 1024 ** 3) * 10) / 10,
       uptimeSec: Math.round(os.uptime()),
@@ -310,5 +331,6 @@ export class DcsServerManager {
 
   public close(): void {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    if (this.cpuSampleTimer) clearInterval(this.cpuSampleTimer);
   }
 }

@@ -14,7 +14,8 @@ export class BackupManager {
   constructor(
     private readonly backupsDir: string,
     private readonly dbPath: string,
-    private readonly getServerConfigs: () => ManagedServerConfig[]
+    private readonly getServerConfigs: () => ManagedServerConfig[],
+    private readonly beforeDbCopy?: () => void
   ) {
     fs.mkdirSync(this.backupsDir, { recursive: true });
   }
@@ -35,7 +36,9 @@ export class BackupManager {
     return null;
   }
 
-  public async createBackup(): Promise<BackupRecord> {
+  public async createBackup(
+    extraSavedGames?: Array<{ id: string; savedGamesPath: string }>
+  ): Promise<BackupRecord> {
     fs.mkdirSync(this.backupsDir, { recursive: true });
     const now = new Date();
     const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -45,26 +48,38 @@ export class BackupManager {
     const itemsIncluded: string[] = [];
 
     try {
-      // 1. Copy SQLite database
+      // 1. Flush WAL and copy SQLite database cleanly
       if (this.dbPath !== ':memory:' && fs.existsSync(this.dbPath)) {
+        this.beforeDbCopy?.();
         fs.copyFileSync(this.dbPath, path.join(stageDir, path.basename(this.dbPath)));
         itemsIncluded.push('dcs-command.db');
       }
 
-      // 2. Copy Foothold Missions/Saves/*.lua + Foothold_Ranks.lua for each DCS server
+      // 2. Copy Foothold Missions/Saves/*.lua + Foothold_Ranks.lua for all configured OR discovered servers
+      const targets = new Map<string, string>();
       for (const cfg of this.getServerConfigs()) {
         const sgPath = this.resolveSavedGamesPath(cfg);
-        if (!sgPath) continue;
+        if (sgPath) targets.set(cfg.serverId, sgPath);
+      }
+      if (extraSavedGames) {
+        for (const extra of extraSavedGames) {
+          if (extra.savedGamesPath && fs.existsSync(extra.savedGamesPath) && !targets.has(extra.id)) {
+            targets.set(extra.id, extra.savedGamesPath);
+          }
+        }
+      }
+
+      for (const [serverId, sgPath] of targets.entries()) {
         const savesDir = path.join(sgPath, 'Missions', 'Saves');
         if (fs.existsSync(savesDir)) {
-          const destSaves = path.join(stageDir, 'saves', cfg.serverId);
+          const destSaves = path.join(stageDir, 'saves', serverId);
           fs.mkdirSync(destSaves, { recursive: true });
           const files = fs.readdirSync(savesDir).filter((f) => f.endsWith('.lua') || f.endsWith('.json'));
           for (const f of files) {
             fs.copyFileSync(path.join(savesDir, f), path.join(destSaves, f));
           }
           if (files.length > 0) {
-            itemsIncluded.push(`${cfg.serverId} (${files.length} saves)`);
+            itemsIncluded.push(`${serverId} (${files.length} saves)`);
           }
         }
       }

@@ -568,6 +568,14 @@ export class CommandDatabase {
     });
   }
 
+  public checkpoint(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore on :memory: databases
+    }
+  }
+
   public close(): void {
     this.db.close();
   }

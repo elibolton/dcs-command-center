@@ -34,7 +34,7 @@ import { WsBroadcastHub } from './wsHub.js';
 const HTTP_PORT = Number(process.env.PORT ?? 8080);
 const UDP_PORT = Number(process.env.UDP_PORT ?? 41234);
 const INGEST_TOKEN = process.env.INGEST_TOKEN ?? '';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? '';
+let adminPassword = process.env.ADMIN_PASSWORD ?? '';
 const ENABLE_MOCK = (process.env.MOCK_DCS ?? 'false').toLowerCase() === 'true';
 const DB_PATH = process.env.DB_PATH ?? path.resolve(__dirname, '../../data/dcs-command.db');
 const BACKUPS_DIR = process.env.BACKUPS_DIR ?? path.resolve(__dirname, '../../data/backups');
@@ -60,13 +60,13 @@ const MIME_TYPES: Record<string, string> = {
 const adminSessions = new Set<string>();
 
 function isAdminAuthorized(req: http.IncomingMessage): boolean {
-  if (!ADMIN_PASSWORD) return true;
+  if (!adminPassword) return true;
   const auth = req.headers.authorization ?? '';
   if (auth.startsWith('Bearer ')) {
     const token = auth.slice(7).trim();
-    if (adminSessions.has(token) || token === ADMIN_PASSWORD) return true;
+    if (adminSessions.has(token) || token === adminPassword) return true;
   }
-  if (req.headers['x-admin-password'] === ADMIN_PASSWORD) return true;
+  if (req.headers['x-admin-password'] === adminPassword) return true;
   return false;
 }
 
@@ -110,7 +110,12 @@ const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
 const serverManager = new DcsServerManager(state);
 const scheduler = new ServerScheduler(state, commandBridge, serverManager);
 const missionManager = new MissionManager(MISSIONS_FALLBACK_DIR, () => serverManager.getConfigs());
-const backupManager = new BackupManager(BACKUPS_DIR, DB_PATH, () => serverManager.getConfigs());
+const backupManager = new BackupManager(
+  BACKUPS_DIR,
+  DB_PATH,
+  () => serverManager.getConfigs(),
+  () => db.checkpoint()
+);
 const logTailer = new DcsLogTailer(() => serverManager.getConfigs());
 const setupManager = new SetupManager(path.resolve(__dirname, '../..'), ENABLE_MOCK);
 const udpIngest = new UdpIngestServer(state, { port: UDP_PORT, token: INGEST_TOKEN || undefined });
@@ -309,7 +314,11 @@ const httpServer = http.createServer(async (req, res) => {
 
     if (p === '/api/setup/backup-now' && method === 'POST') {
       try {
-        const backup = await backupManager.createBackup();
+        const discovered = setupManager.discover().discoveredServers.map((d) => ({
+          id: d.suggestedServerId,
+          savedGamesPath: d.savedGamesPath,
+        }));
+        const backup = await backupManager.createBackup(discovered);
         return sendJson(res, 200, { ok: true, backup });
       } catch (err) {
         return sendJson(res, 500, {
@@ -323,15 +332,27 @@ const httpServer = http.createServer(async (req, res) => {
       try {
         const body = (await readJsonBody(req)) as unknown as SetupApplyPayload;
         const result = setupManager.applySetup(body);
-        // Hot-register newly configured servers into serverManager, scheduler, and commandBridge
-        if (!ENABLE_MOCK && result.managedConfigs.length > 0) {
-          serverManager.loadConfigs(result.managedConfigs);
-          scheduler.initFromConfigs(result.managedConfigs);
-          for (const cfg of result.managedConfigs) {
-            commandBridge.registerTarget(cfg);
+        let sessionToken: string | undefined;
+        // Hot-reload servers, UDP ingest/command token, and admin password live in production mode
+        if (!ENABLE_MOCK) {
+          if (body.ingestToken !== undefined) {
+            udpIngest.setToken(body.ingestToken.trim());
+            commandBridge.setToken(body.ingestToken.trim());
+          }
+          if (body.adminPassword && body.adminPassword.trim()) {
+            adminPassword = body.adminPassword.trim();
+            sessionToken = crypto.randomBytes(24).toString('hex');
+            adminSessions.add(sessionToken);
+          }
+          if (result.managedConfigs.length > 0) {
+            serverManager.loadConfigs(result.managedConfigs);
+            scheduler.initFromConfigs(result.managedConfigs);
+            for (const cfg of result.managedConfigs) {
+              commandBridge.registerTarget(cfg);
+            }
           }
         }
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, { ...result, sessionToken });
       } catch (err) {
         return sendJson(res, 400, {
           ok: false,
@@ -344,14 +365,14 @@ const httpServer = http.createServer(async (req, res) => {
   // --- Admin Auth ---
   if (p === '/api/admin/auth-status' && method === 'GET') {
     return sendJson(res, 200, {
-      authRequired: Boolean(ADMIN_PASSWORD),
+      authRequired: Boolean(adminPassword),
       authorized: isAdminAuthorized(req),
     });
   }
 
   if (p === '/api/admin/login' && method === 'POST') {
     const body = await readJsonBody(req);
-    if (!ADMIN_PASSWORD || body.password === ADMIN_PASSWORD) {
+    if (!adminPassword || body.password === adminPassword) {
       const token = crypto.randomBytes(24).toString('hex');
       adminSessions.add(token);
       return sendJson(res, 200, { ok: true, token });
@@ -642,7 +663,7 @@ async function main() {
       `[HTTP/WS] DCS Command Center listening on http://0.0.0.0:${HTTP_PORT} (static UI: ${hasWebDist ? 'enabled' : 'dev proxy'})`
     );
     if (INGEST_TOKEN) console.log('[UDP Ingest] Shared token authentication enabled.');
-    if (ADMIN_PASSWORD) console.log('[Admin API] Password protection enabled.');
+    if (adminPassword) console.log('[Admin API] Password protection enabled.');
   });
 }
 

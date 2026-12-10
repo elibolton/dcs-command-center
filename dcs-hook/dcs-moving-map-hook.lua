@@ -219,6 +219,7 @@ if not _G.__DCSMovingMap then
              :gsub('\n', '\\n')
              :gsub('\r', '\\r')
              :gsub('\t', '\\t')
+             :gsub('[%z\1-\31]', ' ')
         return '"' .. s .. '"'
     end
 
@@ -1074,6 +1075,7 @@ local function pushMeta()
         missionTime = missionMeta.missionTime or 0,
         startTime = missionMeta.startTime or 0,
         simFps = currentSimFps,
+        paused = (DCS.getPause() == true),
         blueBullseye = missionMeta.blueBullseye,
         redBullseye = missionMeta.redBullseye,
         weather = missionMeta.weather,
@@ -1235,13 +1237,19 @@ end
 
 function callbacks.onPlayerTrySendChat(playerID, msg, all)
     if not DCS.isServer() then return end
+    -- Ignore server host (playerID == 1) and bot-prefixed echoes to prevent chat loops
+    if playerID == 1 then return end
     if not msg or msg == "" then return end
+    local trimmed = tostring(msg):match("^%s*(.-)%s*$") or ""
+    if trimmed == "" then return end
+    if trimmed:sub(1, 10) == "[Discord] " or trimmed:sub(1, 8) == "[Admin] " or trimmed:sub(1, 12) == "[Scheduler] " or trimmed:sub(1, 5) == "[TK] " then
+        return
+    end
     local ok, info = pcall(net.get_player_info, playerID)
     if ok and info then
         local side = "neutral"
         if info.side == 1 then side = "red"
         elseif info.side == 2 then side = "blue" end
-        local trimmed = tostring(msg):match("^%s*(.-)%s*$") or ""
         local isCmd = trimmed:sub(1, 1) == "-"
         sendJsonPacket({
             type = "chat",
@@ -1330,9 +1338,20 @@ end
 function callbacks.onSimulationFrame()
     if not DCS.isServer() then return end
     pollIncomingCommands()
-    if DCS.getPause() then return end
 
     local now = DCS.getRealTime()
+    local isPaused = (DCS.getPause() == true)
+
+    -- Always keep meta heartbeat alive even when paused (e.g. "pause when empty")
+    -- so the relay & crash watchdog know the server is healthy and intentionally paused.
+    if isPaused then
+        if now - lastMeta >= math.max(cfg.metaInterval, 4.0) then
+            lastMeta = now
+            pushMeta()
+        end
+        return
+    end
+
     frameCounter = frameCounter + 1
     if lastFpsTime == 0 then
         lastFpsTime = now
