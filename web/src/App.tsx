@@ -73,6 +73,22 @@ export function App() {
     if (activeView === 'map' && !hasVisitedMap) {
       setHasVisitedMap(true);
     }
+    // Keep URL ?view= in sync so leaving Setup clears ?view=setup even across browser refreshes
+    try {
+      const url = new URL(window.location.href);
+      const current = url.searchParams.get('view');
+      if (activeView === 'map') {
+        if (current) {
+          url.searchParams.delete('view');
+          window.history.replaceState({}, '', url.toString());
+        }
+      } else if (current !== activeView) {
+        url.searchParams.set('view', activeView);
+        window.history.replaceState({}, '', url.toString());
+      }
+    } catch {
+      // ignore history errors
+    }
   }, [activeView, hasVisitedMap]);
 
   // Handle Discord deep links (?server=...&zone=...&view=...)
