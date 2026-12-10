@@ -73,7 +73,7 @@
 ## 3. What Has Been Verified vs. Live Testing Status
 
 ### Verified Passing
-- **Unit Tests:** `npm test` — **16/16 passing** (`server/test/worldState.test.ts` 5/5, `server/test/commandCenter.test.ts` 6/6, `web/src/lib/geo.test.ts` 5/5).
+- **Unit Tests:** `npm test` — **51/51 passing** (46 server across 6 files, including process-level crash tests in `server/test/http.test.ts`; 5 web).
 - **Build & CI:** `npm run build` (`tsc` + `vite build`) clean; GitHub Actions CI (`.github/workflows/ci.yml`) green on Node 24.
 - **Live on Windows Server 2025 (`192.168.4.169:8080`):**
   - Backend running cleanly (~5% VM CPU), Web UI reachable from Mac browser.
@@ -91,6 +91,8 @@
 ---
 
 ## 4. High-Priority Areas for Claude Code Review
+
+> **Status (Dec 2026):** this audit has been completed and fixed in commits `521fcc1`, `15f6e50`, `3da9bf9` and `d4405d4`. The fixes are **not yet deployed** to the Windows VM; see **§6** below. The list is kept for reference.
 
 Please do a thorough, critical audit of the entire codebase, paying special attention to:
 
@@ -126,7 +128,7 @@ Please do a thorough, critical audit of the entire codebase, paying special atte
 ## 5. Useful Commands
 
 ```bash
-# Run all 16 unit tests (server + web)
+# Run all unit tests (server + web)
 npm test
 
 # Production build (TypeScript + Vite)
@@ -135,3 +137,127 @@ npm run build
 # Run locally with 3-server Foothold mock simulator (use PORT=8484 on Mac if :8080 is taken)
 MOCK_DCS=true PORT=8484 node server/dist/index.js
 ```
+
+---
+
+## 6. Deploying the Audit Fixes to the Windows VM
+
+These steps take the VM from `v1.2.2` (`d0f7b8f`) to `main` (`d4405d4` or later). Run everything in an **elevated PowerShell** on `WIN-MFFNCATF2F2`.
+
+**Downtime:**
+- The map and admin console are down for about a minute while the Command Center restarts.
+- Each DCS server must also be restarted to load the new hook, and players on it are disconnected. Do this when the servers are empty.
+
+### 6.1 Back up first
+
+```powershell
+cd C:\dcs-command-center
+git rev-parse --short HEAD          # note this; it's what you roll back to
+$stamp = Get-Date -Format yyyyMMdd-HHmm
+mkdir "C:\dcs-cc-predeploy-$stamp" | Out-Null
+Copy-Item .env, servers.json, data\dcs-command.db "C:\dcs-cc-predeploy-$stamp\"
+```
+
+(Copy the database while the Command Center is stopped if you want a guaranteed-clean copy. Alternatively, use **Admin → Missions & Backups → Create Backup** before stopping it.)
+
+### 6.2 Update and rebuild the Command Center
+
+```powershell
+Stop-ScheduledTask -TaskName DCSCommandCenter   # DCS servers keep running (they are spawned detached)
+cd C:\dcs-command-center
+git pull
+npm install                                     # no new dependencies, but keeps node_modules in sync
+npm run build
+```
+
+### 6.3 Check `.env` before starting
+
+- **`ADMIN_PASSWORD` must be set.** Outside mock mode the admin console no longer runs open without a password. If it's blank, the first start writes a one-time code to `data\setup-code.txt`; use that code to sign in and run Setup.
+- **Quote passwords containing `#`, spaces or quotes**, e.g. `ADMIN_PASSWORD='abc#def'`.
+  - The old code wrote these unquoted, so everything after `#` was dropped. If your password has a `#`, the old version was really using only the part before it.
+  - After quoting, the full password is the one that works. Re-running Guided Setup writes quoted values automatically.
+- **Optional new settings** (defaults shown in `deploy/.env.example`):
+  - `TK_DECAY_PER_DAY`, `TK_SPECTATE_THRESHOLD`
+  - `ADMIN_SESSION_HOURS`
+  - `CHAT_RETENTION_DAYS`, `COMBAT_RETENTION_DAYS`
+  - `BACKUP_KEEP`
+
+### 6.4 Start the Command Center and check it
+
+```powershell
+Start-ScheduledTask -TaskName DCSCommandCenter
+Start-Sleep 5
+Invoke-RestMethod http://127.0.0.1:8080/api/health | ConvertTo-Json -Depth 4
+```
+
+Expect `ok: true`. On the first start, the database migration deletes old `hit` rows from `combat_log`. On a large database this can take a few extra seconds.
+
+### 6.5 Update the hooks, then restart each DCS server
+
+```powershell
+cd C:\dcs-command-center
+.\deploy\update-hooks.ps1
+```
+
+This replaces only `dcs-moving-map-hook.lua`. Configs, Foothold saves, `.miz` files and DCSServerBot files are left alone.
+
+**Restart every DCS server** (Admin → Servers → Restart, or `/server restart` in Discord), **one at a time**:
+- A stop is now graceful. It can take up to ~20s, then falls back to a force-kill. Either result is reported.
+- Until a server has restarted, its old hook still runs. An old hook mis-handles the new split ban list (only the last part's bans apply) and doesn't confirm commands. **Don't leave a server on the old hook.**
+
+### 6.6 Verify on each server
+
+1. **Check the mission collector.** This answers the open question from §4.1.
+
+   ```powershell
+   Get-ChildItem "$env:USERPROFILE\Saved Games\DCS*\Logs\dcs.log" | ForEach-Object {
+     "== $($_.Directory.Parent.Name)"; Select-String -Path $_.FullName -Pattern 'DCSMovingMap' | Select-Object -Last 8
+   }
+   ```
+
+   - `Mission collector injected into 'mission' state.` means units and Foothold data are flowing.
+   - `NO_SSE: missing world,coalition,...` means the `"mission"` state can't see the scripting engine. The map then only gets basic info from the hook, and a bridge (e.g. via `a_do_script`) still has to be built. Send that exact line back to whoever builds it.
+2. **Check the admin console.** Every browser has to sign in once more, because the session store changed. After that, sign-ins survive restarts.
+3. **Kick a test player** from **Admin → Moderation & Watchlist** or with `/kick`. The result should be confirmed (e.g. "kick confirmed by …" or "Player not found"). If it says *"did not confirm"*, the server is still on the old hook or the `INGEST_TOKEN` doesn't match.
+4. **Run `/status` in Discord.** It should answer even with many pilots online. Long lists are now trimmed instead of crashing the bot.
+
+### 6.7 Expected behaviour changes
+
+- **Stats:**
+  - Deaths are counted once per death, and friendly kills no longer add a kill.
+  - Flight time only counts while a pilot is in a slot.
+  - Existing totals are **not** recalculated.
+- **Team-kill points:**
+  - They fade by 10 per day.
+  - One team kill now only warns; a second one moves the player to spectators.
+- **Scheduler:**
+  - Scheduled restarts skip servers an admin stopped on purpose.
+  - "Restart when empty" waits for live data confirming 0 players.
+- **The public map and stats no longer show UCIDs or Discord IDs.** Admins still see them in the console.
+- **Freeze watchdog:** it only force-restarts when telemetry is silent **and** `DCS_server.exe` CPU is flat for 60s. Otherwise it posts one alert and leaves the server running.
+- **After a DCS update,** servers relaunch one at a time, 15s apart.
+
+### 6.8 Rollback
+
+The database changes are additive (a new `admin_sessions` table and a `players.tk_updated_at` column), so the older version still runs on the migrated database.
+
+```powershell
+Stop-ScheduledTask -TaskName DCSCommandCenter
+cd C:\dcs-command-center
+git checkout <hash from 6.1>        # e.g. d0f7b8f
+npm run build
+.\deploy\update-hooks.ps1           # puts the matching old hook back
+Start-ScheduledTask -TaskName DCSCommandCenter
+```
+
+Then restart each DCS server. Use `git checkout main` to go forward again.
+
+### 6.9 Still open after deploying
+
+- **Foothold saves:**
+  - §1 says `MissionScripting.lua` is stock (`io`/`lfs` sanitized), but Foothold normally needs those to write its save files.
+  - Confirm `Saved Games\DCS.*\Missions\Saves\` has timestamps from the current session.
+  - If it doesn't, campaign progress isn't being saved. That was the case before this work too.
+- **Public map visibility:** all F10 marks and red units are visible to anyone with the map URL. Decide whether to hide red units or marks from the public view.
+- **Optional Caddy IP allowlist:** if the map is exposed through Caddy, `deploy/Caddyfile` has a commented-out allowlist for `/api/admin/*` and `/api/setup/*`. Enable it if you only administer from known IPs.
+- **Firewall rule tightening:** `install-windows.ps1` now limits the UDP ingest firewall rule to `LocalSubnet`. Existing installs keep their old rule unless the script is re-run. The hooks talk over `127.0.0.1`, so this only matters if remote hooks were ever intended.

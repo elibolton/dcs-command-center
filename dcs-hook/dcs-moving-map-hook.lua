@@ -1138,6 +1138,22 @@ local function collectPlayers()
     return list
 end
 
+-- When a collector call returns nothing or fails, find out why (once per distinct reason) instead of
+-- silently re-injecting every few seconds. Returns true if the collector table is still present, so
+-- the caller only re-injects when it is really gone.
+local lastCollectorDiag = nil
+local function diagnoseCollector(where, raw, ok)
+    local probe, okProbe = net.dostring_in("mission",
+        "return type(_G.__DCSMovingMap) .. ',' .. type(_G.__DCSMovingMap and _G.__DCSMovingMap.getMeta) .. ',' .. type(world) .. ',' .. type(_G.bc)")
+    local msg = where .. " returned ok=" .. tostring(ok) .. " result=" .. string.sub(tostring(raw), 1, 400)
+        .. " | probe(collector,getMeta,world,bc)=" .. tostring(probe) .. " probeOk=" .. tostring(okProbe)
+    if msg ~= lastCollectorDiag then
+        lastCollectorDiag = msg
+        logInfo("Collector diagnostic: " .. msg)
+    end
+    return okProbe and type(probe) == "string" and probe:sub(1, 5) == "table"
+end
+
 local function pushMeta()
     local missionMeta = nil
     if not missionInjected then
@@ -1151,7 +1167,9 @@ local function pushMeta()
                 missionMeta = decoded
             end
         else
-            missionInjected = false
+            if not diagnoseCollector("getMeta", metaJson, ok) then
+                missionInjected = false
+            end
         end
     end
 
@@ -1232,7 +1250,9 @@ local function pushCategory(msgType, fnCall, extraFields)
     if ok and raw and raw ~= "" then
         sendRawBatchLines(msgType, raw, extraFields)
     elseif not ok then
-        missionInjected = false
+        if not diagnoseCollector(fnCall, raw, ok) then
+            missionInjected = false
+        end
     end
 end
 
