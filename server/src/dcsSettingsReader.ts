@@ -8,26 +8,30 @@ function unescapeLuaString(s: string): string {
 
 /**
  * Pure read-only parser for DCS World's `Saved Games\<Profile>\Config\serverSettings.lua`.
- * Extracts key DCS Local Web GUI metadata (server port, max players, visibility, password flag,
- * pause mode, and configured missionList) without ever modifying the file.
+ * Supports BOTH DCS Dedicated Server bare-key Lua (`port = 10306`, `missionList = { ... }`)
+ * and bracketed Lua (`["port"] = 10306`, `["missionList"] = { [1] = "..." }`).
+ * Never modifies the file.
  */
 export function parseServerSettingsLua(content: string): DcsServerSettingsSummary {
+  const keyPat = (key: string) => `(?:\\["${key}"\\]|\\b${key}\\b)\\s*=\\s*`;
+
   const strField = (key: string): string | undefined => {
-    const m = new RegExp(`\\["${key}"\\]\\s*=\\s*"((?:\\\\.|[^"\\\\])*)"`).exec(content);
+    const m = new RegExp(`${keyPat(key)}"((?:\\\\.|[^"\\\\])*)"`).exec(content);
     return m ? unescapeLuaString(m[1]) : undefined;
   };
   const numField = (key: string): number | undefined => {
-    const m = new RegExp(`\\["${key}"\\]\\s*=\\s*(-?\\d+)`).exec(content);
+    // Matches both unquoted numbers (`port = 10306`) and quoted numbers (`port = "10306"`)
+    const m = new RegExp(`${keyPat(key)}"?(-?\\d+)"?`).exec(content);
     return m ? Number(m[1]) : undefined;
   };
   const boolField = (key: string): boolean | undefined => {
-    const m = new RegExp(`\\["${key}"\\]\\s*=\\s*(true|false)`).exec(content);
+    const m = new RegExp(`${keyPat(key)}(true|false)`).exec(content);
     return m ? m[1] === 'true' : undefined;
   };
 
-  // Extract ["missionList"] = { [1] = "...", [2] = "...", }
+  // Extract missionList = { ... } or ["missionList"] = { ... }
   const missionList: Array<{ index: number; name: string; fullPath: string }> = [];
-  const mlStart = /\["missionList"\]\s*=\s*\{/.exec(content);
+  const mlStart = new RegExp(`${keyPat('missionList')}\\{`).exec(content);
   if (mlStart) {
     const startIdx = mlStart.index + mlStart[0].length;
     let depth = 1;
@@ -39,14 +43,27 @@ export function parseServerSettingsLua(content: string): DcsServerSettingsSummar
       endIdx++;
     }
     const block = content.slice(startIdx, Math.max(startIdx, endIdx - 1));
-    const entryRe = /\[(\d+)\]\s*=\s*"((?:\\.|[^"\\])*)"/g;
+
+    // Match indexed entries `[1] = "..."` OR plain array entries `"..."`
+    const indexedRe = /\[(\d+)\]\s*=\s*"((?:\\.|[^"\\])*)"/g;
     let em: RegExpExecArray | null;
-    while ((em = entryRe.exec(block)) !== null) {
+    while ((em = indexedRe.exec(block)) !== null) {
       const idx = Number(em[1]);
       const fullPath = unescapeLuaString(em[2]);
-      const name = path.win32.basename(fullPath);
-      missionList.push({ index: idx, name, fullPath });
+      missionList.push({ index: idx, name: path.win32.basename(fullPath), fullPath });
     }
+
+    if (missionList.length === 0) {
+      const plainRe = /"((?:\\.|[^"\\])*)"/g;
+      let autoIdx = 1;
+      while ((em = plainRe.exec(block)) !== null) {
+        const fullPath = unescapeLuaString(em[1]);
+        if (fullPath.trim()) {
+          missionList.push({ index: autoIdx++, name: path.win32.basename(fullPath), fullPath });
+        }
+      }
+    }
+
     missionList.sort((a, b) => a.index - b.index);
   }
 
@@ -69,7 +86,7 @@ export function parseServerSettingsLua(content: string): DcsServerSettingsSummar
     hasPassword: password.length > 0,
     listLoop: boolField('listLoop') ?? true,
     listShuffle: boolField('listShuffle') ?? false,
-    currentMissionIdx: numField('current') ?? 1,
+    currentMissionIdx: numField('current') ?? numField('listStartIndex') ?? 1,
     pauseMode: pauseModeLabel,
     missionList,
   };

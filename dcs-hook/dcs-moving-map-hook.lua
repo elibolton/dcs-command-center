@@ -1006,6 +1006,8 @@ end
 return "OK"
 ]=]
 
+local sseState = nil
+local lastInjectErr = nil
 local missionInjected = false
 local lastAir      = 0
 local lastWeapon   = 0
@@ -1014,19 +1016,94 @@ local lastMeta     = 0
 local lastStatic   = 0
 local lastFoothold = 0
 local lastEvent    = 0
+local lastPausedFull = 0
 local frameCounter = 0
 local lastFpsTime  = 0
 local currentSimFps = 0
 
+local function detectSseState()
+    -- DCS Dedicated Server puts the Simulator Scripting Engine (world, coalition, coord, env, _G.bc)
+    -- in the "server" Lua state (whereas "mission" is the Triggers state). Probe both cleanly.
+    local diag = {}
+    for _, st in ipairs({ "server", "mission" }) do
+        local r, ok = net.dostring_in(st, "return (world and coalition and coord) and 'SSE_OK' or 'NO_SSE'")
+        if ok and r == "SSE_OK" then
+            if sseState ~= st then
+                logInfo("Detected Mission Scripting Engine (SSE) state: '" .. st .. "'")
+            end
+            sseState = st
+            return st
+        end
+        diag[#diag + 1] = st .. "=" .. tostring(ok) .. ":" .. tostring(r)
+    end
+    local summary = table.concat(diag, " | ")
+    if lastInjectErr ~= summary then
+        lastInjectErr = summary
+        logInfo("Waiting for SSE state (" .. summary .. ")")
+    end
+    return nil
+end
+
 local function ensureMissionInjected()
-    local res, ok = net.dostring_in("mission", MISSION_COLLECTOR_LUA)
+    local st = sseState or detectSseState()
+    if not st then return false end
+
+    local res, ok = net.dostring_in(st, MISSION_COLLECTOR_LUA)
     if ok then
         missionInjected = true
-        logDebug("Mission collector injected.")
+        lastInjectErr = nil
+        logInfo("Mission collector injected into '" .. st .. "' state.")
+        return true
     else
-        logDebug("Mission collector inject pending: " .. tostring(res))
+        local errMsg = "Inject failed in '" .. st .. "': " .. tostring(res)
+        if lastInjectErr ~= errMsg then
+            lastInjectErr = errMsg
+            logInfo(errMsg)
+        end
+        sseState = nil
+        return false
     end
-    return ok
+end
+
+local function collectHookFallbackMeta()
+    local theatre = "Caucasus"
+    local startTime = 0
+    local weather = nil
+    pcall(function()
+        if DCS.getCurrentMission then
+            local cm = DCS.getCurrentMission()
+            local m = cm and cm.mission
+            if m then
+                if m.theatre and m.theatre ~= "" then theatre = tostring(m.theatre) end
+                if type(m.start_time) == "number" then startTime = m.start_time end
+                if type(m.weather) == "table" then
+                    local w = m.weather
+                    local wind = (w.wind and w.wind.atGround) or {}
+                    local windSpd = tonumber(wind.speed) or 0
+                    local windDir = ((tonumber(wind.dir) or 0) + 180) % 360
+                    local tempC = (w.season and tonumber(w.season.temperature)) or 20
+                    local qnhMm = tonumber(w.qnh) or 760
+                    local cloudBaseM = (w.clouds and tonumber(w.clouds.base)) or 0
+                    weather = {
+                        windDir = math.floor(windDir + 0.5),
+                        windKts = math.floor(windSpd * 1.94384 + 0.5),
+                        tempC = math.floor(tempC * 10 + 0.5) / 10,
+                        qnhHpa = math.floor(qnhMm * 1.33322 + 0.5),
+                        qnhInHg = math.floor((qnhMm / 25.4) * 100 + 0.5) / 100,
+                        cloudBaseFt = math.floor(cloudBaseM * 3.28084 + 0.5),
+                    }
+                end
+            end
+        end
+    end)
+    local mTime = 0
+    pcall(function() mTime = DCS.getModelTime() or 0 end)
+    return {
+        theatre = theatre,
+        startTime = startTime,
+        missionTime = mTime,
+        weather = weather,
+    }
 end
 
 local function collectPlayers()
@@ -1053,13 +1130,26 @@ local function collectPlayers()
 end
 
 local function pushMeta()
-    local metaJson, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
-    if not ok or not metaJson or metaJson == "" then
+    local missionMeta = nil
+    if not missionInjected then
         ensureMissionInjected()
-        return
     end
-    local okDec, missionMeta = pcall(net.json2lua, metaJson)
-    if not okDec or type(missionMeta) ~= "table" then return end
+    if missionInjected and sseState then
+        local metaJson, ok = net.dostring_in(sseState, "return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
+        if ok and metaJson and metaJson ~= "" then
+            local okDec, decoded = pcall(net.json2lua, metaJson)
+            if okDec and type(decoded) == "table" then
+                missionMeta = decoded
+            end
+        else
+            missionInjected = false
+        end
+    end
+
+    -- Always fall back to DCS Hook API metadata so the server NEVER drops offline while paused/loading
+    if not missionMeta then
+        missionMeta = collectHookFallbackMeta()
+    end
 
     local missionName = "Unknown Mission"
     pcall(function()
@@ -1084,7 +1174,8 @@ local function pushMeta()
 end
 
 local function pushFoothold()
-    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
+    if not sseState then return end
+    local raw, ok = net.dostring_in(sseState, "return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
     if not ok or not raw or raw == "" then return end
     local okDec, fh = pcall(net.json2lua, raw)
     if not okDec or type(fh) ~= "table" then return end
@@ -1129,7 +1220,8 @@ local function pushFoothold()
 end
 
 local function pushCategory(msgType, fnCall, extraFields)
-    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and " .. fnCall .. " or ''")
+    if not sseState then return end
+    local raw, ok = net.dostring_in(sseState, "return _G.__DCSMovingMap and " .. fnCall .. " or ''")
     if ok and raw and raw ~= "" then
         sendRawBatchLines(msgType, raw, extraFields)
     elseif not ok then
@@ -1174,7 +1266,7 @@ local function pollIncomingCommands()
                 elseif action == "broadcast" and cmd.message then
                     local msg = tostring(cmd.message):gsub("\\", "\\\\"):gsub("'", "\\'")
                     local dur = tonumber(cmd.duration) or 15
-                    pcall(net.dostring_in, "mission", "trigger.action.outText('" .. msg .. "', " .. tostring(dur) .. ", false)")
+                    pcall(net.dostring_in, sseState or "server", "trigger.action.outText('" .. msg .. "', " .. tostring(dur) .. ", false)")
                     pcall(net.send_chat, tostring(cmd.message), true)
                 elseif action == "kick" and cmd.target then
                     local pid = findPlayerId(cmd.target)
@@ -1291,7 +1383,9 @@ function callbacks.onMissionLoadEnd()
     if not DCS.isServer() then return end
     logInfo("Mission loaded — resetting map state & injecting collector.")
     missionInjected = false
-    lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent = 0, 0, 0, 0, 0, 0, 0
+    sseState = nil
+    lastInjectErr = nil
+    lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent, lastPausedFull = 0, 0, 0, 0, 0, 0, 0, 0
 
     sendJsonPacket({
         type = "mission_reset",
@@ -1301,9 +1395,13 @@ function callbacks.onMissionLoadEnd()
 
     if ensureMissionInjected() then
         pushMeta()
+        pushCategory("units", "_G.__DCSMovingMap.getAirUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "air" })
+        pushCategory("units", "_G.__DCSMovingMap.getGroundUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "ground" })
         pushCategory("airbases", "_G.__DCSMovingMap.getAirbases(" .. tostring(cfg.batchSize) .. ")")
         pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
         pushFoothold()
+    else
+        pushMeta()
     end
 end
 
@@ -1343,11 +1441,20 @@ function callbacks.onSimulationFrame()
     local isPaused = (DCS.getPause() == true)
 
     -- Always keep meta heartbeat alive even when paused (e.g. "pause when empty")
-    -- so the relay & crash watchdog know the server is healthy and intentionally paused.
+    -- and push a gentle full snapshot every 12s while paused so the F10 Map & Foothold
+    -- dashboard remain populated even with 0 players online.
     if isPaused then
         if now - lastMeta >= math.max(cfg.metaInterval, 4.0) then
             lastMeta = now
             pushMeta()
+        end
+        if missionInjected and (now - lastPausedFull >= 12.0) then
+            lastPausedFull = now
+            pushCategory("units", "_G.__DCSMovingMap.getAirUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "air" })
+            pushCategory("units", "_G.__DCSMovingMap.getGroundUnits(" .. tostring(cfg.batchSize) .. ")", { scope = "ground" })
+            pushCategory("airbases", "_G.__DCSMovingMap.getAirbases(" .. tostring(cfg.batchSize) .. ")")
+            pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
+            pushFoothold()
         end
         return
     end

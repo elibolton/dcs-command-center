@@ -384,5 +384,30 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
     expect(parsed.pauseMode).toBe('Resume with clients');
     expect(parsed.missionList).toHaveLength(2);
     expect(parsed.missionList[1].name).toBe('Foothold_AF_6.6.0.miz');
+
+    // Also verify real DCS Dedicated Server bare-key format (no ["key"] brackets)
+    const bareSample = `cfg = {
+      current = 2,
+      name = "PG Server",
+      port = 10306,
+      maxPlayers = 28,
+      isPublic = true,
+      password = "",
+      missionList = {
+        "C:\\\\Users\\\\Administrator\\\\Saved Games\\\\DCS.server1\\\\Missions\\\\Training.miz",
+        "C:\\\\Users\\\\Administrator\\\\Saved Games\\\\DCS.server1\\\\Missions\\\\Foothold_PG_6.5.0.miz",
+      },
+      advanced = {
+        resume_mode = 2,
+      },
+    }`;
+    const parsedBare = parseServerSettingsLua(bareSample);
+    expect(parsedBare.dcsServerName).toBe('PG Server');
+    expect(parsedBare.port).toBe(10306);
+    expect(parsedBare.maxPlayers).toBe(28);
+    expect(parsedBare.hasPassword).toBe(false);
+    expect(parsedBare.currentMissionIdx).toBe(2);
+    expect(parsedBare.missionList).toHaveLength(2);
+    expect(parsedBare.missionList[1].name).toBe('Foothold_PG_6.5.0.miz');
   });
 });
