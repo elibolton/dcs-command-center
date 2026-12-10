@@ -1062,8 +1062,11 @@ local currentSimFps = 0
 -- showed that state has no world/coalition/timer/env and no Foothold `bc`; its only way into the
 -- scripting engine is a_do_script() — the same thing a trigger "DO SCRIPT" action (and DCSServerBot)
 -- uses. So every collector call is wrapped: the trigger state runs a_do_script(code); the code runs in
--- the SSE under pcall and leaves its string result in `string.__dcsmm_out` (the `string` library table
--- is shared by both environments of the same Lua state); the trigger state then returns it.
+-- the SSE under pcall, then hands its string result back with the SSE's own
+-- net.dostring_in("mission", "string.__dcsmm_out = ...") — live probes showed the SSE is a separate Lua
+-- state (no shared tables, a_do_script returns nil) that does have net.dostring_in. The trigger state
+-- then returns `string.__dcsmm_out` to the hook. The shared-table / return-value paths remain as
+-- fallbacks for DCS builds where both run in one state.
 --
 -- Returns (result, ok) like net.dostring_in. Errors inside the SSE come back as ok=false.
 -- IMPORTANT: NEVER call net.dostring_in("server", ...) from a GameGUI hook — it causes a
@@ -1103,11 +1106,17 @@ local function probeBridge()
 end
 
 local function sseCall(code)
-    local inner = "string.__dcsmm_out = nil "
-        .. "local __ok, __r = pcall(function() " .. code .. "\nend) "
-        .. "if __ok then string.__dcsmm_out = (__r == nil) and '' or tostring(__r) "
-        .. "else string.__dcsmm_out = '" .. SSE_ERR_PREFIX .. "' .. tostring(__r) end "
-        .. "return string.__dcsmm_out"
+    local inner = "local __ok, __r = pcall(function() " .. code .. "\nend) "
+        .. "local __out "
+        .. "if __ok then __out = (__r == nil) and '' or tostring(__r) "
+        .. "else __out = '" .. SSE_ERR_PREFIX .. "' .. tostring(__r) end "
+        -- The scripting engine is a separate Lua state (confirmed live), so hand the result back to the
+        -- trigger state with the engine's own net.dostring_in; the trigger state picks it up below.
+        .. "if net and net.dostring_in then "
+        .. "net.dostring_in('mission', 'string.__dcsmm_out = ' .. string.format('%q', __out)) "
+        .. "end "
+        .. "string.__dcsmm_out = __out "
+        .. "return __out"
     local outer = "if type(a_do_script) ~= 'function' then return '" .. SSE_ERR_PREFIX .. "a_do_script unavailable' end "
         .. "string.__dcsmm_out = nil "
         .. "local __r = a_do_script(" .. string.format("%q", inner) .. ") "
