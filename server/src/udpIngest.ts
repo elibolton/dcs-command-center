@@ -28,7 +28,9 @@ export class UdpIngestServer {
     private readonly state: WorldStateManager,
     private readonly options: UdpIngestOptions
   ) {
-    this.socket = dgram.createSocket('udp4');
+    // A ground-unit snapshot on a big Foothold map is ~100 datagrams in one burst; the OS default
+    // receive buffer (small on Windows) drops some, and one lost part discards the whole batch.
+    this.socket = dgram.createSocket({ type: 'udp4', recvBufferSize: 4 * 1024 * 1024 });
   }
 
   public setToken(token?: string): void {

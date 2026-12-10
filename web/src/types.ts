@@ -292,7 +292,7 @@ export interface ServerLiveDetails {
 export interface ManagedServerStatus {
   serverId: string;
   serverName: string;
-  state: 'running' | 'stopped' | 'starting' | 'updating' | 'crashed';
+  state: 'running' | 'stopped' | 'starting' | 'stopping' | 'updating' | 'crashed';
   pid: number | null;
   ramMb?: number;
   startedAt: number | null;

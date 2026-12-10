@@ -92,6 +92,7 @@ end
 local udp = nil
 local cmdUdp = nil
 local bannedUcids = {} -- [ucid] = reason
+local pendingBanSync = nil -- staging area for multi-part sync_bans
 
 local function initUdp()
     if udp then
@@ -151,6 +152,10 @@ local function sendJsonPacket(packetTable)
     end
     local ok, encoded = pcall(net.lua2json, packetTable)
     if ok and encoded then
+        if #encoded > 65000 then
+            logInfo("WARN: dropped oversized " .. tostring(packetTable.type) .. " packet (" .. tostring(#encoded) .. " bytes)")
+            return
+        end
         pcall(function() udp:send(encoded) end)
     end
 end
@@ -202,9 +207,22 @@ end
 -- Pure Lua, zero io/os/lfs usage, safe under default MissionScripting.lua
 -- =============================================================================
 local MISSION_COLLECTOR_LUA = [=[
+-- Diagnostic guard: report exactly which Simulator Scripting Engine globals this Lua state lacks,
+-- instead of erroring halfway through setup. The hook logs this string to dcs.log.
+local __missing = {}
+for _, gname in ipairs({ "world", "coalition", "coord", "timer", "env", "Group", "Unit", "StaticObject" }) do
+    if _G[gname] == nil then __missing[#__missing + 1] = gname end
+end
+if #__missing > 0 then
+    return "NO_SSE: missing " .. table.concat(__missing, ",")
+        .. " (bc=" .. type(_G.bc) .. ", a_do_script=" .. type(_G.a_do_script) .. ")"
+end
+
 if not _G.__DCSMovingMap then
     local M = {}
-    _G.__DCSMovingMap = M
+    -- NOTE: _G.__DCSMovingMap is only published at the very END of this block. Setting it first meant
+    -- a failure part-way through (e.g. world.addEventHandler) left a half-built table behind, and every
+    -- retry then skipped setup and reported "OK" while all collector functions were missing.
 
     M.weapons = {}
     M.events = {}
@@ -834,27 +852,40 @@ if not _G.__DCSMovingMap then
             end
 
             -- Leka Foothold stores bc.playerContributions[coalitionSide][playerName] = unclaimedCredits
+            local credByName = {}
             if type(bc.playerContributions) == "table" then
                 for _, sideId in ipairs({ 2, 1 }) do
                     local tbl = bc.playerContributions[sideId]
                     if type(tbl) == "table" then
                         for pName, cr in pairs(tbl) do
-                            addPlayerContrib(tostring(pName), tonumber(cr) or 0)
+                            local n = tostring(pName)
+                            if credByName[n] == nil then credByName[n] = tonumber(cr) or 0 end
                         end
                     end
                 end
             end
-            -- Also include online players who have 0 unclaimed credits so their rank still displays
+            -- 1) Online players are always included (so their rank displays, even at 0 credits)
             for _, sideId in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
                 local okP, players = pcall(coalition.getPlayers, sideId)
                 if okP and players then
                     for _, u in ipairs(players) do
                         local okN, pn = pcall(function() return u:getPlayerName() end)
                         if okN and pn and pn ~= "" then
-                            addPlayerContrib(pn, 0)
+                            addPlayerContrib(pn, credByName[pn] or 0)
                         end
                     end
                 end
+            end
+            -- 2) Offline pilots: only the top N by unbanked credits. A long campaign can accumulate
+            --    hundreds of entries, which would push foothold_meta past the 64 KB UDP datagram limit.
+            local MAX_OFFLINE_CONTRIBS = 100
+            local rest = {}
+            for n, c in pairs(credByName) do
+                if not seenPlayers[n] and c > 0 then rest[#rest + 1] = { n = n, c = c } end
+            end
+            table.sort(rest, function(a, b) return a.c > b.c end)
+            for i = 1, math.min(#rest, MAX_OFFLINE_CONTRIBS) do
+                addPlayerContrib(rest[i].n, rest[i].c)
             end
         end)
 
@@ -1002,6 +1033,8 @@ if not _G.__DCSMovingMap then
             .. ',"supportHints":{' .. table.concat(supportHintsJson, ",") .. '}'
             .. '}'
     end
+
+    _G.__DCSMovingMap = M
 end
 return "OK"
 ]=]
@@ -1024,13 +1057,15 @@ local function ensureMissionInjected()
     -- IMPORTANT: NEVER call net.dostring_in("server", ...) from a GameGUI hook — it causes a
     -- C++ 0xC0000005 access violation in DCS_server.exe. Only use the "mission" state.
     local res, ok = net.dostring_in("mission", MISSION_COLLECTOR_LUA)
-    if ok then
+    -- Success only when the collector itself reports "OK": a "NO_SSE: missing ..." result means this
+    -- Lua state does not expose the scripting engine (logged once so it is visible in dcs.log).
+    if ok and res == "OK" then
         missionInjected = true
         lastInjectErr = nil
         logInfo("Mission collector injected into 'mission' state.")
         return true
     else
-        local errMsg = "Mission collector inject failed: " .. tostring(res)
+        local errMsg = "Mission collector inject failed (ok=" .. tostring(ok) .. "): " .. tostring(res)
         if lastInjectErr ~= errMsg then
             lastInjectErr = errMsg
             logInfo(errMsg)
@@ -1220,7 +1255,9 @@ end
 local function pollIncomingCommands()
     if not cmdUdp then return end
     for _ = 1, 10 do
-        local data = cmdUdp:receive()
+        -- Ask for the largest datagram; older LuaSocket builds still cap this at 8 KB,
+        -- which is why the Command Center splits sync_bans into small parts.
+        local data = cmdUdp:receive(65507)
         if not data then break end
         local okDec, cmd = pcall(net.json2lua, data)
         if okDec and type(cmd) == "table" then
@@ -1264,11 +1301,36 @@ local function pollIncomingCommands()
                     bannedUcids[tostring(cmd.ucid)] = nil
                     logInfo("Removed UCID ban: " .. tostring(cmd.ucid))
                 elseif action == "sync_bans" and type(cmd.bans) == "table" then
-                    bannedUcids = {}
-                    for ucid, reason in pairs(cmd.bans) do
-                        bannedUcids[tostring(ucid)] = tostring(reason or "Banned")
+                    local parts = tonumber(cmd.parts) or 1
+                    if parts <= 1 then
+                        local fresh = {}
+                        for ucid, reason in pairs(cmd.bans) do
+                            fresh[tostring(ucid)] = tostring(reason or "Banned")
+                        end
+                        bannedUcids = fresh
+                        pendingBanSync = nil
+                        logDebug("Synced UCID ban list.")
+                    else
+                        -- Multi-part sync: stage all parts, then swap atomically. If a part is lost,
+                        -- the previous complete list stays active until the next sync.
+                        local sid = tostring(cmd.syncId)
+                        if not pendingBanSync or pendingBanSync.id ~= sid then
+                            pendingBanSync = { id = sid, parts = parts, got = {}, count = 0, bans = {} }
+                        end
+                        local part = tonumber(cmd.part) or 1
+                        if not pendingBanSync.got[part] then
+                            pendingBanSync.got[part] = true
+                            pendingBanSync.count = pendingBanSync.count + 1
+                            for ucid, reason in pairs(cmd.bans) do
+                                pendingBanSync.bans[tostring(ucid)] = tostring(reason or "Banned")
+                            end
+                        end
+                        if pendingBanSync.count >= pendingBanSync.parts then
+                            bannedUcids = pendingBanSync.bans
+                            pendingBanSync = nil
+                            logDebug("Synced UCID ban list (" .. tostring(parts) .. " parts).")
+                        end
                     end
-                    logDebug("Synced UCID ban list.")
                 elseif action == "load_mission" and cmd.missionPath then
                     logInfo("Loading mission: " .. tostring(cmd.missionPath))
                     pcall(net.load_mission, tostring(cmd.missionPath))

@@ -325,6 +325,11 @@ state.setHooks({
   onZoneFlipped: (_serverId, serverName, zoneName, fromSide, toSide) => {
     void discordBot.notifyZoneFlip(serverName, zoneName, fromSide, toSide);
   },
+  // The hook's ban list lives in memory and is empty after DCS restarts: push it the moment the
+  // server reports in, instead of leaving a window of up to 30s where banned players can join.
+  onServerOnline: (serverId) => {
+    commandBridge.syncBans(db.getBanMap(), serverId);
+  },
 });
 
 scheduler.setNotifier((title, detail) => {
@@ -343,8 +348,7 @@ serverManager.onLifecycleEvent((ev) => {
 
 // Periodically purge expired temp-bans & sync active bans to all live DCS servers
 const banSyncTimer = setInterval(() => {
-  const bans = db.getBanMap();
-  commandBridge.broadcastToAll({ action: 'sync_bans', bans });
+  commandBridge.syncBans(db.getBanMap());
 }, 30_000);
 
 const httpServer = http.createServer((req, res) => {
@@ -783,7 +787,18 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     if (p === '/api/admin/dcs-update' && method === 'POST') {
-      return sendJson(res, 200, await serverManager.runDcsUpdater());
+      if (serverManager.getHostTelemetry().dcsUpdating) {
+        return sendJson(res, 409, { ok: false, detail: 'DCS update is already in progress.' });
+      }
+      // The updater runs for minutes; respond now and report the outcome via lifecycle/Discord alerts.
+      void serverManager
+        .runDcsUpdater()
+        .then((r) => void discordBot.sendAlert(`${r.ok ? '✅' : '❌'} DCS Update`, r.detail, r.ok ? 0x22c55e : 0xef4444))
+        .catch((err) => console.error('[ServerManager] DCS update failed:', err));
+      return sendJson(res, 200, {
+        ok: true,
+        detail: 'DCS update started — servers will stop, update, and relaunch one at a time. Progress appears in Discord alerts and the server cards.',
+      });
     }
 
     if (p === '/api/admin/chat' && method === 'POST') {
@@ -900,7 +915,7 @@ async function main() {
   if (mockSim) {
     mockSim.start();
   }
-  await discordBot.start();
+  // Serve the map & admin console first; Discord is optional and must never block or abort startup.
   httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
     console.log(
       `[HTTP/WS] DCS Command Center listening on http://0.0.0.0:${HTTP_PORT} (static UI: ${hasWebDist ? 'enabled' : 'dev proxy'})`
@@ -908,6 +923,7 @@ async function main() {
     if (INGEST_TOKEN) console.log('[UDP Ingest] Shared token authentication enabled.');
     if (adminPassword) console.log('[Admin API] Password protection enabled.');
   });
+  discordBot.start().catch((err) => console.error('[Discord] Bot failed to start:', err));
 }
 
 // Last-resort guard: log stray promise rejections instead of letting Node 24 terminate the whole Command Center.

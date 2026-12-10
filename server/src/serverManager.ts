@@ -14,9 +14,26 @@ export interface WindowsProcessEntry {
   Name: string;
   CommandLine: string | null;
   WorkingSetSize?: number;
+  /** Total user + kernel CPU time consumed by the process, in milliseconds. */
+  CpuTimeMs?: number;
 }
 
-export type ProcessScanner = () => Promise<WindowsProcessEntry[]>;
+/** Resolves to the list of running DCS processes, or `null` when the scan itself failed. */
+export type ProcessScanner = () => Promise<WindowsProcessEntry[] | null>;
+
+/** Asks a process to exit (`force=false`) or kills it outright (`force=true`). */
+export type ProcessKiller = (pid: number, force: boolean) => Promise<void>;
+
+export interface DcsServerManagerOptions {
+  configFilePath?: string;
+  processScanner?: ProcessScanner;
+  processKiller?: ProcessKiller;
+  isPidAlive?: (pid: number) => boolean;
+  /** How long to wait for a graceful exit before force-killing, and for the force-kill itself. */
+  stopTimeoutsMs?: { graceful: number; force: number };
+  /** Delay between stop and start during a restart. */
+  restartDelayMs?: number;
+}
 
 interface ManagedRuntime {
   config: ManagedServerConfig;
@@ -29,6 +46,11 @@ interface ManagedRuntime {
   restarts: number;
   proc: ChildProcess | null;
   lastError?: string;
+  /** True while a start/stop/restart is in progress; serializes lifecycle actions per server. */
+  busy: boolean;
+  /** CPU-progress tracking used to tell a frozen DCS apart from a broken telemetry hook. */
+  cpu?: { prevMs: number; prevAt: number; stalledSince: number | null; sampled: boolean };
+  freezeAlerted: boolean;
 }
 
 export type ServerLifecycleListener = (event: {
@@ -38,7 +60,62 @@ export type ServerLifecycleListener = (event: {
   detail: string;
 }) => void;
 
+type ActionResult = { ok: boolean; detail: string };
+
 const FREEZE_TIMEOUT_MS = 120_000;
+/** CPU must be flat for this long (while telemetry is silent) before we treat DCS as frozen. */
+const CPU_STALL_CONFIRM_MS = 60_000;
+/** Below this share of one core over a sample window, the process is considered not progressing. */
+const CPU_STALL_RATIO = 0.005;
+/** Minimum spacing between PowerShell process scans from the watchdog. */
+const SCAN_INTERVAL_MS = 30_000;
+const UPDATE_RELAUNCH_STAGGER_MS = 15_000;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM means the process exists but belongs to another privilege context
+    return code === 'EPERM';
+  }
+}
+
+/** Runs a command to completion. Never throws and never leaves an unhandled 'error' event. */
+function runCommand(cmd: string, args: string[]): Promise<{ code: number | null; error?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v: { code: number | null; error?: string }) => {
+      if (!settled) {
+        settled = true;
+        resolve(v);
+      }
+    };
+    try {
+      const child = spawn(cmd, args, { stdio: 'ignore', windowsHide: true });
+      child.once('error', (err) => done({ code: null, error: err.message }));
+      child.once('exit', (code) => done({ code }));
+    } catch (err) {
+      done({ code: null, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}
+
+async function defaultKiller(pid: number, force: boolean): Promise<void> {
+  if (process.platform === 'win32') {
+    // Without /F, taskkill asks the process to close (WM_CLOSE) so DCS can shut down cleanly.
+    await runCommand('taskkill', ['/PID', String(pid), '/T', ...(force ? ['/F'] : [])]);
+    return;
+  }
+  try {
+    process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
+  } catch {
+    // already gone
+  }
+}
 
 export class DcsServerManager {
   private servers = new Map<string, ManagedRuntime>();
@@ -51,13 +128,23 @@ export class DcsServerManager {
   private listeners = new Set<ServerLifecycleListener>();
   private configFilePath?: string;
   private processScanner: ProcessScanner;
+  private processKiller: ProcessKiller;
+  private pidAlive: (pid: number) => boolean;
+  private stopTimeouts: { graceful: number; force: number };
+  private restartDelayMs?: number;
+  private healthRunning = false;
+  private lastScan: { at: number; pids: Set<number> } | null = null;
 
   constructor(
     private readonly worldState: WorldStateManager,
-    options?: { configFilePath?: string; processScanner?: ProcessScanner }
+    options?: DcsServerManagerOptions
   ) {
     this.configFilePath = options?.configFilePath;
     this.processScanner = options?.processScanner ?? (() => DcsServerManager.scanWindowsDcsProcesses());
+    this.processKiller = options?.processKiller ?? defaultKiller;
+    this.pidAlive = options?.isPidAlive ?? defaultIsPidAlive;
+    this.stopTimeouts = options?.stopTimeoutsMs ?? { graceful: 20_000, force: 15_000 };
+    this.restartDelayMs = options?.restartDelayMs;
     this.sampleCpu();
     this.cpuSampleTimer = setInterval(() => this.sampleCpu(), 3000);
   }
@@ -86,17 +173,22 @@ export class DcsServerManager {
     return target === 'dcs';
   }
 
-  private static scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[]> {
+  private static scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[] | null> {
     if (process.platform !== 'win32') return Promise.resolve([]);
     const psCmd =
-      "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine,WorkingSetSize | ConvertTo-Json -Compress";
+      "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress";
     return new Promise((resolve) => {
       execFile(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-        { timeout: 6000, windowsHide: true },
+        { timeout: 10_000, windowsHide: true },
         (err, stdout) => {
-          if (err || !stdout || !stdout.trim()) {
+          if (err) {
+            // Distinguish "scan failed" from "no DCS running" so a PowerShell hiccup is never read as a crash
+            resolve(null);
+            return;
+          }
+          if (!stdout || !stdout.trim()) {
             resolve([]);
             return;
           }
@@ -106,30 +198,25 @@ export class DcsServerManager {
             resolve(
               list
                 .filter((p) => p && typeof p.ProcessId === 'number')
-                .map((p) => ({
-                  ProcessId: Number(p.ProcessId),
-                  Name: String(p.Name ?? ''),
-                  CommandLine: typeof p.CommandLine === 'string' ? p.CommandLine : null,
-                  WorkingSetSize: typeof p.WorkingSetSize === 'number' ? Number(p.WorkingSetSize) : undefined,
-                }))
+                .map((p) => {
+                  const k = Number(p.KernelModeTime);
+                  const u = Number(p.UserModeTime);
+                  return {
+                    ProcessId: Number(p.ProcessId),
+                    Name: String(p.Name ?? ''),
+                    CommandLine: typeof p.CommandLine === 'string' ? p.CommandLine : null,
+                    WorkingSetSize: typeof p.WorkingSetSize === 'number' ? Number(p.WorkingSetSize) : undefined,
+                    // Win32_Process CPU times are in 100-nanosecond units
+                    CpuTimeMs: Number.isFinite(k) && Number.isFinite(u) ? (k + u) / 10_000 : undefined,
+                  };
+                })
             );
           } catch {
-            resolve([]);
+            resolve(null);
           }
         }
       );
     });
-  }
-
-  private static isPidAlive(pid: number): boolean {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      // EPERM means the process exists but belongs to another privilege context
-      return code === 'EPERM';
-    }
   }
 
   private persistConfigs(): void {
@@ -137,7 +224,10 @@ export class DcsServerManager {
     const configs = this.getConfigs();
     if (configs.length === 0 || configs.every((c) => c.simulated)) return;
     try {
-      fs.writeFileSync(this.configFilePath, JSON.stringify(configs, null, 2) + '\n', 'utf8');
+      // Write-then-rename so a crash mid-write can never leave a truncated servers.json
+      const tmp = `${this.configFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(configs, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, this.configFilePath);
     } catch (err) {
       console.error(`[ServerManager] Failed persisting ${this.configFilePath}:`, err);
     }
@@ -195,8 +285,38 @@ export class DcsServerManager {
         startedAt: cfg.simulated ? Date.now() - 4_300_000 : (prev?.startedAt ?? null),
         restarts: prev?.restarts ?? 0,
         proc: prev?.proc ?? null,
+        busy: prev?.busy ?? false,
+        cpu: prev?.cpu,
+        freezeAlerted: prev?.freezeAlerted ?? false,
       });
     }
+  }
+
+  private recordCpuSample(rt: ManagedRuntime, entry: WindowsProcessEntry, now: number): void {
+    if (typeof entry.CpuTimeMs !== 'number') return;
+    const prev = rt.cpu;
+    if (!prev) {
+      rt.cpu = { prevMs: entry.CpuTimeMs, prevAt: now, stalledSince: null, sampled: false };
+      return;
+    }
+    const windowMs = now - prev.prevAt;
+    if (windowMs < 5_000) return;
+    const progressing = entry.CpuTimeMs - prev.prevMs >= windowMs * CPU_STALL_RATIO;
+    rt.cpu = {
+      prevMs: entry.CpuTimeMs,
+      prevAt: now,
+      stalledSince: progressing ? null : (prev.stalledSince ?? prev.prevAt),
+      sampled: true,
+    };
+  }
+
+  /** A tracked PID is only "alive" if it exists AND (when we have a fresh scan) is still a DCS process. */
+  private isTrackedPidAlive(pid: number): boolean {
+    if (!this.pidAlive(pid)) return false;
+    if (this.lastScan && Date.now() - this.lastScan.at < SCAN_INTERVAL_MS * 2) {
+      return this.lastScan.pids.has(pid); // guards against Windows reusing the PID for another process
+    }
+    return true;
   }
 
   /**
@@ -205,25 +325,31 @@ export class DcsServerManager {
    */
   public async adoptRunningProcesses(): Promise<number> {
     const running = await this.processScanner();
+    if (running === null) return 0; // scan failed: change nothing
+    const now = Date.now();
+    this.lastScan = { at: now, pids: new Set(running.map((p) => p.ProcessId)) };
     if (running.length === 0) return 0;
 
     let adoptedCount = 0;
     for (const rt of this.servers.values()) {
-      if (rt.config.simulated || !rt.config.savedGamesName) continue;
+      // Never touch a server mid start/stop: a dying process must not be re-adopted as "running"
+      if (rt.config.simulated || !rt.config.savedGamesName || rt.busy) continue;
 
-      // Refresh RAM for already-tracked PIDs
-      if (rt.pid && DcsServerManager.isPidAlive(rt.pid)) {
+      if (rt.pid) {
         const byPid = running.find((p) => p.ProcessId === rt.pid);
-        if (byPid?.WorkingSetSize) {
-          rt.ramMb = Math.round(byPid.WorkingSetSize / (1024 * 1024));
+        if (byPid) {
+          if (byPid.WorkingSetSize) rt.ramMb = Math.round(byPid.WorkingSetSize / (1024 * 1024));
+          this.recordCpuSample(rt, byPid, now);
+          continue;
         }
-        continue;
+        // Our own child: its 'exit' handler owns the state transition
+        if (rt.proc) continue;
       }
 
       const match = running.find((p) =>
         DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
       );
-      if (match) {
+      if (match && match.ProcessId !== rt.pid) {
         rt.pid = match.ProcessId;
         rt.ramMb = match.WorkingSetSize ? Math.round(match.WorkingSetSize / (1024 * 1024)) : undefined;
         rt.proc = null;
@@ -232,6 +358,8 @@ export class DcsServerManager {
         rt.adopted = true;
         rt.startedAt = rt.startedAt ?? Date.now();
         rt.lastError = undefined;
+        rt.cpu = undefined;
+        this.recordCpuSample(rt, match, now);
         adoptedCount++;
         console.log(
           `[ServerManager] Adopted already-running ${rt.config.serverName} (${match.Name} PID ${match.ProcessId})`
@@ -281,49 +409,93 @@ export class DcsServerManager {
 
   public startWatchdog(): void {
     if (this.watchdogTimer) return;
-    this.watchdogTimer = setInterval(() => this.checkHealth(), 15_000);
+    this.watchdogTimer = setInterval(() => void this.checkHealth(), 15_000);
   }
 
-  private checkHealth(): void {
-    if (this.dcsUpdating) return;
-    // Periodically refresh Windows DCS process RAM & auto-adopt externally launched servers
-    if (process.platform === 'win32') {
-      void this.adoptRunningProcesses();
-    }
-    const now = Date.now();
-    for (const rt of this.servers.values()) {
-      if (rt.config.simulated || !rt.desiredRunning) continue;
-
-      // Monitor adopted PIDs (not directly spawned by Node) for unexpected exit
-      if (rt.state === 'running' && rt.pid && !rt.proc && !DcsServerManager.isPidAlive(rt.pid)) {
-        rt.pid = null;
-        rt.adopted = false;
-        rt.state = 'crashed';
-        rt.lastError = 'Adopted DCS process exited unexpectedly';
-        this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
-        if (rt.config.autoRestart === true) {
-          setTimeout(() => void this.restartServer(rt.config.serverId, true), 5000);
-        }
-        continue;
-      }
-
-      if (!rt.config.autoRestart) continue;
-
-      // Freeze detection: process running for >3 mins, NOT intentionally paused, telemetry silent >2 mins
-      const summary = this.worldState.getSummary(rt.config.serverId);
-      const uptime = rt.startedAt ? now - rt.startedAt : 0;
-      if (
-        rt.state === 'running' &&
-        uptime > 180_000 &&
-        summary &&
-        !summary.paused &&
-        now - summary.lastSeen > FREEZE_TIMEOUT_MS
-      ) {
-        rt.state = 'crashed';
-        rt.lastError = 'Telemetry frozen > 120s — triggering auto-recovery';
-        this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
+  private scheduleAutoRecovery(rt: ManagedRuntime): void {
+    if (rt.config.autoRestart !== true) return;
+    setTimeout(() => {
+      // Skip if an admin stopped/started it in the meantime
+      if (rt.desiredRunning && rt.state === 'crashed' && !this.dcsUpdating) {
         void this.restartServer(rt.config.serverId, true);
       }
+    }, 5000);
+  }
+
+  /** Exposed for tests; normally driven by the watchdog interval. */
+  public async checkHealth(): Promise<void> {
+    if (this.dcsUpdating || this.healthRunning) return;
+    this.healthRunning = true;
+    try {
+      // Refresh RAM/CPU & auto-adopt externally launched servers (PowerShell at most every 30s)
+      if (!this.lastScan || Date.now() - this.lastScan.at >= SCAN_INTERVAL_MS) {
+        await this.adoptRunningProcesses();
+      }
+      const now = Date.now();
+      for (const rt of this.servers.values()) {
+        if (rt.config.simulated || !rt.desiredRunning || rt.busy) continue;
+
+        // Monitor adopted PIDs (not directly spawned by Node) for unexpected exit
+        if (rt.state === 'running' && rt.pid && !rt.proc && !this.isTrackedPidAlive(rt.pid)) {
+          rt.pid = null;
+          rt.adopted = false;
+          rt.state = 'crashed';
+          rt.cpu = undefined;
+          rt.lastError = 'Adopted DCS process exited unexpectedly';
+          this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
+          this.scheduleAutoRecovery(rt);
+          continue;
+        }
+
+        this.checkFreeze(rt, now);
+      }
+    } finally {
+      this.healthRunning = false;
+    }
+  }
+
+  /**
+   * Silent telemetry alone is not proof of a frozen server — the hook, UDP or the Command Center
+   * itself may be at fault while DCS (and a live Foothold campaign) runs fine. Only force a restart
+   * when the DCS process has also stopped consuming CPU; otherwise alert once and leave it running.
+   */
+  private checkFreeze(rt: ManagedRuntime, now: number): void {
+    const summary = this.worldState.getSummary(rt.config.serverId);
+    const uptime = rt.startedAt ? now - rt.startedAt : 0;
+    const silent =
+      rt.state === 'running' &&
+      uptime > 180_000 &&
+      Boolean(summary) &&
+      !summary!.paused &&
+      now - summary!.lastSeen > FREEZE_TIMEOUT_MS;
+
+    if (!silent) {
+      rt.freezeAlerted = false;
+      return;
+    }
+
+    const cpuStalled =
+      rt.cpu?.sampled === true &&
+      rt.cpu.stalledSince !== null &&
+      now - rt.cpu.stalledSince >= CPU_STALL_CONFIRM_MS;
+
+    if (cpuStalled && rt.config.autoRestart === true) {
+      rt.state = 'crashed';
+      rt.lastError = 'Frozen: telemetry silent > 120s and DCS process CPU flat > 60s — auto-recovering';
+      this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
+      void this.restartServer(rt.config.serverId, true);
+      return;
+    }
+
+    if (!rt.freezeAlerted) {
+      rt.freezeAlerted = true;
+      const why = cpuStalled
+        ? 'DCS process CPU is flat (auto-recovery is off).'
+        : rt.cpu?.sampled
+          ? 'but the DCS process is still using CPU — not restarting. Check the hook / dcs.log.'
+          : 'and process CPU could not be sampled — not restarting automatically.';
+      rt.lastError = `Telemetry silent > ${Math.round(FREEZE_TIMEOUT_MS / 1000)}s ${why}`;
+      this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
     }
   }
 
@@ -379,12 +551,57 @@ export class DcsServerManager {
     return true;
   }
 
-  public async startServer(serverId: string): Promise<{ ok: boolean; detail: string }> {
+  /** Serializes start/stop/restart per server so overlapping requests can never interleave. */
+  private async withLock(rt: ManagedRuntime, fn: () => Promise<ActionResult>): Promise<ActionResult> {
+    if (rt.busy) {
+      return { ok: false, detail: `${rt.config.serverName} is busy with another start/stop — try again shortly.` };
+    }
+    rt.busy = true;
+    try {
+      return await fn();
+    } finally {
+      rt.busy = false;
+    }
+  }
+
+  public async startServer(serverId: string): Promise<ActionResult> {
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
+    return this.withLock(rt, () => this.startInternal(rt));
+  }
 
+  public async stopServer(serverId: string): Promise<ActionResult> {
+    const rt = this.servers.get(serverId);
+    if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
+    return this.withLock(rt, () => this.stopInternal(rt));
+  }
+
+  public async restartServer(serverId: string, isAutoRecovery = false): Promise<ActionResult> {
+    const rt = this.servers.get(serverId);
+    if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
+    return this.withLock(rt, async () => {
+      const stopped = await this.stopInternal(rt);
+      if (!stopped.ok) return stopped;
+      rt.restarts += 1;
+      await sleep(this.restartDelayMs ?? (rt.config.simulated ? 350 : 2000));
+      const res = await this.startInternal(rt);
+      if (res.ok) {
+        this.emit(
+          serverId,
+          rt.config.serverName,
+          isAutoRecovery ? 'recovered' : 'restarted',
+          isAutoRecovery ? 'Auto-recovered after crash/freeze' : 'Manual restart complete'
+        );
+      }
+      return res;
+    });
+  }
+
+  private async startInternal(rt: ManagedRuntime): Promise<ActionResult> {
+    const serverId = rt.config.serverId;
     rt.desiredRunning = true;
     rt.lastError = undefined;
+    rt.freezeAlerted = false;
 
     if (rt.config.simulated) {
       rt.state = 'running';
@@ -396,7 +613,8 @@ export class DcsServerManager {
 
     // Duplicate-process guard: check if this Saved Games profile is already running
     if (rt.config.savedGamesName) {
-      const existing = (await this.processScanner()).find((p) =>
+      const running = await this.processScanner();
+      const existing = running?.find((p) =>
         DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
       );
       if (existing) {
@@ -429,28 +647,54 @@ export class DcsServerManager {
     }
 
     rt.state = 'starting';
-    const child = spawn(exe, args, {
-      cwd: path.dirname(exe),
-      detached: true,
-      stdio: 'ignore',
+    let child: ChildProcess;
+    try {
+      child = spawn(exe, args, {
+        cwd: path.dirname(exe),
+        detached: true,
+        stdio: 'ignore',
+      });
+    } catch (err) {
+      rt.state = 'crashed';
+      rt.lastError = `Failed to launch DCS: ${err instanceof Error ? err.message : String(err)}`;
+      return { ok: false, detail: rt.lastError };
+    }
+
+    // An unhandled 'error' event (EACCES, ENOENT, ...) would crash the Command Center
+    child.once('error', (err) => {
+      if (rt.proc !== child && rt.proc !== null) return;
+      rt.proc = null;
+      rt.pid = null;
+      rt.state = 'crashed';
+      rt.lastError = `Failed to launch DCS: ${err.message}`;
+      this.emit(serverId, rt.config.serverName, 'crashed', rt.lastError);
     });
+
+    if (child.pid === undefined) {
+      rt.state = 'crashed';
+      rt.lastError = rt.lastError ?? 'Failed to launch DCS (no PID assigned)';
+      return { ok: false, detail: rt.lastError };
+    }
+
     rt.proc = child;
-    rt.pid = child.pid ?? null;
+    rt.pid = child.pid;
     rt.adopted = false;
     rt.startedAt = Date.now();
+    rt.cpu = undefined;
     rt.state = 'running';
 
     child.on('exit', (code) => {
+      // A late 'exit' from a previous process must never clobber the one that replaced it
+      if (rt.proc !== child) return;
       const unexpected = rt.desiredRunning && !this.dcsUpdating;
       rt.proc = null;
       rt.pid = null;
+      rt.cpu = undefined;
       rt.state = unexpected ? 'crashed' : 'stopped';
       if (unexpected) {
         rt.lastError = `Process exited unexpectedly (code ${code ?? 'unknown'})`;
         this.emit(serverId, rt.config.serverName, 'crashed', rt.lastError);
-        if (rt.config.autoRestart === true) {
-          setTimeout(() => void this.restartServer(serverId, true), 5000);
-        }
+        this.scheduleAutoRecovery(rt);
       }
     });
 
@@ -458,10 +702,21 @@ export class DcsServerManager {
     return { ok: true, detail: `Started ${rt.config.serverName} (PID ${rt.pid})` };
   }
 
-  public async stopServer(serverId: string): Promise<{ ok: boolean; detail: string }> {
-    const rt = this.servers.get(serverId);
-    if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
+  private async waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!this.pidAlive(pid)) return true;
+      await sleep(Math.min(500, Math.max(10, timeoutMs / 20)));
+    }
+    return !this.pidAlive(pid);
+  }
 
+  /**
+   * Graceful first (lets DCS finish writes and close cleanly), force-kill only after a timeout,
+   * and only report "stopped" once the process is actually gone.
+   */
+  private async stopInternal(rt: ManagedRuntime): Promise<ActionResult> {
+    const serverId = rt.config.serverId;
     rt.desiredRunning = false;
 
     if (rt.config.simulated) {
@@ -472,42 +727,45 @@ export class DcsServerManager {
       return { ok: true, detail: `Stopped ${rt.config.serverName} (simulated)` };
     }
 
-    if (rt.pid && process.platform === 'win32') {
-      spawn('taskkill', ['/PID', String(rt.pid), '/T', '/F'], { stdio: 'ignore' });
-    } else if (rt.proc) {
-      rt.proc.kill('SIGTERM');
+    const pid = rt.pid;
+    const markStopped = () => {
+      rt.proc = null;
+      rt.pid = null;
+      rt.ramMb = undefined;
+      rt.adopted = false;
+      rt.startedAt = null;
+      rt.cpu = undefined;
+      rt.state = 'stopped';
+    };
+
+    if (!pid || !this.pidAlive(pid)) {
+      markStopped();
+      return { ok: true, detail: `${rt.config.serverName} was not running` };
     }
 
-    rt.proc = null;
-    rt.pid = null;
-    rt.ramMb = undefined;
-    rt.adopted = false;
-    rt.startedAt = null;
-    rt.state = 'stopped';
-    this.emit(serverId, rt.config.serverName, 'stopped', 'Server stopped cleanly');
-    return { ok: true, detail: `Stopped ${rt.config.serverName}` };
-  }
+    const prevState = rt.state;
+    rt.state = 'stopping';
 
-  public async restartServer(serverId: string, isAutoRecovery = false): Promise<{ ok: boolean; detail: string }> {
-    const rt = this.servers.get(serverId);
-    if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
-
-    await this.stopServer(serverId);
-    rt.restarts += 1;
-    await new Promise((r) => setTimeout(r, rt.config.simulated ? 350 : 2500));
-    const res = await this.startServer(serverId);
-    if (res.ok) {
-      this.emit(
-        serverId,
-        rt.config.serverName,
-        isAutoRecovery ? 'recovered' : 'restarted',
-        isAutoRecovery ? 'Auto-recovered after crash/freeze' : 'Manual restart complete'
-      );
+    await this.processKiller(pid, false);
+    let forced = false;
+    if (!(await this.waitForExit(pid, this.stopTimeouts.graceful))) {
+      forced = true;
+      console.log(`[ServerManager] ${rt.config.serverName} did not exit gracefully — force-killing PID ${pid}`);
+      await this.processKiller(pid, true);
+      if (!(await this.waitForExit(pid, this.stopTimeouts.force))) {
+        rt.state = prevState;
+        rt.lastError = `Could not stop PID ${pid} (still running after force-kill)`;
+        return { ok: false, detail: rt.lastError };
+      }
     }
-    return res;
+
+    markStopped();
+    const detail = forced ? 'Server force-stopped (did not exit gracefully)' : 'Server stopped gracefully';
+    this.emit(serverId, rt.config.serverName, 'stopped', detail);
+    return { ok: true, detail: `Stopped ${rt.config.serverName}${forced ? ' (forced)' : ''}` };
   }
 
-  public async runDcsUpdater(): Promise<{ ok: boolean; detail: string }> {
+  public async runDcsUpdater(): Promise<ActionResult> {
     if (this.dcsUpdating) {
       return { ok: false, detail: 'DCS update is already in progress.' };
     }
@@ -517,17 +775,28 @@ export class DcsServerManager {
       .filter((r) => r.state === 'running')
       .map((r) => r.config.serverId);
 
-    const anySimulated = Array.from(this.servers.values()).every((r) => r.config.simulated);
+    const allSimulated = Array.from(this.servers.values()).every((r) => r.config.simulated);
 
-    for (const id of previouslyRunning) {
-      const rt = this.servers.get(id)!;
-      rt.state = 'updating';
-      this.emit(id, rt.config.serverName, 'updating', 'Stopping server for DCS World update');
-      if (!rt.config.simulated) await this.stopServer(id);
+    try {
+      for (const id of previouslyRunning) {
+        const rt = this.servers.get(id)!;
+        this.emit(id, rt.config.serverName, 'updating', 'Stopping server for DCS World update');
+        if (!rt.config.simulated) {
+          const res = await this.withLock(rt, () => this.stopInternal(rt));
+          if (!res.ok) {
+            this.dcsUpdating = false;
+            return { ok: false, detail: `Update aborted — could not stop ${rt.config.serverName}: ${res.detail}` };
+          }
+        }
+        rt.state = 'updating';
+      }
+    } catch (err) {
+      this.dcsUpdating = false;
+      throw err;
     }
 
-    if (anySimulated || process.platform !== 'win32') {
-      setTimeout(async () => {
+    if (allSimulated || process.platform !== 'win32') {
+      setTimeout(() => {
         this.dcsUpdating = false;
         for (const id of previouslyRunning) {
           const rt = this.servers.get(id);
@@ -544,21 +813,29 @@ export class DcsServerManager {
     const updaterPath = Array.from(this.servers.values()).find((r) => r.config.updaterExePath)?.config.updaterExePath;
     if (!updaterPath || !fs.existsSync(updaterPath)) {
       this.dcsUpdating = false;
+      void this.relaunchAfterUpdate(previouslyRunning, 'Updater not found');
       return { ok: false, detail: `DCS_updater.exe not found (${updaterPath || 'not configured'})` };
     }
 
-    return new Promise((resolve) => {
-      const proc = spawn(updaterPath, ['--quiet', 'update'], { stdio: 'ignore' });
-      proc.on('exit', async (code) => {
-        this.dcsUpdating = false;
-        for (const id of previouslyRunning) {
-          await this.startServer(id);
-          const rt = this.servers.get(id);
-          if (rt) this.emit(id, rt.config.serverName, 'updated', `Updater exited (${code ?? 0}) — server restarted`);
-        }
-        resolve({ ok: code === 0, detail: `DCS_updater.exe finished with exit code ${code ?? 0}` });
-      });
-    });
+    const result = await runCommand(updaterPath, ['--quiet', 'update']);
+    this.dcsUpdating = false;
+    const detail = result.error
+      ? `DCS_updater.exe failed to run: ${result.error}`
+      : `DCS_updater.exe finished with exit code ${result.code ?? 'unknown'}`;
+    // Relaunch in the background, staggered so several multi-GB DCS instances never load at once
+    void this.relaunchAfterUpdate(previouslyRunning, detail);
+    return { ok: !result.error && result.code === 0, detail };
+  }
+
+  private async relaunchAfterUpdate(serverIds: string[], reason: string): Promise<void> {
+    for (let i = 0; i < serverIds.length; i++) {
+      if (i > 0) await sleep(UPDATE_RELAUNCH_STAGGER_MS);
+      const rt = this.servers.get(serverIds[i]);
+      if (!rt) continue;
+      if (rt.state === 'updating') rt.state = 'stopped';
+      const res = await this.startServer(serverIds[i]);
+      this.emit(serverIds[i], rt.config.serverName, 'updated', `${reason} — ${res.detail}`);
+    }
   }
 
   public close(): void {

@@ -35,6 +35,15 @@ export interface DiscordBotConfig {
   publicMapUrl: string;
 }
 
+// Discord hard limits: message content 2000, embed description 4096, field value 1024.
+// discord.js builders throw when these are exceeded, so clip everything built from live data.
+export function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return text.slice(0, Math.max(0, max - 2)) + ' …';
+}
+
+const UCID_PATTERN = /^[0-9a-f]{32}$/i;
+
 export function formatProgressBar(blue: number, total: number, width = 12): string {
   if (total <= 0) return '░'.repeat(width);
   const filled = Math.round((blue / total) * width);
@@ -60,21 +69,26 @@ export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: strin
   const s = snap.summary;
   const fh = snap.foothold;
   const embed = new EmbedBuilder()
-    .setTitle(`${s.online ? '🟢' : '🔴'} ${s.serverName}`)
+    .setTitle(clip(`${s.online ? '🟢' : '🔴'} ${s.serverName}`, 256))
     .setColor(s.online ? 0x38bdf8 : 0xef4444)
     .setDescription(
-      `**${s.missionName}** · Theater: \`${s.theatre}\` · Clock: \`${formatMissionClock(s.startTime, s.missionTime)}\``
+      clip(
+        `**${s.missionName}** · Theater: \`${s.theatre}\` · Clock: \`${formatMissionClock(s.startTime, s.missionTime)}\``,
+        4096
+      )
     )
     .addFields(
       {
         name: 'Online Pilots',
-        value:
+        value: clip(
           snap.players.length > 0
             ? snap.players
                 .slice(0, 12)
                 .map((p) => `• **${p.name}** (${p.slot || p.coalition})`)
-                .join('\n')
+                .join('\n') + (snap.players.length > 12 ? `\n…and ${snap.players.length - 12} more` : '')
             : '*No pilots airborne*',
+          1024
+        ),
         inline: true,
       },
       {
@@ -113,7 +127,7 @@ export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: strin
     if (fh.sideMissions.length > 0) {
       lines.push(`📌 Missions: ${fh.sideMissions.map((m) => m.title).join(' · ')}`);
     }
-    embed.addFields({ name: "Leka's Foothold Campaign", value: lines.join('\n'), inline: false });
+    embed.addFields({ name: "Leka's Foothold Campaign", value: clip(lines.join('\n'), 1024), inline: false });
   }
 
   return embed;
@@ -123,9 +137,9 @@ export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string): Emb
   const elevFt = Math.round(zone.altM * 3.28084);
   const color = zone.side === 'blue' ? 0x38bdf8 : zone.side === 'red' ? 0xf87171 : 0xfbbf24;
   return new EmbedBuilder()
-    .setTitle(`🎯 Strike Brief: ${zone.name} (${zone.side.toUpperCase()})`)
+    .setTitle(clip(`🎯 Strike Brief: ${zone.name} (${zone.side.toUpperCase()})`, 256))
     .setColor(color)
-    .setDescription(zone.flavorText || `${serverName} Foothold Zone`)
+    .setDescription(clip(zone.flavorText || `${serverName} Foothold Zone`, 4096))
     .addFields(
       { name: 'Upgrade Level', value: `L${zone.level}/${zone.maxLevel}`, inline: true },
       { name: 'Elevation', value: `${elevFt.toLocaleString()} ft MSL`, inline: true },
@@ -223,7 +237,14 @@ export class DcsDiscordBot {
     });
 
     this.client = client;
-    await client.login(this.cfg.token);
+    try {
+      await client.login(this.cfg.token);
+    } catch (err) {
+      // A bad/revoked token or a Discord outage must not take the map & admin console down with it
+      console.error('[Discord] Login failed — bot disabled until Command Center restarts:', err);
+      this.client = null;
+      void client.destroy();
+    }
   }
 
   private async registerSlashCommands(): Promise<void> {
@@ -368,6 +389,30 @@ export class DcsDiscordBot {
     return Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.Administrator));
   }
 
+  /**
+   * Resolves a moderation target to exactly one UCID. Unlike the fuzzy /stats lookup, this never
+   * picks a "closest" match: "/ban Bo" must not ban Bob or Bobby.
+   */
+  private resolveExactPilot(
+    target: string
+  ): { ok: true; ucid: string; name: string } | { ok: false; error: string } {
+    const q = target.trim();
+    const matches = this.db.findPilotsExact(q);
+    if (matches.length === 1) return { ok: true, ucid: matches[0].ucid, name: matches[0].lastName };
+    if (matches.length > 1) {
+      const list = matches.map((m) => `• ${m.lastName} — \`${m.ucid}\``).join('\n');
+      return {
+        ok: false,
+        error: clip(`Several pilots use the name **${q}** — run the command again with the UCID:\n${list}`, 2000),
+      };
+    }
+    if (UCID_PATTERN.test(q)) return { ok: true, ucid: q.toLowerCase(), name: q };
+    return {
+      ok: false,
+      error: `No pilot named exactly **${q}** in the stats database. Use their exact callsign or 32-character UCID.`,
+    };
+  }
+
   private resolveSnapshot(serverIdOpt?: string | null): ServerSnapshot | undefined {
     const all = this.worldState.getAllSummaries();
     const targetId = serverIdOpt || all.find((s) => s.online)?.serverId || all[0]?.serverId;
@@ -447,7 +492,7 @@ export class DcsDiscordBot {
           }
         }
       }
-      await interaction.reply({ content: lines.join('\n') || 'No servers online.' });
+      await interaction.reply({ content: clip(lines.join('\n') || 'No servers online.', 2000) });
       return;
     }
 
@@ -466,7 +511,7 @@ export class DcsDiscordBot {
       const embed = new EmbedBuilder()
         .setTitle(`🏆 DCS Pilot Leaderboard (${metric.replace('_', ' ').toUpperCase()})`)
         .setColor(0xfbbf24)
-        .setDescription(text);
+        .setDescription(clip(text, 4096));
       await interaction.reply({ embeds: [embed] });
       return;
     }
@@ -522,8 +567,17 @@ export class DcsDiscordBot {
         interaction.options.getString('server_id') || this.serverManager.listStatuses()[0]?.serverId;
 
       if (action === 'update') {
-        const res = await this.serverManager.runDcsUpdater();
-        await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
+        if (this.serverManager.getHostTelemetry().dcsUpdating) {
+          await interaction.reply({ content: '❌ A DCS update is already in progress.', ephemeral: true });
+          return;
+        }
+        // The updater can run for many minutes — far past Discord's interaction window — so acknowledge
+        // now and report the outcome in the alerts channel when it finishes.
+        await interaction.reply({ content: '🔄 DCS update started — servers will stop, update, and restart. Result will be posted to alerts.' });
+        void this.serverManager
+          .runDcsUpdater()
+          .then((res) => this.sendAlert(`${res.ok ? '✅' : '❌'} DCS Update`, res.detail, res.ok ? 0x22c55e : 0xef4444))
+          .catch((err) => console.error('[Discord] Updater failed:', err));
         return;
       }
       if (!serverId) {
@@ -535,13 +589,15 @@ export class DcsDiscordBot {
         await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
         return;
       }
+      // Start/stop/restart can take well over Discord's 3-second reply window (graceful stop waits for exit)
+      await interaction.deferReply();
       const res =
         action === 'start'
           ? await this.serverManager.startServer(serverId)
           : action === 'stop'
             ? await this.serverManager.stopServer(serverId)
             : await this.serverManager.restartServer(serverId);
-      await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
+      await interaction.editReply({ content: clip(`${res.ok ? '✅' : '❌'} ${res.detail}`, 2000) });
       return;
     }
 
@@ -557,9 +613,12 @@ export class DcsDiscordBot {
       const target = interaction.options.getString('target', true);
       const reason = interaction.options.getString('reason', true);
       const durationHours = interaction.options.getNumber('duration_hours');
-      const pilot = this.db.findPilot(target);
-      const ucid = pilot?.ucid ?? target;
-      const pName = pilot?.lastName ?? target;
+      const resolved = this.resolveExactPilot(target);
+      if (!resolved.ok) {
+        await interaction.reply({ content: resolved.error, ephemeral: true });
+        return;
+      }
+      const { ucid, name: pName } = resolved;
       this.db.addBan(ucid, pName, reason, interaction.user.username, durationHours);
       this.commandBridge.broadcastToAll({ action: 'ban_ucid', ucid, reason });
       const durLabel = durationHours ? ` for **${durationHours}h**` : ' **permanently**';
@@ -585,21 +644,27 @@ export class DcsDiscordBot {
           list.length === 0
             ? 'Watchlist is empty.'
             : list.map((w) => `• **${w.playerName || w.ucid}** (\`${w.ucid}\`) — ${w.note || 'No note'}`).join('\n');
-        await interaction.reply({ content: `👁️ **Player Watchlist (${list.length})**\n${text}`, ephemeral: true });
+        await interaction.reply({ content: clip(`👁️ **Player Watchlist (${list.length})**\n${text}`, 2000), ephemeral: true });
         return;
       }
-      const target = interaction.options.getString('target') || '';
-      const pilot = this.db.findPilot(target);
-      const ucid = pilot?.ucid ?? target;
-      if (!ucid) {
+      const target = (interaction.options.getString('target') || '').trim();
+      if (!target) {
         await interaction.reply({ content: 'Specify a pilot callsign or UCID.', ephemeral: true });
         return;
       }
       if (action === 'add') {
+        const resolved = this.resolveExactPilot(target);
+        if (!resolved.ok) {
+          await interaction.reply({ content: resolved.error, ephemeral: true });
+          return;
+        }
+        const { ucid } = resolved;
         const note = interaction.options.getString('note') || 'Flagged via Discord';
-        this.db.addWatch(ucid, pilot?.lastName ?? target, note, interaction.user.username);
-        await interaction.reply({ content: `👁️ Added **${pilot?.lastName ?? target}** (\`${ucid}\`) to Watchlist.` });
+        this.db.addWatch(ucid, resolved.name, note, interaction.user.username);
+        await interaction.reply({ content: `👁️ Added **${resolved.name}** (\`${ucid}\`) to Watchlist.` });
       } else {
+        const resolved = this.resolveExactPilot(target);
+        const ucid = resolved.ok ? resolved.ucid : target;
         const removed = this.db.removeWatch(ucid);
         await interaction.reply({ content: removed ? `✅ Removed \`${ucid}\` from Watchlist.` : `Not found on Watchlist.` });
       }
@@ -618,7 +683,7 @@ export class DcsDiscordBot {
         files.length === 0
           ? 'No .miz files found.'
           : files.map((f) => `• \`${f.name}\` (${(f.sizeBytes / 1024).toFixed(0)} KB)`).join('\n');
-      await interaction.reply({ content: `📁 **Missions on ${serverId}**\n${text}` });
+      await interaction.reply({ content: clip(`📁 **Missions on ${serverId}**\n${text}`, 2000) });
       return;
     }
 
@@ -630,11 +695,17 @@ export class DcsDiscordBot {
         await interaction.reply({ content: 'No managed servers configured.', ephemeral: true });
         return;
       }
-      const match = this.missionManager
-        .listMissions(serverId)
-        .find((m) => m.name.toLowerCase() === filename.toLowerCase() || m.name.toLowerCase().includes(filename.toLowerCase()));
+      const all = this.missionManager.listMissions(serverId);
+      const q = filename.toLowerCase();
+      const exact = all.find((m) => m.name.toLowerCase() === q);
+      const partial = all.filter((m) => m.name.toLowerCase().includes(q));
+      const match = exact ?? (partial.length === 1 ? partial[0] : undefined);
       if (!match) {
-        await interaction.reply({ content: `Mission \`${filename}\` not found on ${serverId}.`, ephemeral: true });
+        const content =
+          partial.length > 1
+            ? `\`${filename}\` matches ${partial.length} missions — be more specific:\n${partial.map((m) => `• \`${m.name}\``).join('\n')}`
+            : `Mission \`${filename}\` not found on ${serverId}.`;
+        await interaction.reply({ content: clip(content, 2000), ephemeral: true });
         return;
       }
       const res = this.commandBridge.sendCommand(serverId, { action: 'load_mission', missionPath: match.fullPath });

@@ -642,7 +642,7 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                     : s.state === 'running'
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                      : s.state === 'updating'
+                      : s.state === 'updating' || s.state === 'stopping' || s.state === 'starting'
                         ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                         : s.state === 'crashed'
                           ? 'bg-red-500/20 text-red-300 border-red-500/40'

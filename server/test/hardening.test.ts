@@ -75,3 +75,20 @@ describe('MissionManager upload hardening', () => {
     expect(() => mm.saveUploadedMission('srv1', 'evil.miz', Buffer.from('not a zip'))).toThrow(/not a valid/);
   });
 });
+
+describe('WorldStateManager onServerOnline', () => {
+  it('fires on first contact, after going offline, and on mission reload — not on every packet', () => {
+    const state = new WorldStateManager();
+    const seen: string[] = [];
+    state.setHooks({ onServerOnline: (id) => seen.push(id) });
+    const meta = { v: 1, serverId: 's1', type: 'meta', seq: 1 } as const;
+    state.ingestPacket({ ...meta });
+    state.ingestPacket({ ...meta });
+    expect(seen).toEqual(['s1']);
+    state.ingestPacket({ v: 1, serverId: 's1', type: 'server_offline', seq: 2 });
+    state.ingestPacket({ ...meta });
+    expect(seen).toEqual(['s1', 's1']);
+    state.ingestPacket({ v: 1, serverId: 's1', type: 'mission_reset', seq: 3 });
+    expect(seen).toEqual(['s1', 's1', 's1']);
+  });
+});

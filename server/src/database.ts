@@ -293,6 +293,20 @@ export class CommandDatabase {
     return row ? this.mapPilotRow(row) : null;
   }
 
+  /** Exact (case-insensitive) callsign or UCID matches only — used for bans/watchlist, never fuzzy. */
+  public findPilotsExact(query: string): PilotRecord[] {
+    const q = query.trim();
+    if (!q) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM players WHERE ucid = ? OR lower(last_name) = lower(?) ORDER BY (ucid = ?) DESC, last_seen DESC LIMIT 10`
+      )
+      .all(q, q, q) as Record<string, unknown>[];
+    // A UCID hit is unambiguous even if other pilots share that string as a callsign
+    const byUcid = rows.filter((r) => String(r.ucid) === q);
+    return (byUcid.length > 0 ? byUcid : rows).map((r) => this.mapPilotRow(r));
+  }
+
   public getRecentCombat(limit = 50, serverId?: string): CombatLogEntry[] {
     const rows = (
       serverId

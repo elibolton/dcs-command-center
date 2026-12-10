@@ -173,6 +173,8 @@ export interface WorldStateHooks {
     deltaSec: number
   ) => void;
   onZoneFlipped?: (serverId: string, serverName: string, zoneName: string, fromSide: Coalition, toSide: Coalition) => void;
+  /** Fired when a server is first seen or comes back after being offline (e.g. DCS restarted). */
+  onServerOnline?: (serverId: string) => void;
 }
 
 export class WorldStateManager {
@@ -248,9 +250,14 @@ export class WorldStateManager {
   public ingestPacket(pkt: UdpBasePacket, simulated = false): void {
     if (!pkt || typeof pkt.serverId !== 'string' || !pkt.serverId) return;
     const now = Date.now();
+    const isNew = !this.servers.has(pkt.serverId);
     const s = this.getOrCreate(pkt.serverId, pkt.serverName, simulated);
+    const wasOnline = !isNew && s.online;
     s.lastSeen = now;
     s.online = pkt.type !== 'server_offline';
+    if (s.online && (!wasOnline || pkt.type === 'mission_reset')) {
+      this.hooks.onServerOnline?.(s.serverId);
+    }
 
     switch (pkt.type) {
       case 'server_offline': {
