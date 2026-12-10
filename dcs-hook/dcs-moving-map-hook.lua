@@ -1073,6 +1073,35 @@ local SSE_ERR_PREFIX = "__DCSMM_ERR:"
 local SSE_NO_BRIDGE = "__DCSMM_NOBRIDGE"
 local bridgeWarned = false
 
+-- One-time, read-only probes (logged to dcs.log) to find a working way to read data back out of
+-- the scripting engine. Nothing here changes mission state.
+local bridgeProbed = false
+local function probeBridge()
+    if bridgeProbed then return end
+    bridgeProbed = true
+    -- 1) Every global visible in the trigger state ("mission" for net.dostring_in)
+    local keys, okK = net.dostring_in("mission",
+        "local t = {} for k, v in pairs(_G) do t[#t + 1] = tostring(k) .. ':' .. type(v) end table.sort(t) return table.concat(t, ' ')")
+    logInfo("Bridge probe (trigger state globals, ok=" .. tostring(okK) .. "): " .. string.sub(tostring(keys), 1, 3500))
+    -- 2) From INSIDE the scripting engine, report what it can see via env.info. If no
+    --    "SSE probe" line appears in dcs.log, a_do_script did not run our code at all.
+    local sseProbe = "pcall(function() env.info('[DCSMovingMap] SSE probe: world=' .. type(world)"
+        .. " .. ' bc=' .. type(bc) .. ' net=' .. type(net)"
+        .. " .. ' net.dostring_in=' .. type(net and net.dostring_in)"
+        .. " .. ' timer.scheduleFunction=' .. type(timer and timer.scheduleFunction)"
+        .. " .. ' trigger.action.setUserFlag=' .. type(trigger and trigger.action and trigger.action.setUserFlag)"
+        .. " .. ' getfenv=' .. type(getfenv) .. ' debug=' .. type(debug) .. ' loadstring=' .. type(loadstring)"
+        .. " .. ' string.__dcsmm_mark=' .. tostring(string.__dcsmm_mark)) end)"
+    local res, okP = net.dostring_in("mission",
+        "string.__dcsmm_mark = 'trigger-side' "
+        .. "if type(a_do_script) ~= 'function' then return 'no a_do_script' end "
+        .. "local r = a_do_script(" .. string.format("%q", sseProbe) .. ") "
+        .. "string.__dcsmm_mark = nil "
+        .. "return 'a_do_script returned ' .. type(r)")
+    logInfo("Bridge probe (a_do_script call, ok=" .. tostring(okP) .. "): " .. tostring(res)
+        .. " — look for a matching '[DCSMovingMap] SSE probe:' line from the scripting engine")
+end
+
 local function sseCall(code)
     local inner = "string.__dcsmm_out = nil "
         .. "local __ok, __r = pcall(function() " .. code .. "\nend) "
@@ -1094,6 +1123,7 @@ local function sseCall(code)
         if not bridgeWarned then
             bridgeWarned = true
             logInfo("WARN: a_do_script ran but its result is not visible from the trigger state (no shared string table); collector data cannot be read.")
+            pcall(probeBridge)
         end
         return "", false
     end
