@@ -400,9 +400,10 @@ export function TacticalMap(props: TacticalMapProps) {
         source: 'marks',
         layout: {
           'icon-image': ['concat', 'mark-', ['get', 'coalition']],
-          'icon-size': 0.8,
+          // Hundreds of F10 marks: small and faint when zoomed out, full size with text up close
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 5, 0.45, 9, 0.8],
           'icon-allow-overlap': true,
-          'text-field': ['get', 'text'],
+          'text-field': ['step', ['zoom'], '', 9, ['get', 'text']],
           'text-font': ['Open Sans Semibold'],
           'text-size': 10,
           'text-max-width': 16,
@@ -411,6 +412,7 @@ export function TacticalMap(props: TacticalMapProps) {
           'text-optional': true,
         },
         paint: {
+          'icon-opacity': ['interpolate', ['linear'], ['zoom'], 5, 0.4, 9, 0.9],
           'text-color': '#fde68a',
           'text-halo-color': '#070b12',
           'text-halo-width': 1.5,
@@ -510,7 +512,8 @@ export function TacticalMap(props: TacticalMapProps) {
           'icon-rotation-alignment': 'map',
           'icon-allow-overlap': true,
           'icon-ignore-placement': true,
-          'text-field': ['get', 'label'],
+          // Aircraft, ships and players are always labelled; ground groups only once zoomed in
+          'text-field': ['step', ['zoom'], ['case', ['get', 'minor'], '', ['get', 'label']], 9, ['get', 'label']],
           'text-font': ['Open Sans Semibold'],
           'text-size': 10.5,
           'text-offset': [0, 1.45],
@@ -1023,6 +1026,7 @@ export function TacticalMap(props: TacticalMapProps) {
             iconSize: isAir ? (u.player ? 1.0 : 0.88) : u.cat === 'ship' ? 0.85 : 0.72,
             rotate: isDirectional ? u.hdg : 0,
             label,
+            minor: !isAir && u.cat !== 'ship' && !u.player,
           },
         });
 

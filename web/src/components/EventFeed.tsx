@@ -76,31 +76,57 @@ function eventLabel(ev: MissionEvent): { badge: string; color: string; text: str
   }
 }
 
+/** The DCS host joins its own server as "Server"; its connects are noise, not players. */
+function isHostEvent(ev: MissionEvent): boolean {
+  return (ev.kind === 'player_join' || ev.kind === 'player_leave') && ev.actor?.trim().toLowerCase() === 'server';
+}
+
+interface FeedRow {
+  ev: MissionEvent;
+  count: number;
+}
+
+/** Newest first; consecutive identical events (same kind and text) collapse into one row with a count. */
+export function collapseEvents(events: MissionEvent[], limit = 40): FeedRow[] {
+  const rows: FeedRow[] = [];
+  for (let i = events.length - 1; i >= 0 && rows.length < limit; i--) {
+    const ev = events[i];
+    if (isHostEvent(ev)) continue;
+    const prev = rows[rows.length - 1];
+    if (prev && prev.ev.kind === ev.kind && eventLabel(prev.ev).text === eventLabel(ev).text) {
+      prev.count++;
+      continue;
+    }
+    rows.push({ ev, count: 1 });
+  }
+  return rows;
+}
+
 export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProps) {
   const [open, setOpen] = useState(true);
-  const reversed = [...events].reverse().slice(0, 40);
+  const rows = collapseEvents(events);
 
   return (
-    <section className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100vw-24px)] rounded-lg border border-slate-700/70 bg-slate-950/88 shadow-2xl backdrop-blur-md overflow-hidden">
+    <section className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[11px] font-bold uppercase tracking-wider text-slate-300 hover:bg-slate-900/70"
+        className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-semibold text-slate-200 hover:bg-slate-900/70"
       >
         <span className="flex items-center gap-1.5">
           <Activity className="h-3.5 w-3.5 text-amber-400" />
-          Mission Log ({events.length})
+          Mission Log{rows.length > 0 ? ` (${rows.length})` : ''}
         </span>
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
       </button>
 
       {open && (
         <div className="max-h-44 overflow-y-auto border-t border-slate-800/80 divide-y divide-slate-800/60">
-          {reversed.length === 0 ? (
+          {rows.length === 0 ? (
             <div className="px-3 py-3 text-center text-[11px] text-slate-500">
               No mission events yet...
             </div>
           ) : (
-            reversed.map((ev) => {
+            rows.map(({ ev, count }) => {
               const { badge, color, text } = eventLabel(ev);
               const clickable = typeof ev.lat === 'number' && typeof ev.lon === 'number';
               return (
@@ -116,6 +142,11 @@ export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProp
                     {badge}
                   </span>
                   <span className="flex-1 truncate text-slate-200">{text}</span>
+                  {count > 1 && (
+                    <span className="shrink-0 rounded-full bg-slate-800 px-1.5 font-mono text-[10px] text-slate-400">
+                      ×{count}
+                    </span>
+                  )}
                   <span className="shrink-0 font-mono text-[10px] text-slate-500">
                     {formatMissionClock(startTime, ev.t).slice(0, 5)}
                   </span>

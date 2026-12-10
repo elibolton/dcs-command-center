@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -21,6 +21,7 @@ import {
   Pause,
   Play,
   LogOut,
+  MoreHorizontal,
   RefreshCw,
   RotateCcw,
   Send,
@@ -670,9 +671,14 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                     [s.serverId]: prev[s.serverId] === which ? null : which,
                   }));
 
-                const stateLabel = isPaused && details?.online ? 'PAUSED' : s.state;
-                const stateBadge =
-                  isPaused && details?.online
+                // The host itself counts as one connected player
+                const realPlayers = Math.max(0, playerCount - 1);
+                // DCS pauses an empty mission on its own; that is idle, not a problem
+                const idle = isPaused && details?.online && realPlayers === 0;
+                const stateLabel = idle ? 'Idle · no players' : isPaused && details?.online ? 'Paused' : s.state;
+                const stateBadge = idle
+                  ? 'bg-slate-700/40 text-slate-300 border-slate-600'
+                  : isPaused && details?.online
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                     : s.state === 'running'
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
@@ -695,7 +701,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                 return (
                   <div
                     key={s.serverId}
-                    className="rounded-lg border border-slate-800 bg-slate-900/75 p-3.5 flex flex-col justify-between gap-3"
+                    className="flex flex-col justify-between gap-3 rounded-xl bg-slate-900/75 p-4 ring-1 ring-slate-800"
                   >
                     <div className="space-y-2.5">
                       {/* Header: Name, Ports, Visibility, State */}
@@ -741,7 +747,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                               <MapIcon className="h-3 w-3" />
                             </button>
                           )}
-                          <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${stateBadge}`}>
+                          <span className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold capitalize ${stateBadge}`}>
                             {stateLabel}
                           </span>
                         </div>
@@ -1052,49 +1058,95 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                       )}
                     </div>
 
-                    {/* Action Controls (Start, Stop, Reboot, Pause/Resume, Reload .miz) */}
-                    <div className="grid grid-cols-5 gap-1">
-                      <button
-                        onClick={() => void runServerAction(s.serverId, 'start')}
-                        className="flex items-center justify-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/25"
-                        title="Start DCS_server.exe"
-                      >
-                        <Play className="h-3 w-3" /> Start
-                      </button>
-                      <button
-                        onClick={() => void runServerAction(s.serverId, 'stop')}
-                        className="flex items-center justify-center gap-1 rounded border border-red-500/40 bg-red-500/15 py-1 text-[10px] font-bold text-red-200 hover:bg-red-500/25"
-                        title="Stop DCS_server.exe"
-                      >
-                        <Square className="h-3 w-3" /> Stop
-                      </button>
-                      <button
-                        onClick={() => void runServerAction(s.serverId, 'restart')}
-                        className="flex items-center justify-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/25"
-                        title="Restart DCS_server.exe"
-                      >
-                        <RotateCcw className="h-3 w-3" /> Reboot
-                      </button>
-                      <button
-                        onClick={() => void runServerAction(s.serverId, isPaused ? 'unpause' : 'pause')}
-                        className={`flex items-center justify-center gap-1 rounded border py-1 text-[10px] font-bold ${
-                          isPaused
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                            : 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                        }`}
-                        title={isPaused ? 'Resume simulation' : 'Pause simulation'}
-                      >
-                        {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-                        {isPaused ? 'Run' : 'Pause'}
-                      </button>
-                      <button
-                        onClick={() => void runServerAction(s.serverId, 'restart_mission')}
-                        className="flex items-center justify-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 py-1 text-[10px] font-bold text-sky-200 hover:bg-sky-500/25"
-                        title="Reload current .miz"
-                      >
-                        Miz
-                      </button>
-                    </div>
+                    {/* Actions: the main one depends on state; the rest live in the ⋯ menu */}
+                    {(() => {
+                      const busy = s.state === 'starting' || s.state === 'stopping' || s.state === 'updating';
+                      const running = s.state === 'running';
+                      const confirmIfPlayers = (what: string) =>
+                        realPlayers === 0 ||
+                        window.confirm(
+                          `${realPlayers} player${realPlayers === 1 ? ' is' : 's are'} on ${s.serverName}. ${what} anyway?`
+                        );
+                      const closeMenu = (e: MouseEvent<HTMLElement>) => e.currentTarget.closest('details')?.removeAttribute('open');
+                      const btn = 'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50';
+                      return (
+                        <div className="flex items-center gap-1.5">
+                          {busy ? (
+                            <button disabled className={`${btn} flex-1 bg-slate-800 text-slate-300`}>
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                              <span className="capitalize">{s.state}…</span>
+                            </button>
+                          ) : running ? (
+                            <>
+                              <button
+                                onClick={() => confirmIfPlayers('Restart') && void runServerAction(s.serverId, 'restart')}
+                                className={`${btn} flex-1 bg-slate-800 text-slate-100 hover:bg-slate-700`}
+                                title="Restart DCS_server.exe"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" /> Restart
+                              </button>
+                              <button
+                                onClick={() => confirmIfPlayers('Stop the server') && void runServerAction(s.serverId, 'stop')}
+                                className={`${btn} text-red-300 hover:bg-red-500/15`}
+                                title="Stop DCS_server.exe"
+                              >
+                                <Square className="h-3.5 w-3.5" /> Stop
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              onClick={() => void runServerAction(s.serverId, 'start')}
+                              className={`${btn} flex-1 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30`}
+                              title="Start DCS_server.exe"
+                            >
+                              <Play className="h-3.5 w-3.5" /> Start
+                            </button>
+                          )}
+                          <details className="relative">
+                            <summary
+                              className={`${btn} cursor-pointer list-none px-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100 [&::-webkit-details-marker]:hidden`}
+                              title="More actions"
+                            >
+                              <MoreHorizontal className="h-4 w-4" />
+                            </summary>
+                            <div className="absolute right-0 bottom-full z-20 mb-1 w-44 overflow-hidden rounded-lg bg-slate-900 py-1 shadow-2xl ring-1 ring-slate-700">
+                              <button
+                                disabled={!details?.online}
+                                onClick={(e) => {
+                                  closeMenu(e);
+                                  if (confirmIfPlayers('Reload the mission')) void runServerAction(s.serverId, 'restart_mission');
+                                }}
+                                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5 text-sky-400" /> Reload mission
+                              </button>
+                              <button
+                                disabled={!details?.online}
+                                onClick={(e) => {
+                                  closeMenu(e);
+                                  void runServerAction(s.serverId, isPaused ? 'unpause' : 'pause');
+                                }}
+                                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                              >
+                                {isPaused ? <Play className="h-3.5 w-3.5 text-emerald-400" /> : <Pause className="h-3.5 w-3.5 text-amber-400" />}
+                                {isPaused ? 'Resume simulation' : 'Pause simulation'}
+                              </button>
+                              {!running && !busy && (
+                                <button
+                                  onClick={(e) => {
+                                    closeMenu(e);
+                                    void runServerAction(s.serverId, 'restart');
+                                  }}
+                                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5 text-amber-400" /> Restart
+                                </button>
+                              )}
+                            </div>
+                          </details>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}

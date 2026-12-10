@@ -76,9 +76,9 @@ export function TopBar({
   }, [query, units, revision]);
 
   return (
-    <header className="pointer-events-auto absolute top-3 left-3 right-3 z-30 flex flex-nowrap items-center justify-between gap-2 rounded-lg border border-slate-700/70 bg-slate-950/88 px-3 py-1.5 shadow-2xl backdrop-blur-md">
-      {/* Left: Brand + View Switcher + Server Switcher */}
-      <div className="flex items-center gap-2 min-w-0">
+    <header className="pointer-events-auto absolute top-3 left-3 right-3 z-30 flex flex-nowrap items-center justify-between gap-2 rounded-xl bg-slate-950/90 px-3 py-1.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+      {/* Left: Brand + View Switcher + Server Switcher. Shrinks first so nothing overlaps. */}
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
         <div className="flex shrink-0 items-center gap-1.5 pr-2 border-r border-slate-800">
           <Radio className="h-4 w-4 text-sky-400" />
           <span className="hidden md:inline text-xs font-bold tracking-widest uppercase text-slate-100">
@@ -87,7 +87,7 @@ export function TopBar({
         </div>
 
         {/* Unified Suite Navigation: MAP | STATS | ADMIN | SETUP */}
-        <nav className="flex shrink-0 items-center rounded border border-slate-800 bg-slate-900/90 p-0.5 text-[11px] font-bold">
+        <nav className="flex shrink-0 items-center rounded-lg bg-slate-900 p-0.5 text-xs font-medium">
           {(
             [
               ['map', 'MAP', MapIcon],
@@ -99,25 +99,24 @@ export function TopBar({
             <button
               key={id}
               onClick={() => onChangeView(id)}
-              className={`flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
-                activeView === id
-                  ? 'bg-sky-500/25 text-sky-200'
-                  : 'text-slate-400 hover:text-slate-200'
+              title={label.charAt(0) + label.slice(1).toLowerCase()}
+              className={`flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors ${
+                activeView === id ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Icon className="h-3 w-3" />
-              <span>{label}</span>
+              <Icon className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{label.charAt(0) + label.slice(1).toLowerCase()}</span>
             </button>
           ))}
         </nav>
 
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Server className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Server className="hidden h-3.5 w-3.5 shrink-0 text-slate-400 sm:block" />
           <select
             aria-label="Select DCS Server"
             value={activeServerId ?? ''}
             onChange={(e) => onSelectServer(e.target.value)}
-            className="max-w-[210px] truncate rounded border border-slate-700 bg-slate-900/90 px-2 py-1 text-xs font-semibold text-slate-100 focus:border-sky-500 focus:outline-none"
+            className="w-full min-w-0 max-w-[220px] truncate rounded-lg border-0 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-100 ring-1 ring-slate-800 focus:outline-none focus:ring-sky-500"
           >
             {servers.length === 0 ? (
               <option value="">Waiting for DCS servers...</option>
@@ -187,7 +186,7 @@ export function TopBar({
 
         {/* Search */}
         <div className="relative">
-          <div className="flex items-center rounded border border-slate-700/80 bg-slate-900/90 px-2 py-1">
+          <div className="flex items-center rounded-lg bg-slate-900 px-2 py-1 ring-1 ring-slate-800 focus-within:ring-sky-500">
             <Search className="h-3.5 w-3.5 text-slate-400 mr-1.5 shrink-0" />
             <input
               type="text"
@@ -196,7 +195,7 @@ export function TopBar({
               onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Find pilot, unit, SAM..."
-              className="w-32 sm:w-44 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none"
+              className="w-24 bg-transparent text-xs text-slate-100 placeholder-slate-500 focus:outline-none sm:w-36 xl:w-44"
             />
             {query && (
               <button
@@ -247,7 +246,7 @@ export function TopBar({
 
         {/* Counters */}
         {summary && (
-          <div className="hidden md:flex items-center gap-3 text-xs font-mono text-slate-300">
+          <div className="hidden items-center gap-3 font-mono text-xs text-slate-300 lg:flex">
             <span className="flex items-center gap-1" title="Active Players">
               <Users className="h-3.5 w-3.5 text-emerald-400" />
               {summary.playerCount}
@@ -272,7 +271,7 @@ export function TopBar({
           }`}
         >
           {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-          <span>{connected ? 'LIVE' : 'OFFLINE'}</span>
+          <span className="hidden sm:inline">{connected ? 'Live' : 'Offline'}</span>
         </div>
       </div>
     </header>
