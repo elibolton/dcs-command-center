@@ -27,6 +27,10 @@ export class ModerationEngine {
   private linkCodes = new Map<string, LinkCodeEntry>();
   private pendingTksByVictim = new Map<string, PendingTkEntry>();
   private tkKickThreshold = Number(process.env.TK_KICK_THRESHOLD ?? 30);
+  // A single friendly-player TK (15 pts) only warns; a second one before points decay moves them to spectators.
+  private tkSpectateThreshold = Number(process.env.TK_SPECTATE_THRESHOLD ?? 20);
+  private last911 = new Map<string, number>();
+  private static readonly CALL_911_COOLDOWN_MS = 5 * 60_000;
 
   constructor(
     private readonly db: CommandDatabase,
@@ -35,6 +39,8 @@ export class ModerationEngine {
   ) {}
 
   public createLinkCode(discordId: string, discordTag: string): string {
+    const now = Date.now();
+    for (const [c, e] of this.linkCodes) if (e.expiresAt < now) this.linkCodes.delete(c);
     const code = crypto.randomBytes(3).toString('hex').toUpperCase();
     this.linkCodes.set(code, {
       discordId,
@@ -68,7 +74,20 @@ export class ModerationEngine {
     }
 
     if (cmd === '-911') {
-      const detail = argText || 'Admin assistance requested';
+      const key = `${serverId}:${ucid || author.toLowerCase()}`;
+      const now = Date.now();
+      const last = this.last911.get(key);
+      if (last !== undefined && now - last < ModerationEngine.CALL_911_COOLDOWN_MS) {
+        const waitMin = Math.ceil((ModerationEngine.CALL_911_COOLDOWN_MS - (now - last)) / 60_000);
+        this.commandBridge.sendCommand(serverId, {
+          action: 'send_chat_to',
+          target: author,
+          message: `[911] Admins were already paged — you can page again in ${waitMin} min.`,
+        });
+        return true;
+      }
+      this.last911.set(key, now);
+      const detail = (argText || 'Admin assistance requested').slice(0, 500);
       this.db.addInfraction({
         serverId,
         kind: '911',
@@ -217,7 +236,7 @@ export class ModerationEngine {
         reason: `Auto-kicked for friendly fire threshold (${totalPoints} TK pts)`,
       });
       actionNote = `\n🔨 Auto-kicked for exceeding ${this.tkKickThreshold} TK points.`;
-    } else if (totalPoints >= Math.floor(this.tkKickThreshold / 2)) {
+    } else if (totalPoints >= this.tkSpectateThreshold) {
       this.commandBridge.sendCommand(serverId, {
         action: 'spectate',
         target: ev.actor,

@@ -499,6 +499,15 @@ export class DcsServerManager {
     }
   }
 
+  /**
+   * False when an admin deliberately stopped the server (or it was never started). Unknown servers
+   * (telemetry-only, not in servers.json) return true so scheduling still works for them.
+   */
+  public isDesiredRunning(serverId: string): boolean {
+    const rt = this.servers.get(serverId);
+    return rt ? rt.desiredRunning : true;
+  }
+
   public getConfigs(): ManagedServerConfig[] {
     return Array.from(this.servers.values()).map((r) => r.config);
   }

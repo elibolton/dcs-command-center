@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -20,6 +20,7 @@ import {
   MessageSquare,
   Pause,
   Play,
+  LogOut,
   RefreshCw,
   RotateCcw,
   Send,
@@ -71,7 +72,13 @@ function formatDurationHm(sec: number): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap }: AdminConsoleProps) {
+export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpenServerOnMap }: AdminConsoleProps) {
+  // The public map feed omits UCIDs; the admin API supplies them for kick/ban/watch actions
+  const [ucidByName, setUcidByName] = useState<Record<string, string>>({});
+  const onlinePlayers = useMemo(
+    () => livePlayers.map((p) => ({ ...p, ucid: p.ucid ?? ucidByName[p.name] })),
+    [livePlayers, ucidByName]
+  );
   const [tab, setTab] = useState<AdminTab>('servers');
   const [authRequired, setAuthRequired] = useState(false);
   const [setupCodeRequired, setSetupCodeRequired] = useState(false);
@@ -166,7 +173,25 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
     setInfractions(data.infractions ?? []);
     setBackups(data.backups ?? []);
     setChat(data.chat ?? []);
+    if (activeServerId) {
+      const pr = await fetch(`/api/admin/players?serverId=${encodeURIComponent(activeServerId)}`, {
+        headers: authHeaders(),
+      });
+      if (pr.ok) {
+        const pd = (await pr.json()) as { players?: PlayerInfo[] };
+        const map: Record<string, string> = {};
+        for (const pl of pd.players ?? []) if (pl.ucid) map[pl.name] = pl.ucid;
+        setUcidByName(map);
+      }
+    }
   }, [authorized, activeServerId, authHeaders]);
+
+  const handleLogout = async () => {
+    await fetch('/api/admin/logout', { method: 'POST', headers: authHeaders() }).catch(() => undefined);
+    localStorage.removeItem('dcs_admin_token');
+    setToken('');
+    setAuthorized(false);
+  };
 
   const loadMissions = useCallback(async () => {
     if (!authorized || !effectiveServerId) return;
@@ -580,6 +605,15 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
             >
               <RefreshCw className="h-4 w-4" />
             </button>
+            {authRequired && (
+              <button
+                onClick={() => void handleLogout()}
+                className="rounded border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white"
+                title="Sign out"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -1278,9 +1312,10 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
                         <button
-                          onClick={() => void addWatch(p.ucid || p.name, p.name, 'Flagged online')}
-                          className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 hover:bg-sky-500/25"
-                          title="Add to Watchlist"
+                          onClick={() => p.ucid && void addWatch(p.ucid, p.name, 'Flagged online')}
+                          disabled={!p.ucid}
+                          title={p.ucid ? 'Add to Watchlist' : 'UCID not known yet'}
+                          className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
                         >
                           Watch
                         </button>
@@ -1297,8 +1332,10 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
                           <UserMinus className="h-2.5 w-2.5" /> Kick
                         </button>
                         <button
-                          onClick={() => void addBan(p.ucid || p.name, p.name, '24h temp ban', 24)}
-                          className="flex items-center gap-0.5 rounded border border-red-500/40 bg-red-500/15 px-1.5 py-0.5 text-[10px] font-bold text-red-200"
+                          onClick={() => p.ucid && void addBan(p.ucid, p.name, '24h temp ban', 24)}
+                          disabled={!p.ucid}
+                          title={p.ucid ? undefined : 'UCID not known yet'}
+                          className="flex items-center gap-0.5 rounded border border-red-500/40 bg-red-500/15 px-1.5 py-0.5 text-[10px] font-bold text-red-200 disabled:opacity-40"
                         >
                           <Ban className="h-2.5 w-2.5" /> 24h
                         </button>

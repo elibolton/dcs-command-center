@@ -9,15 +9,23 @@ const execFileAsync = promisify(execFile);
 
 export class BackupManager {
   private timer?: NodeJS.Timeout;
-  private maxBackups = 14;
+  private maxBackups = Math.max(1, Number(process.env.BACKUP_KEEP ?? 14) || 14);
+  private running: Promise<BackupRecord> | null = null;
 
   constructor(
     private readonly backupsDir: string,
     private readonly dbPath: string,
     private readonly getServerConfigs: () => ManagedServerConfig[],
-    private readonly beforeDbCopy?: () => void
+    /** Writes a consistent snapshot of the database to the given path. */
+    private readonly snapshotDb?: (destPath: string) => void
   ) {
     fs.mkdirSync(this.backupsDir, { recursive: true });
+    // Staging folders left behind by a crash mid-backup
+    for (const entry of fs.readdirSync(this.backupsDir)) {
+      if (entry.startsWith('_stage_')) {
+        fs.rmSync(path.join(this.backupsDir, entry), { recursive: true, force: true });
+      }
+    }
   }
 
   public startScheduled(intervalHours = 6): void {
@@ -36,7 +44,17 @@ export class BackupManager {
     return null;
   }
 
-  public async createBackup(
+  /** Only one backup runs at a time; a second request while one is running gets the same result. */
+  public createBackup(extraSavedGames?: Array<{ id: string; savedGamesPath: string }>): Promise<BackupRecord> {
+    if (!this.running) {
+      this.running = this.runBackup(extraSavedGames).finally(() => {
+        this.running = null;
+      });
+    }
+    return this.running;
+  }
+
+  private async runBackup(
     extraSavedGames?: Array<{ id: string; savedGamesPath: string }>
   ): Promise<BackupRecord> {
     fs.mkdirSync(this.backupsDir, { recursive: true });
@@ -50,8 +68,12 @@ export class BackupManager {
     try {
       // 1. Flush WAL and copy SQLite database cleanly
       if (this.dbPath !== ':memory:' && fs.existsSync(this.dbPath)) {
-        this.beforeDbCopy?.();
-        fs.copyFileSync(this.dbPath, path.join(stageDir, path.basename(this.dbPath)));
+        const dest = path.join(stageDir, path.basename(this.dbPath));
+        if (this.snapshotDb) {
+          this.snapshotDb(dest);
+        } else {
+          fs.copyFileSync(this.dbPath, dest);
+        }
         itemsIncluded.push('dcs-command.db');
       }
 
@@ -97,7 +119,10 @@ export class BackupManager {
       const archivePath = path.join(this.backupsDir, filename);
 
       // Both macOS and Windows Server 2025 ship with native bsdtar (`tar`)
-      await execFileAsync('tar', ['-czf', archivePath, '-C', stageDir, '.']);
+      // Write to a temp name first so a failed/killed tar never leaves a truncated "backup" in the list
+      const partialPath = `${archivePath}.partial`;
+      await execFileAsync('tar', ['-czf', partialPath, '-C', stageDir, '.'], { timeout: 10 * 60_000 });
+      fs.renameSync(partialPath, archivePath);
       const stat = fs.statSync(archivePath);
 
       this.pruneOldBackups();

@@ -26,8 +26,14 @@ export type LeaderboardMetric =
   | 'kills_ground'
   | 'landings';
 
+/** A shot-down pilot generates kill + crash and/or pilot_dead events for one death; count it once. */
+const DEATH_DEDUP_MS = 30_000;
+const DEFAULT_TK_DECAY_PER_DAY = 10;
+
 export class CommandDatabase {
   private db: DatabaseSync;
+  private lastDeathAt = new Map<string, number>();
+  private tkDecayPerDay = Number(process.env.TK_DECAY_PER_DAY ?? DEFAULT_TK_DECAY_PER_DAY);
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -112,12 +118,21 @@ export class CommandDatabase {
       CREATE INDEX IF NOT EXISTS idx_combat_ts ON combat_log(ts DESC);
       CREATE INDEX IF NOT EXISTS idx_chat_ts ON chat_log(ts DESC);
       CREATE INDEX IF NOT EXISTS idx_infractions_ts ON infractions(ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_combat_server_ts ON combat_log(server_id, ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_chat_server_ts ON chat_log(server_id, ts DESC);
+
+      CREATE TABLE IF NOT EXISTS admin_sessions (
+        token_hash TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
     `);
 
     // Safe migrations for existing dcs-command.db files
     this.ensureColumn('players', 'discord_id', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('players', 'tk_points', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('bans', 'expires_at', 'INTEGER');
+    this.ensureColumn('players', 'tk_updated_at', 'INTEGER NOT NULL DEFAULT 0');
   }
 
   private ensureColumn(table: string, col: string, ddl: string): void {
@@ -156,7 +171,7 @@ export class CommandDatabase {
   ): void {
     const trackedKinds = new Set([
       'kill',
-      'hit',
+      // 'hit' is deliberately not stored: one gun run produces dozens and nothing reads them
       'crash',
       'eject',
       'pilot_dead',
@@ -183,11 +198,19 @@ export class CommandDatabase {
         ev.weapon || ''
       );
 
+    const now = ev.receivedAt || Date.now();
+    // Friendly fire is tracked by the moderation engine as TK points, never as a career kill
+    const isFriendlyKill =
+      ev.kind === 'kill' &&
+      ev.actorCoalition !== 'neutral' &&
+      ev.targetCoalition !== undefined &&
+      ev.actorCoalition === ev.targetCoalition;
+
     // Update career stats for human players (matched by UCID)
     const actorUcid = ev.actor ? ucidLookup(ev.actor) : undefined;
     if (actorUcid) {
       this.upsertPlayerSeen(actorUcid, ev.actor, 0);
-      if (ev.kind === 'kill') {
+      if (ev.kind === 'kill' && !isFriendlyKill) {
         const tgt = `${ev.targetType ?? ''} ${ev.target ?? ''}`;
         if (SAM_PATTERN.test(tgt)) {
           this.db.prepare(`UPDATE players SET kills_sam = kills_sam + 1 WHERE ucid = ?`).run(actorUcid);
@@ -205,7 +228,7 @@ export class CommandDatabase {
       } else if (ev.kind === 'eject') {
         this.db.prepare(`UPDATE players SET ejections = ejections + 1 WHERE ucid = ?`).run(actorUcid);
       } else if (ev.kind === 'crash' || ev.kind === 'pilot_dead') {
-        this.db.prepare(`UPDATE players SET deaths = deaths + 1 WHERE ucid = ?`).run(actorUcid);
+        this.recordDeath(actorUcid, now);
       }
     }
 
@@ -213,9 +236,19 @@ export class CommandDatabase {
       const targetUcid = ucidLookup(ev.target);
       if (targetUcid) {
         this.upsertPlayerSeen(targetUcid, ev.target, 0);
-        this.db.prepare(`UPDATE players SET deaths = deaths + 1 WHERE ucid = ?`).run(targetUcid);
+        this.recordDeath(targetUcid, now);
       }
     }
+  }
+
+  private recordDeath(ucid: string, now: number): void {
+    const last = this.lastDeathAt.get(ucid);
+    if (last !== undefined && Math.abs(now - last) < DEATH_DEDUP_MS) return;
+    this.lastDeathAt.set(ucid, now);
+    if (this.lastDeathAt.size > 5000) {
+      for (const [k, t] of this.lastDeathAt) if (now - t > DEATH_DEDUP_MS) this.lastDeathAt.delete(k);
+    }
+    this.db.prepare(`UPDATE players SET deaths = deaths + 1 WHERE ucid = ?`).run(ucid);
   }
 
   private mapPilotRow(r: Record<string, unknown>): PilotRecord {
@@ -239,7 +272,7 @@ export class CommandDatabase {
       ejections: Number(r.ejections) || 0,
       takeoffs: Number(r.takeoffs) || 0,
       landings: Number(r.landings) || 0,
-      tkPoints: Number(r.tk_points) || 0,
+      tkPoints: this.decayedTkPoints(Number(r.tk_points) || 0, Number(r.tk_updated_at) || 0),
       footholdRank: String(r.foothold_rank || ''),
     };
   }
@@ -256,15 +289,23 @@ export class CommandDatabase {
     return row ? this.mapPilotRow(row) : null;
   }
 
-  public addTkPoints(ucid: string, playerName: string, delta: number): number {
+  /** TK points fade over time (TK_DECAY_PER_DAY, default 10/day) so one old accident never means a permanent kick. */
+  private decayedTkPoints(points: number, updatedAt: number, now = Date.now()): number {
+    if (points <= 0) return 0;
+    if (!updatedAt || this.tkDecayPerDay <= 0) return points;
+    const days = Math.max(0, now - updatedAt) / 86_400_000;
+    return Math.max(0, Math.round(points - days * this.tkDecayPerDay));
+  }
+
+  public addTkPoints(ucid: string, playerName: string, delta: number, now = Date.now()): number {
     this.upsertPlayerSeen(ucid, playerName, 0);
-    this.db
-      .prepare(`UPDATE players SET tk_points = MAX(0, tk_points + ?) WHERE ucid = ?`)
-      .run(delta, ucid);
-    const row = this.db.prepare(`SELECT tk_points FROM players WHERE ucid = ?`).get(ucid) as
-      | { tk_points: number }
+    const row = this.db.prepare(`SELECT tk_points, tk_updated_at FROM players WHERE ucid = ?`).get(ucid) as
+      | { tk_points: number; tk_updated_at: number }
       | undefined;
-    return Number(row?.tk_points ?? 0);
+    const current = this.decayedTkPoints(Number(row?.tk_points ?? 0), Number(row?.tk_updated_at ?? 0), now);
+    const next = Math.max(0, current + delta);
+    this.db.prepare(`UPDATE players SET tk_points = ?, tk_updated_at = ? WHERE ucid = ?`).run(next, now, ucid);
+    return next;
   }
 
   public getLeaderboard(metric: LeaderboardMetric = 'total_kills', limit = 25): PilotRecord[] {
@@ -580,6 +621,53 @@ export class CommandDatabase {
       coalition: 'blue',
       message: 'Copy that, covering CAP north of Checkpoint Charlie.',
     });
+  }
+
+  /** Deletes chat/combat rows older than the retention windows. Returns rows removed. */
+  public pruneOldLogs(chatDays: number, combatDays: number, now = Date.now()): { chat: number; combat: number } {
+    const chat = chatDays > 0
+      ? Number(this.db.prepare(`DELETE FROM chat_log WHERE ts < ?`).run(now - chatDays * 86_400_000).changes)
+      : 0;
+    const combat = combatDays > 0
+      ? Number(this.db.prepare(`DELETE FROM combat_log WHERE ts < ?`).run(now - combatDays * 86_400_000).changes)
+      : 0;
+    // Old databases may hold huge numbers of 'hit' rows from before they stopped being recorded
+    const hits = Number(this.db.prepare(`DELETE FROM combat_log WHERE kind = 'hit'`).run().changes);
+    return { chat, combat: combat + hits };
+  }
+
+  // --- Admin web sessions (only SHA-256 hashes of tokens are stored) ---
+  public saveAdminSession(tokenHash: string, expiresAt: number): void {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO admin_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)`)
+      .run(tokenHash, Date.now(), expiresAt);
+  }
+
+  public isAdminSessionValid(tokenHash: string, now = Date.now()): boolean {
+    const row = this.db.prepare(`SELECT expires_at FROM admin_sessions WHERE token_hash = ?`).get(tokenHash) as
+      | { expires_at: number }
+      | undefined;
+    return Boolean(row && Number(row.expires_at) > now);
+  }
+
+  public deleteAdminSession(tokenHash: string): void {
+    this.db.prepare(`DELETE FROM admin_sessions WHERE token_hash = ?`).run(tokenHash);
+  }
+
+  public deleteAllAdminSessions(): void {
+    this.db.prepare(`DELETE FROM admin_sessions`).run();
+  }
+
+  public purgeExpiredAdminSessions(now = Date.now()): void {
+    this.db.prepare(`DELETE FROM admin_sessions WHERE expires_at <= ?`).run(now);
+  }
+
+  /**
+   * Writes a consistent copy of the live database. A plain file copy of a WAL database taken while
+   * writes continue can be torn; VACUUM INTO reads one transaction-consistent snapshot.
+   */
+  public backupTo(destPath: string): void {
+    this.db.prepare(`VACUUM INTO ?`).run(destPath);
   }
 
   public checkpoint(): void {

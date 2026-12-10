@@ -58,7 +58,21 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-const adminSessions = new Set<string>();
+/** Admin web sessions survive restarts (only token hashes are stored) and expire after ADMIN_SESSION_HOURS. */
+const ADMIN_SESSION_MS = Math.max(1, Number(process.env.ADMIN_SESSION_HOURS ?? 168) || 168) * 3600_000;
+const hashToken = (token: string) => crypto.createHash('sha256').update(token).digest('hex');
+function issueAdminSession(): string {
+  const token = crypto.randomBytes(24).toString('hex');
+  db.saveAdminSession(hashToken(token), Date.now() + ADMIN_SESSION_MS);
+  return token;
+}
+
+/** Strips identifiers and moderation data from pilot records served on public (unauthenticated) routes. */
+function publicPilot<T extends { ucid?: string; discordId?: string; tkPoints?: number }>(p: T | null | undefined) {
+  if (!p) return p ?? null;
+  const { ucid: _u, discordId: _d, tkPoints: _t, ...rest } = p;
+  return rest;
+}
 
 /** Thrown inside the request handler to return a specific HTTP error instead of crashing. */
 class HttpError extends Error {
@@ -149,7 +163,7 @@ function isAdminAuthorized(req: http.IncomingMessage): boolean {
   const auth = req.headers.authorization ?? '';
   if (auth.startsWith('Bearer ')) {
     const token = auth.slice(7).trim();
-    if (adminSessions.has(token)) return true;
+    if (token && db.isAdminSessionValid(hashToken(token))) return true;
     if (adminPassword && safeEqual(token, adminPassword)) return true;
   }
   const headerPw = req.headers['x-admin-password'];
@@ -203,7 +217,7 @@ const backupManager = new BackupManager(
   BACKUPS_DIR,
   DB_PATH,
   () => serverManager.getConfigs(),
-  () => db.checkpoint()
+  (dest) => db.backupTo(dest)
 );
 const logTailer = new DcsLogTailer(() => serverManager.getConfigs());
 const setupManager = new SetupManager(path.resolve(__dirname, '../..'), ENABLE_MOCK);
@@ -317,9 +331,11 @@ state.setHooks({
   },
   onPlayersHeartbeat: (_serverId, players, ranks, deltaSec) => {
     for (const p of players) {
-      if (p.ucid) {
-        db.upsertPlayerSeen(p.ucid, p.name, deltaSec, ranks[p.name]);
-      }
+      // Player id 1 is the dedicated server itself
+      if (!p.ucid || String(p.id) === '1') continue;
+      // Only time spent in a cockpit counts as flight time; spectators just refresh last_seen
+      const inSlot = p.coalition !== 'neutral' && Boolean(p.slot) && p.slot !== '0';
+      db.upsertPlayerSeen(p.ucid, p.name, inSlot ? deltaSec : 0, ranks[p.name]);
     }
   },
   onZoneFlipped: (_serverId, serverName, zoneName, fromSide, toSide) => {
@@ -350,6 +366,22 @@ serverManager.onLifecycleEvent((ev) => {
 const banSyncTimer = setInterval(() => {
   commandBridge.syncBans(db.getBanMap());
 }, 30_000);
+
+// Keep the database from growing forever: chat/combat logs are trimmed daily, career stats are kept.
+const CHAT_RETENTION_DAYS = Number(process.env.CHAT_RETENTION_DAYS ?? 90);
+const COMBAT_RETENTION_DAYS = Number(process.env.COMBAT_RETENTION_DAYS ?? 90);
+function runMaintenance(): void {
+  try {
+    const removed = db.pruneOldLogs(CHAT_RETENTION_DAYS, COMBAT_RETENTION_DAYS);
+    db.purgeExpiredAdminSessions();
+    if (removed.chat + removed.combat > 0) {
+      console.log(`[DB] Pruned ${removed.chat} chat and ${removed.combat} combat log rows.`);
+    }
+  } catch (err) {
+    console.error('[DB] Maintenance failed:', err);
+  }
+}
+const maintenanceTimer = setInterval(runMaintenance, 24 * 3600_000);
 
 const httpServer = http.createServer((req, res) => {
   handleRequest(req, res).catch((err: unknown) => {
@@ -396,12 +428,12 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   if (p === '/api/stats/leaderboard' && method === 'GET') {
     const metric = (url.searchParams.get('metric') || 'total_kills') as LeaderboardMetric;
     const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 25)));
-    return sendJson(res, 200, { metric, pilots: db.getLeaderboard(metric, limit) });
+    return sendJson(res, 200, { metric, pilots: db.getLeaderboard(metric, limit).map((p) => publicPilot(p)) });
   }
 
   if (p === '/api/stats/pilot' && method === 'GET') {
     const q = url.searchParams.get('q') || '';
-    return sendJson(res, 200, { pilot: db.findPilot(q) });
+    return sendJson(res, 200, { pilot: publicPilot(db.findPilot(q)) });
   }
 
   if (p === '/api/stats/combat' && method === 'GET') {
@@ -458,7 +490,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             body.adminPassword = adminPassword;
           }
         }
-        const result = setupManager.applySetup(body);
+        const result = setupManager.applySetup(body, serverManager.getConfigs());
         let sessionToken: string | undefined;
         // Hot-reload servers, UDP ingest/command token, and admin password live in production mode
         if (!ENABLE_MOCK) {
@@ -467,9 +499,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             commandBridge.setToken(body.ingestToken.trim());
           }
           if (body.adminPassword && body.adminPassword.trim()) {
-            adminPassword = body.adminPassword.trim();
-            sessionToken = crypto.randomBytes(24).toString('hex');
-            adminSessions.add(sessionToken);
+            const newPassword = body.adminPassword.trim();
+            // A changed password signs out every other browser
+            if (adminPassword && newPassword !== adminPassword) db.deleteAllAdminSessions();
+            adminPassword = newPassword;
+            sessionToken = issueAdminSession();
             refreshSetupCode(); // password is now set -> retire the one-time setup code
           }
           if (result.managedConfigs.length > 0) {
@@ -517,9 +551,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
     if (ok) {
       loginFailures.delete(ip);
-      const token = crypto.randomBytes(24).toString('hex');
-      adminSessions.add(token);
-      return sendJson(res, 200, { ok: true, token });
+      return sendJson(res, 200, { ok: true, token: issueAdminSession() });
     }
     recordLoginFailure(ip);
     return sendJson(res, 401, {
@@ -532,6 +564,18 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   if (p.startsWith('/api/admin/')) {
     if (!isAdminAuthorized(req)) {
       return sendJson(res, 401, { ok: false, error: 'Admin authentication required' });
+    }
+
+    if (p === '/api/admin/logout' && method === 'POST') {
+      const auth = req.headers.authorization ?? '';
+      if (auth.startsWith('Bearer ')) db.deleteAdminSession(hashToken(auth.slice(7).trim()));
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Online players WITH UCIDs (the public map feed omits them)
+    if (p === '/api/admin/players' && method === 'GET') {
+      const serverId = url.searchParams.get('serverId') || '';
+      return sendJson(res, 200, { players: state.getSnapshot(serverId)?.players ?? [] });
     }
 
     if (p === '/api/admin/overview' && method === 'GET') {
@@ -907,6 +951,7 @@ const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 
 async function main() {
   refreshSetupCode();
+  runMaintenance();
   await udpIngest.start();
   serverManager.startWatchdog();
   void serverManager.runAutoStart();
@@ -933,6 +978,7 @@ process.on('unhandledRejection', (reason) => {
 
 process.on('SIGINT', async () => {
   clearInterval(banSyncTimer);
+  clearInterval(maintenanceTimer);
   mockSim?.stop();
   scheduler.close();
   backupManager.close();

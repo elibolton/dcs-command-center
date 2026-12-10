@@ -9,3 +9,6 @@ servers.json
 .DS_Store
 *.log
 *.tsbuildinfo
+.env.bak
+servers.json.bak
+servers.json.tmp

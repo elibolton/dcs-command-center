@@ -96,13 +96,21 @@ export class ServerScheduler {
     return this.getStatus(serverId);
   }
 
+  /**
+   * "Empty" only when live telemetry says so. With no telemetry (offline, hook broken) the player
+   * count is unknown, and a wait-until-empty restart must not fire blind on a possibly full server.
+   */
+  private isConfirmedEmpty(serverId: string): boolean {
+    const summary = this.worldState.getSummary(serverId);
+    return Boolean(summary?.online) && summary!.playerCount === 0;
+  }
+
   public queueRestartWhenEmpty(serverId: string): ScheduleStatus | null {
     const rt = this.schedules.get(serverId);
     if (!rt) return null;
     rt.pendingRestart = true;
     rt.waitingForEmpty = true;
-    const players = this.worldState.getSummary(serverId)?.playerCount ?? 0;
-    if (players === 0) {
+    if (this.isConfirmedEmpty(serverId)) {
       void this.executeRestart(serverId, rt, 'Queued empty-server restart executing now');
     } else {
       this.commandBridge.sendCommand(serverId, {
@@ -160,12 +168,26 @@ export class ServerScheduler {
     const now = Date.now();
 
     for (const [serverId, rt] of this.schedules.entries()) {
-      const summary = this.worldState.getSummary(serverId);
-      const playerCount = summary?.playerCount ?? 0;
+      // An admin stopped this server on purpose: scheduled restarts must not bring it back up
+      if (!this.serverManager.isDesiredRunning(serverId)) {
+        if (rt.pendingRestart || rt.warned5m || rt.warned1m) {
+          rt.pendingRestart = false;
+          rt.waitingForEmpty = false;
+          rt.warned5m = false;
+          rt.warned1m = false;
+        }
+        if (rt.nextRestartAt && rt.nextRestartAt <= now) {
+          rt.nextRestartAt =
+            rt.config.restartIntervalHours > 0 ? now + rt.config.restartIntervalHours * 3600_000 : null;
+        }
+        continue;
+      }
+
+      const confirmedEmpty = this.isConfirmedEmpty(serverId);
 
       // Handle queued empty-server restart
       if (rt.pendingRestart && rt.waitingForEmpty) {
-        if (playerCount === 0) {
+        if (confirmedEmpty) {
           await this.executeRestart(serverId, rt, 'Server became empty — running queued restart.');
         }
         continue;
@@ -194,7 +216,7 @@ export class ServerScheduler {
       }
 
       if (remainingMs <= 0) {
-        if (rt.config.waitUntilEmpty && playerCount > 0) {
+        if (rt.config.waitUntilEmpty && !confirmedEmpty) {
           rt.pendingRestart = true;
           rt.waitingForEmpty = true;
         } else {
@@ -212,8 +234,10 @@ export class ServerScheduler {
       const d = new Date(now);
       const dayKey = d.toISOString().slice(0, 10);
       if (d.getUTCHours() === this.autoUpdateHourUtc && this.lastAutoUpdateDay !== dayKey) {
+        // Offline servers have no players (their list is cleared when telemetry stops)
         const totalPlayers = this.worldState
           .getAllSummaries()
+          .filter((s) => s.online)
           .reduce((sum, s) => sum + s.playerCount, 0);
         if (totalPlayers === 0) {
           this.lastAutoUpdateDay = dayKey;

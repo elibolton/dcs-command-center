@@ -155,7 +155,7 @@ export interface CtldCrate {
 }
 
 export interface PilotRecord {
-  ucid: string;
+  ucid?: string; // admin-only; omitted on public stats routes
   lastName: string;
   firstSeen: number;
   lastSeen: number;

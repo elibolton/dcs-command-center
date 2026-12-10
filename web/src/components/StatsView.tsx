@@ -106,7 +106,7 @@ export function StatsView() {
                     {selectedPilot.footholdRank}
                   </span>
                 )}
-                <span className="font-mono text-xs text-slate-500">{selectedPilot.ucid}</span>
+                
               </div>
               <button
                 onClick={() => setSelectedPilot(null)}
@@ -186,7 +186,7 @@ export function StatsView() {
                     const kd = p.deaths > 0 ? (p.totalKills / p.deaths).toFixed(1) : String(p.totalKills);
                     return (
                       <tr
-                        key={p.ucid}
+                        key={p.lastName}
                         onClick={() => setSelectedPilot(p)}
                         className="cursor-pointer hover:bg-slate-800/50"
                       >

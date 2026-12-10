@@ -264,6 +264,11 @@ export class WorldStateManager {
         s.online = false;
         s.weapons.clear();
         s.weaponsDirty = true;
+        // A stale player list on an offline server would block "all servers empty" checks
+        if (s.players.length > 0) {
+          s.players = [];
+          s.playersDirty = true;
+        }
         return;
       }
 
@@ -874,6 +879,10 @@ export class WorldStateManager {
     for (const s of this.servers.values()) {
       if (s.online && now - s.lastSeen > SERVER_OFFLINE_MS) {
         s.online = false;
+        if (s.players.length > 0) {
+          s.players = [];
+          s.playersDirty = true;
+        }
       }
       // Never prune units while DCS server is intentionally paused ("pause when empty")
       if (s.paused) continue;

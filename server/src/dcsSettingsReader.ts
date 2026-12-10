@@ -92,14 +92,21 @@ export function parseServerSettingsLua(content: string): DcsServerSettingsSummar
   };
 }
 
+// The admin overview polls every few seconds; only re-read and re-parse when the file changes.
+const settingsCache = new Map<string, { mtimeMs: number; size: number; value: DcsServerSettingsSummary | null }>();
+
 export function readDcsServerSettings(savedGamesPath?: string): DcsServerSettingsSummary | null {
   if (!savedGamesPath) return null;
   const settingsPath = path.join(savedGamesPath, 'Config', 'serverSettings.lua');
-  if (!fs.existsSync(settingsPath)) return null;
   try {
-    const raw = fs.readFileSync(settingsPath, 'utf8');
-    return parseServerSettingsLua(raw);
+    const stat = fs.statSync(settingsPath);
+    const cached = settingsCache.get(settingsPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.value;
+    const value = parseServerSettingsLua(fs.readFileSync(settingsPath, 'utf8'));
+    settingsCache.set(settingsPath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
   } catch {
+    settingsCache.delete(settingsPath);
     return null;
   }
 }
