@@ -610,7 +610,10 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
                       </div>
 
                       <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] text-slate-400">
-                        <span>PID: {s.pid ?? '—'}</span>
+                        <span>
+                          PID: {s.pid ?? '—'}
+                          {s.adopted ? ' (adopted)' : ''}
+                        </span>
                         <span>Up: {s.startedAt ? `${uptimeMin}m` : '—'}</span>
                         <span
                           className={`flex items-center gap-1 font-bold ${
@@ -628,17 +631,30 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
                         </span>
                       </div>
 
-                      <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={s.autoRestart}
-                          onChange={(e) =>
-                            void runServerAction(s.serverId, 'toggle_autorestart', { value: e.target.checked })
-                          }
-                          className="accent-sky-400"
-                        />
-                        Crash / Freeze Auto-Recovery (Restarts: {s.restarts})
-                      </label>
+                      <div className="mt-2 space-y-1">
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={s.autoStart}
+                            onChange={(e) =>
+                              void runServerAction(s.serverId, 'toggle_autostart', { value: e.target.checked })
+                            }
+                            className="accent-emerald-400"
+                          />
+                          Auto-Start on Boot (staggered 15s, adopts existing PID)
+                        </label>
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={s.autoRestart}
+                            onChange={(e) =>
+                              void runServerAction(s.serverId, 'toggle_autorestart', { value: e.target.checked })
+                            }
+                            className="accent-sky-400"
+                          />
+                          Crash / Freeze Auto-Recovery (Restarts: {s.restarts})
+                        </label>
+                      </div>
 
                       {/* Per-Server Scheduler Controls */}
                       {sched && (

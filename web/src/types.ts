@@ -262,7 +262,9 @@ export interface ManagedServerStatus {
   pid: number | null;
   startedAt: number | null;
   restarts: number;
+  autoStart: boolean;
   autoRestart: boolean;
+  adopted?: boolean;
   simulated: boolean;
   commandPort: number;
   lastError?: string;

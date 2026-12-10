@@ -107,7 +107,9 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 const state = new WorldStateManager();
 const db = new CommandDatabase(DB_PATH);
 const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
-const serverManager = new DcsServerManager(state);
+const serverManager = new DcsServerManager(state, {
+  configFilePath: ENABLE_MOCK ? undefined : SERVERS_CONFIG_PATH,
+});
 const scheduler = new ServerScheduler(state, commandBridge, serverManager);
 const missionManager = new MissionManager(MISSIONS_FALLBACK_DIR, () => serverManager.getConfigs());
 const backupManager = new BackupManager(
@@ -346,6 +348,7 @@ const httpServer = http.createServer(async (req, res) => {
           }
           if (result.managedConfigs.length > 0) {
             serverManager.loadConfigs(result.managedConfigs);
+            void serverManager.adoptRunningProcesses();
             scheduler.initFromConfigs(result.managedConfigs);
             for (const cfg of result.managedConfigs) {
               commandBridge.registerTarget(cfg);
@@ -416,9 +419,19 @@ const httpServer = http.createServer(async (req, res) => {
       if (action === 'start') return sendJson(res, 200, await serverManager.startServer(serverId));
       if (action === 'stop') return sendJson(res, 200, await serverManager.stopServer(serverId));
       if (action === 'restart') return sendJson(res, 200, await serverManager.restartServer(serverId));
+      if (action === 'toggle_autostart') {
+        const ok = serverManager.setAutoStart(serverId, Boolean(body.value));
+        return sendJson(res, 200, {
+          ok,
+          detail: `Auto-Start on boot set to ${Boolean(body.value) ? 'ON' : 'OFF'} (saved to servers.json)`,
+        });
+      }
       if (action === 'toggle_autorestart') {
         const ok = serverManager.setAutoRestart(serverId, Boolean(body.value));
-        return sendJson(res, 200, { ok, detail: `Auto-restart set to ${Boolean(body.value)}` });
+        return sendJson(res, 200, {
+          ok,
+          detail: `Crash Auto-Recovery set to ${Boolean(body.value) ? 'ON' : 'OFF'} (saved to servers.json)`,
+        });
       }
       if (action === 'restart_mission') {
         return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'restart_mission' }));
@@ -652,6 +665,7 @@ const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 async function main() {
   await udpIngest.start();
   serverManager.startWatchdog();
+  void serverManager.runAutoStart();
   scheduler.start();
   backupManager.startScheduled(Number(process.env.BACKUP_INTERVAL_HOURS ?? 6));
   if (mockSim) {

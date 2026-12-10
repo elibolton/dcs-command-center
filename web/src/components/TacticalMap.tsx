@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import maplibregl from 'maplibre-gl';
 import {
   AirbaseState,
@@ -28,6 +28,8 @@ export interface RulerState {
 }
 
 interface TacticalMapProps {
+  active: boolean;
+  revision: number;
   serverId: string | null;
   theatre?: string;
   basemap: BasemapMode;
@@ -137,10 +139,29 @@ function iconForUnit(u: UnitState): string {
   return `ground-${u.coalition}`;
 }
 
+function isSoftwareWebGL(map: maplibregl.Map): boolean {
+  try {
+    const canvas = map.getCanvas();
+    const gl =
+      (canvas.getContext('webgl2') as WebGL2RenderingContext | null) ||
+      (canvas.getContext('webgl') as WebGLRenderingContext | null);
+    if (!gl) return false;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = ext
+      ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '')
+      : String(gl.getParameter(gl.RENDERER) ?? '');
+    return /swiftshader|llvmpipe|software|microsoft basic render|mesa offscreen|subzero/i.test(renderer);
+  } catch {
+    return false;
+  }
+}
+
 export function TacticalMap(props: TacticalMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const loadedRef = useRef(false);
+  const softwareGlRef = useRef(false);
+  const [mapReady, setMapReady] = useState(false);
   const lastServerIdRef = useRef<string | null>(null);
   const latestPropsRef = useRef(props);
   latestPropsRef.current = props;
@@ -560,7 +581,9 @@ export function TacticalMap(props: TacticalMapProps) {
         },
       });
 
+      softwareGlRef.current = isSoftwareWebGL(map);
       loadedRef.current = true;
+      setMapReady(true);
     });
 
     // Interactions
@@ -626,6 +649,7 @@ export function TacticalMap(props: TacticalMapProps) {
     mapRef.current = map;
     return () => {
       loadedRef.current = false;
+      setMapReady(false);
       map.remove();
       mapRef.current = null;
     };
@@ -670,58 +694,302 @@ export function TacticalMap(props: TacticalMapProps) {
     });
   }, [props.flyToTarget]);
 
-  // Smooth ~20 FPS animation loop for dead-reckoned unit & weapon positions + all GeoJSON layers
+  // Helper to push a GeoJSON FeatureCollection to a MapLibre source
+  const setGeoSource = (map: maplibregl.Map, id: string, features: GeoJSON.Feature[]) => {
+    const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+    if (src) src.setData({ type: 'FeatureCollection', features });
+  };
+
+  // Static / change-driven layers: Airbases, Bullseye, Marks (never re-tiled on animation frames)
   useEffect(() => {
-    let rafId = 0;
-    let lastFrame = 0;
+    const map = mapRef.current;
+    if (!map || !mapReady || !props.active) return;
 
-    const renderFrame = (ts: number) => {
-      rafId = requestAnimationFrame(renderFrame);
-      if (ts - lastFrame < 50) return; // ~20 FPS GeoJSON updates -> smooth & low CPU
-      lastFrame = ts;
+    const airbaseFeatures: GeoJSON.Feature[] = props.filters.airbases
+      ? props.airbases.map((ab) => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [ab.lon, ab.lat] },
+          properties: { id: ab.id, name: ab.name, coalition: ab.coalition },
+        }))
+      : [];
 
-      const map = mapRef.current;
-      if (!map || !loadedRef.current) return;
+    const bullseyeFeatures: GeoJSON.Feature[] = [];
+    if (props.filters.bullseye) {
+      if (props.blueBullseye && props.filters.blue) {
+        bullseyeFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [props.blueBullseye.lon, props.blueBullseye.lat] },
+          properties: { coalition: 'blue', label: 'BLUE BULLSEYE' },
+        });
+      }
+      if (props.redBullseye && props.filters.red) {
+        bullseyeFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [props.redBullseye.lon, props.redBullseye.lat] },
+          properties: { coalition: 'red', label: 'RED BULLSEYE' },
+        });
+      }
+    }
+
+    const markFeatures: GeoJSON.Feature[] = props.filters.marks
+      ? props.marks.map((mk) => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [mk.lon, mk.lat] },
+          properties: { id: mk.id, coalition: mk.coalition, text: mk.text },
+        }))
+      : [];
+
+    setGeoSource(map, 'airbases', airbaseFeatures);
+    setGeoSource(map, 'bullseye', bullseyeFeatures);
+    setGeoSource(map, 'marks', markFeatures);
+  }, [
+    mapReady,
+    props.active,
+    props.airbases,
+    props.blueBullseye,
+    props.redBullseye,
+    props.marks,
+    props.filters.airbases,
+    props.filters.bullseye,
+    props.filters.marks,
+    props.filters.blue,
+    props.filters.red,
+  ]);
+
+  // Ruler layer (only updates when ruler points or live cursor move)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !props.active) return;
+
+    const rulerFeatures: GeoJSON.Feature[] = [];
+    const rulerEnd = props.ruler.end ?? props.ruler.liveCursor;
+    if (props.ruler.active && props.ruler.start) {
+      rulerFeatures.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [props.ruler.start.lon, props.ruler.start.lat] },
+        properties: {},
+      });
+      if (rulerEnd) {
+        rulerFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [rulerEnd.lon, rulerEnd.lat] },
+          properties: {},
+        });
+        rulerFeatures.push({
+          type: 'Feature',
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [props.ruler.start.lon, props.ruler.start.lat],
+              [rulerEnd.lon, rulerEnd.lat],
+            ],
+          },
+          properties: {},
+        });
+      }
+    }
+    setGeoSource(map, 'ruler', rulerFeatures);
+  }, [mapReady, props.active, props.ruler]);
+
+  // Foothold layers (only update when foothold snapshot/delta, selection, or filters change)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !props.active) return;
+
+    const fhZoneFeatures: GeoJSON.Feature[] = [];
+    const fhZoneLabelFeatures: GeoJSON.Feature[] = [];
+    const fhConnFeatures: GeoJSON.Feature[] = [];
+    const fhJtacFeatures: GeoJSON.Feature[] = [];
+    const fhCsarFeatures: GeoJSON.Feature[] = [];
+    const fhCrateFeatures: GeoJSON.Feature[] = [];
+
+    const foothold = props.foothold;
+    if (foothold?.active) {
+      const zoneByName = new Map(foothold.zones.map((z) => [z.name, z]));
+
+      if (props.filters.zones) {
+        for (const z of foothold.zones) {
+          const radiusNm = Math.max(0.4, z.radiusM / 1852);
+          fhZoneFeatures.push({
+            type: 'Feature',
+            geometry: {
+              type: 'Polygon',
+              coordinates: [createCirclePolygon(z.lat, z.lon, radiusNm, 40)],
+            },
+            properties: {
+              name: z.name,
+              side: z.side,
+              selected: z.name === props.selectedZoneName,
+            },
+          });
+          const statusTag = z.needsCapture
+            ? 'NEUTRAL [CAPTURE]'
+            : `L${z.level}/${z.maxLevel}${z.defenders.total > 0 ? ` · ${z.defenders.total} DEF` : ''}`;
+          fhZoneLabelFeatures.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [z.lon, z.lat] },
+            properties: {
+              name: z.name,
+              side: z.side,
+              label: props.filters.labels ? `${z.name}\n${statusTag}` : z.name,
+            },
+          });
+        }
+      }
+
+      if (props.filters.supplyLines) {
+        for (const c of foothold.connections) {
+          const a = zoneByName.get(c.from);
+          const b = zoneByName.get(c.to);
+          if (!a || !b) continue;
+          const kind =
+            a.side === 'blue' && b.side === 'blue'
+              ? 'blue'
+              : a.side === 'red' && b.side === 'red'
+                ? 'red'
+                : 'frontline';
+          fhConnFeatures.push({
+            type: 'Feature',
+            geometry: {
+              type: 'LineString',
+              coordinates: [
+                [a.lon, a.lat],
+                [b.lon, b.lat],
+              ],
+            },
+            properties: { kind },
+          });
+        }
+      }
+
+      if (props.filters.jtacCsar) {
+        for (const j of foothold.jtacs) {
+          fhJtacFeatures.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [j.lon, j.lat] },
+            properties: {
+              id: j.id,
+              label: `JTAC ${j.laserCode}\n${j.targetName}`,
+            },
+          });
+        }
+        for (const c of foothold.csars) {
+          fhCsarFeatures.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
+            properties: {
+              id: c.id,
+              label: `CSAR · ${c.pilotName}`,
+            },
+          });
+        }
+        for (const cr of foothold.ctldCrates ?? []) {
+          fhCrateFeatures.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [cr.lon, cr.lat] },
+            properties: {
+              id: cr.id,
+              name: props.filters.labels ? cr.name : '',
+            },
+          });
+        }
+      }
+    }
+
+    setGeoSource(map, 'foothold-connections', fhConnFeatures);
+    setGeoSource(map, 'foothold-zones', fhZoneFeatures);
+    setGeoSource(map, 'foothold-zone-labels', fhZoneLabelFeatures);
+    setGeoSource(map, 'foothold-jtac', fhJtacFeatures);
+    setGeoSource(map, 'foothold-csar', fhCsarFeatures);
+    setGeoSource(map, 'foothold-crates', fhCrateFeatures);
+  }, [
+    mapReady,
+    props.active,
+    props.foothold,
+    props.selectedZoneName,
+    props.filters.zones,
+    props.filters.labels,
+    props.filters.supplyLines,
+    props.filters.jtacCsar,
+  ]);
+
+  // SAM threat rings (only re-computed when telemetry revision or relevant filters change)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !props.active) return;
+
+    const samRingFeatures: GeoJSON.Feature[] = [];
+    if (props.filters.samRings) {
+      for (const u of props.units.values()) {
+        if (u.coalition === 'blue' && !props.filters.blue) continue;
+        if (u.coalition === 'red' && !props.filters.red) continue;
+        if (u.coalition === 'neutral' && !props.filters.neutral) continue;
+        if (u.cat === 'plane' && !props.filters.plane) continue;
+        if (u.cat === 'heli' && !props.filters.heli) continue;
+        if (u.cat === 'ground' && !props.filters.ground) continue;
+        if (u.cat === 'ship' && !props.filters.ship) continue;
+
+        const sam = matchSamSpec(u.type);
+        if (sam) {
+          samRingFeatures.push({
+            type: 'Feature',
+            geometry: {
+              type: 'Polygon',
+              coordinates: [createCirclePolygon(u.lat, u.lon, sam.rangeNm)],
+            },
+            properties: { coalition: u.coalition, label: sam.label },
+          });
+        }
+      }
+    }
+    setGeoSource(map, 'sam-rings', samRingFeatures);
+  }, [mapReady, props.active, props.revision, props.units, props.filters]);
+
+  // Dynamic units, trails & weapons:
+  // - Flushes immediately when data/filters/selection change
+  // - Only runs dead-reckoning timer when map is visible AND moving units/weapons exist
+  // - Automatically throttles to ~4 FPS on software WebGL (Proxmox/RDP VMs) vs ~15 FPS on GPU
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !props.active) return;
+
+    let timerId: number | undefined;
+    let cancelled = false;
+
+    const flushDynamic = (): boolean => {
+      const m = mapRef.current;
+      if (!m || !loadedRef.current) return false;
 
       const {
         filters,
         units,
         weapons,
-        airbases,
-        marks,
         trails,
-        blueBullseye,
-        redBullseye,
-        foothold,
         selectedUnitId,
-        selectedZoneName,
         followUnit,
-        ruler,
       } = latestPropsRef.current;
 
       const now = Date.now();
       const unitFeatures: GeoJSON.Feature[] = [];
-      const samRingFeatures: GeoJSON.Feature[] = [];
       const trailFeatures: GeoJSON.Feature[] = [];
       let selectedCoords: [number, number] | null = null;
+      let hasMovingTargets = false;
 
       for (const u of units.values()) {
-        // Coalition filter
         if (u.coalition === 'blue' && !filters.blue) continue;
         if (u.coalition === 'red' && !filters.red) continue;
         if (u.coalition === 'neutral' && !filters.neutral) continue;
 
-        // Category filter
         if (u.cat === 'plane' && !filters.plane) continue;
         if (u.cat === 'heli' && !filters.heli) continue;
         if (u.cat === 'ground' && !filters.ground) continue;
         if (u.cat === 'ship' && !filters.ship) continue;
 
+        const isMoving = u.cat === 'plane' || u.cat === 'heli' || u.spd > 2;
+        if (isMoving) hasMovingTargets = true;
+
         const dt = Math.max(0, (now - u.updatedAt) / 1000);
-        const [lon, lat] =
-          u.cat === 'plane' || u.cat === 'heli' || u.spd > 2
-            ? extrapolatePosition(u.lat, u.lon, u.hdg, u.spd, dt)
-            : [u.lon, u.lat];
+        const [lon, lat] = isMoving ? extrapolatePosition(u.lat, u.lon, u.hdg, u.spd, dt) : [u.lon, u.lat];
 
         if (u.id === selectedUnitId) {
           selectedCoords = [lon, lat];
@@ -758,22 +1026,6 @@ export function TacticalMap(props: TacticalMapProps) {
           },
         });
 
-        // SAM threat rings
-        if (filters.samRings) {
-          const sam = matchSamSpec(u.type);
-          if (sam) {
-            samRingFeatures.push({
-              type: 'Feature',
-              geometry: {
-                type: 'Polygon',
-                coordinates: [createCirclePolygon(lat, lon, sam.rangeNm)],
-              },
-              properties: { coalition: u.coalition, label: sam.label },
-            });
-          }
-        }
-
-        // Trails
         if (filters.trails && isAir) {
           const pts = trails.get(u.id);
           if (pts && pts.length >= 2) {
@@ -789,12 +1041,12 @@ export function TacticalMap(props: TacticalMapProps) {
         }
       }
 
-      // Weapons
       const weaponFeatures: GeoJSON.Feature[] = [];
       if (filters.weapons) {
         for (const w of weapons) {
           if (w.coalition === 'blue' && !filters.blue) continue;
           if (w.coalition === 'red' && !filters.red) continue;
+          hasMovingTargets = true;
           const dt = Math.max(0, (now - w.updatedAt) / 1000);
           const [lon, lat] = extrapolatePosition(w.lat, w.lon, w.hdg, w.spd, dt);
           weaponFeatures.push({
@@ -810,206 +1062,63 @@ export function TacticalMap(props: TacticalMapProps) {
         }
       }
 
-      // Airbases
-      const airbaseFeatures: GeoJSON.Feature[] = filters.airbases
-        ? airbases.map((ab) => ({
-            type: 'Feature',
-            geometry: { type: 'Point', coordinates: [ab.lon, ab.lat] },
-            properties: { id: ab.id, name: ab.name, coalition: ab.coalition },
-          }))
-        : [];
-
-      // Bullseyes
-      const bullseyeFeatures: GeoJSON.Feature[] = [];
-      if (filters.bullseye) {
-        if (blueBullseye && filters.blue) {
-          bullseyeFeatures.push({
-            type: 'Feature',
-            geometry: { type: 'Point', coordinates: [blueBullseye.lon, blueBullseye.lat] },
-            properties: { coalition: 'blue', label: 'BLUE BULLSEYE' },
-          });
-        }
-        if (redBullseye && filters.red) {
-          bullseyeFeatures.push({
-            type: 'Feature',
-            geometry: { type: 'Point', coordinates: [redBullseye.lon, redBullseye.lat] },
-            properties: { coalition: 'red', label: 'RED BULLSEYE' },
-          });
-        }
-      }
-
-      // Marks
-      const markFeatures: GeoJSON.Feature[] = filters.marks
-        ? marks.map((mk) => ({
-            type: 'Feature',
-            geometry: { type: 'Point', coordinates: [mk.lon, mk.lat] },
-            properties: { id: mk.id, coalition: mk.coalition, text: mk.text },
-          }))
-        : [];
-
-      // Ruler
-      const rulerFeatures: GeoJSON.Feature[] = [];
-      const rulerEnd = ruler.end ?? ruler.liveCursor;
-      if (ruler.active && ruler.start) {
-        rulerFeatures.push({
-          type: 'Feature',
-          geometry: { type: 'Point', coordinates: [ruler.start.lon, ruler.start.lat] },
-          properties: {},
-        });
-        if (rulerEnd) {
-          rulerFeatures.push({
-            type: 'Feature',
-            geometry: { type: 'Point', coordinates: [rulerEnd.lon, rulerEnd.lat] },
-            properties: {},
-          });
-          rulerFeatures.push({
-            type: 'Feature',
-            geometry: {
-              type: 'LineString',
-              coordinates: [
-                [ruler.start.lon, ruler.start.lat],
-                [rulerEnd.lon, rulerEnd.lat],
-              ],
-            },
-            properties: {},
-          });
-        }
-      }
-
-      // Foothold zones, connections, JTACs & CSARs
-      const fhZoneFeatures: GeoJSON.Feature[] = [];
-      const fhZoneLabelFeatures: GeoJSON.Feature[] = [];
-      const fhConnFeatures: GeoJSON.Feature[] = [];
-      const fhJtacFeatures: GeoJSON.Feature[] = [];
-      const fhCsarFeatures: GeoJSON.Feature[] = [];
-      const fhCrateFeatures: GeoJSON.Feature[] = [];
-
-      if (foothold?.active) {
-        const zoneByName = new Map(foothold.zones.map((z) => [z.name, z]));
-
-        if (filters.zones) {
-          for (const z of foothold.zones) {
-            const radiusNm = Math.max(0.4, z.radiusM / 1852);
-            fhZoneFeatures.push({
-              type: 'Feature',
-              geometry: {
-                type: 'Polygon',
-                coordinates: [createCirclePolygon(z.lat, z.lon, radiusNm, 40)],
-              },
-              properties: {
-                name: z.name,
-                side: z.side,
-                selected: z.name === selectedZoneName,
-              },
-            });
-            const statusTag = z.needsCapture
-              ? 'NEUTRAL [CAPTURE]'
-              : `L${z.level}/${z.maxLevel}${z.defenders.total > 0 ? ` · ${z.defenders.total} DEF` : ''}`;
-            fhZoneLabelFeatures.push({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: [z.lon, z.lat] },
-              properties: {
-                name: z.name,
-                side: z.side,
-                label: filters.labels ? `${z.name}\n${statusTag}` : z.name,
-              },
-            });
-          }
-        }
-
-        if (filters.supplyLines) {
-          for (const c of foothold.connections) {
-            const a = zoneByName.get(c.from);
-            const b = zoneByName.get(c.to);
-            if (!a || !b) continue;
-            const kind =
-              a.side === 'blue' && b.side === 'blue'
-                ? 'blue'
-                : a.side === 'red' && b.side === 'red'
-                  ? 'red'
-                  : 'frontline';
-            fhConnFeatures.push({
-              type: 'Feature',
-              geometry: {
-                type: 'LineString',
-                coordinates: [
-                  [a.lon, a.lat],
-                  [b.lon, b.lat],
-                ],
-              },
-              properties: { kind },
-            });
-          }
-        }
-
-        if (filters.jtacCsar) {
-          for (const j of foothold.jtacs) {
-            fhJtacFeatures.push({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: [j.lon, j.lat] },
-              properties: {
-                id: j.id,
-                label: `JTAC ${j.laserCode}\n${j.targetName}`,
-              },
-            });
-          }
-          for (const c of foothold.csars) {
-            fhCsarFeatures.push({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
-              properties: {
-                id: c.id,
-                label: `CSAR · ${c.pilotName}`,
-              },
-            });
-          }
-          for (const cr of foothold.ctldCrates ?? []) {
-            fhCrateFeatures.push({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: [cr.lon, cr.lat] },
-              properties: {
-                id: cr.id,
-                name: filters.labels ? cr.name : '',
-              },
-            });
-          }
-        }
-      }
-
-      const setSrc = (id: string, features: GeoJSON.Feature[]) => {
-        const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
-        if (src) src.setData({ type: 'FeatureCollection', features });
-      };
-
-      setSrc('foothold-connections', fhConnFeatures);
-      setSrc('foothold-zones', fhZoneFeatures);
-      setSrc('foothold-zone-labels', fhZoneLabelFeatures);
-      setSrc('foothold-jtac', fhJtacFeatures);
-      setSrc('foothold-csar', fhCsarFeatures);
-      setSrc('foothold-crates', fhCrateFeatures);
-      setSrc('units', unitFeatures);
-      setSrc('sam-rings', samRingFeatures);
-      setSrc('trails', trailFeatures);
-      setSrc('weapons', weaponFeatures);
-      setSrc('airbases', airbaseFeatures);
-      setSrc('bullseye', bullseyeFeatures);
-      setSrc('marks', markFeatures);
-      setSrc(
+      setGeoSource(m, 'units', unitFeatures);
+      setGeoSource(m, 'trails', trailFeatures);
+      setGeoSource(m, 'weapons', weaponFeatures);
+      setGeoSource(
+        m,
         'selected-ring',
         selectedCoords
           ? [{ type: 'Feature', geometry: { type: 'Point', coordinates: selectedCoords }, properties: {} }]
           : []
       );
-      setSrc('ruler', rulerFeatures);
 
       if (followUnit && selectedCoords) {
-        map.jumpTo({ center: selectedCoords });
+        m.jumpTo({ center: selectedCoords });
       }
+
+      return hasMovingTargets;
     };
 
-    rafId = requestAnimationFrame(renderFrame);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
+    const scheduleNext = () => {
+      if (cancelled || document.hidden || !latestPropsRef.current.active) return;
+      const intervalMs = softwareGlRef.current ? 250 : 66;
+      timerId = window.setTimeout(() => {
+        if (cancelled || document.hidden || !latestPropsRef.current.active) return;
+        const keepTicking = flushDynamic();
+        if (keepTicking) scheduleNext();
+      }, intervalMs);
+    };
+
+    const hasMoving = flushDynamic();
+    if (hasMoving) scheduleNext();
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (timerId !== undefined) {
+          window.clearTimeout(timerId);
+          timerId = undefined;
+        }
+      } else if (!cancelled && latestPropsRef.current.active) {
+        const keepTicking = flushDynamic();
+        if (keepTicking) scheduleNext();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [
+    mapReady,
+    props.active,
+    props.revision,
+    props.filters,
+    props.selectedUnitId,
+    props.followUnit,
+  ]);
 
   return <div ref={containerRef} className="w-full h-full" />;
 }

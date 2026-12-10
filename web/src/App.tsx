@@ -34,9 +34,18 @@ const DEFAULT_FILTERS: LayerFilters = {
   jtacCsar: true,
 };
 
+function getInitialViewFromUrl(): AppView {
+  const viewParam = new URLSearchParams(window.location.search).get('view');
+  if (viewParam === 'stats' || viewParam === 'admin' || viewParam === 'setup') {
+    return viewParam;
+  }
+  return 'map';
+}
+
 export function App() {
   const telemetry = useTelemetry();
-  const [activeView, setActiveView] = useState<AppView>('map');
+  const [activeView, setActiveView] = useState<AppView>(getInitialViewFromUrl);
+  const [hasVisitedMap, setHasVisitedMap] = useState<boolean>(() => getInitialViewFromUrl() === 'map');
   const [basemap, setBasemap] = useState<BasemapMode>('dark');
   const [filters, setFilters] = useState<LayerFilters>(DEFAULT_FILTERS);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
@@ -58,14 +67,18 @@ export function App() {
     liveCursor: null,
   });
 
+  // Lazy-mount WebGL map only once the user actually opens the Map view.
+  // Keeps Setup / Admin / Stats at ~0% CPU on GPU-less Windows VMs (Proxmox/RDP).
+  useEffect(() => {
+    if (activeView === 'map' && !hasVisitedMap) {
+      setHasVisitedMap(true);
+    }
+  }, [activeView, hasVisitedMap]);
+
   // Handle Discord deep links (?server=...&zone=...&view=...)
   const deepLinkAppliedRef = useRef({ server: false, zone: false });
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const viewParam = params.get('view');
-    if (viewParam === 'stats' || viewParam === 'admin' || viewParam === 'setup') {
-      setActiveView(viewParam);
-    }
 
     const serverParam = params.get('server');
     if (
@@ -193,46 +206,52 @@ export function App() {
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-slate-950">
-      {/* Map stays mounted so WebGL state & tiles never flicker when switching views */}
-      <TacticalMap
-        serverId={telemetry.activeServerId}
-        theatre={telemetry.summary?.theatre}
-        basemap={basemap}
-        filters={filters}
-        units={telemetry.units}
-        weapons={telemetry.weapons}
-        airbases={telemetry.airbases}
-        marks={telemetry.marks}
-        trails={telemetry.trails}
-        blueBullseye={telemetry.blueBullseye}
-        redBullseye={telemetry.redBullseye}
-        foothold={telemetry.foothold}
-        selectedUnitId={followedUnitId ?? selectedUnitId ?? myUnitId}
-        selectedZoneName={selectedZoneName}
-        followUnit={followUnit}
-        ruler={ruler}
-        flyToTarget={flyToTarget}
-        onSelectUnit={(id) => {
-          setSelectedUnitId(id);
-          if (id) {
-            setSelectedZoneName(null);
-            setFootholdPanelOpen(false);
-          } else {
-            setFollowUnit(false);
-          }
-        }}
-        onSelectZone={(zName) => {
-          setSelectedZoneName(zName);
-          if (zName) {
-            setSelectedUnitId(null);
-            setFootholdPanelOpen(false);
-            setFollowUnit(false);
-          }
-        }}
-        onStopFollow={() => setFollowUnit(false)}
-        onCursorMove={handleCursorMove}
-        onRulerClick={handleRulerClick}
-      />
+      {/* Lazy-mounted WebGL map; pauses all animation & GeoJSON updates when viewing Setup/Admin/Stats */}
+      {hasVisitedMap && (
+        <div className={activeView === 'map' ? 'h-full w-full' : 'invisible pointer-events-none h-full w-full'}>
+          <TacticalMap
+            active={activeView === 'map'}
+            revision={telemetry.revision}
+            serverId={telemetry.activeServerId}
+            theatre={telemetry.summary?.theatre}
+            basemap={basemap}
+            filters={filters}
+            units={telemetry.units}
+            weapons={telemetry.weapons}
+            airbases={telemetry.airbases}
+            marks={telemetry.marks}
+            trails={telemetry.trails}
+            blueBullseye={telemetry.blueBullseye}
+            redBullseye={telemetry.redBullseye}
+            foothold={telemetry.foothold}
+            selectedUnitId={followedUnitId ?? selectedUnitId ?? myUnitId}
+            selectedZoneName={selectedZoneName}
+            followUnit={followUnit}
+            ruler={ruler}
+            flyToTarget={flyToTarget}
+            onSelectUnit={(id) => {
+              setSelectedUnitId(id);
+              if (id) {
+                setSelectedZoneName(null);
+                setFootholdPanelOpen(false);
+              } else {
+                setFollowUnit(false);
+              }
+            }}
+            onSelectZone={(zName) => {
+              setSelectedZoneName(zName);
+              if (zName) {
+                setSelectedUnitId(null);
+                setFootholdPanelOpen(false);
+                setFollowUnit(false);
+              }
+            }}
+            onStopFollow={() => setFollowUnit(false)}
+            onCursorMove={handleCursorMove}
+            onRulerClick={handleRulerClick}
+          />
+        </div>
+      )}
 
       <TopBar
         activeView={activeView}

@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import {
@@ -8,10 +8,19 @@ import {
 } from './types.js';
 import { WorldStateManager } from './worldState.js';
 
+export interface WindowsProcessEntry {
+  ProcessId: number;
+  Name: string;
+  CommandLine: string | null;
+}
+
+export type ProcessScanner = () => Promise<WindowsProcessEntry[]>;
+
 interface ManagedRuntime {
   config: ManagedServerConfig;
   state: ManagedServerStatus['state'];
   desiredRunning: boolean;
+  adopted: boolean;
   pid: number | null;
   startedAt: number | null;
   restarts: number;
@@ -32,14 +41,102 @@ export class DcsServerManager {
   private servers = new Map<string, ManagedRuntime>();
   private watchdogTimer?: NodeJS.Timeout;
   private cpuSampleTimer?: NodeJS.Timeout;
+  private autoStartTimers: NodeJS.Timeout[] = [];
   private prevCpuTotals: { idle: number; total: number } | null = null;
   private cachedCpuPct = 0;
   private dcsUpdating = false;
   private listeners = new Set<ServerLifecycleListener>();
+  private configFilePath?: string;
+  private processScanner: ProcessScanner;
 
-  constructor(private readonly worldState: WorldStateManager) {
+  constructor(
+    private readonly worldState: WorldStateManager,
+    options?: { configFilePath?: string; processScanner?: ProcessScanner }
+  ) {
+    this.configFilePath = options?.configFilePath;
+    this.processScanner = options?.processScanner ?? (() => DcsServerManager.scanWindowsDcsProcesses());
     this.sampleCpu();
     this.cpuSampleTimer = setInterval(() => this.sampleCpu(), 3000);
+  }
+
+  public setConfigFilePath(filePath: string | undefined): void {
+    this.configFilePath = filePath;
+  }
+
+  /**
+   * Matches a Windows DCS_server.exe / DCS.exe command line against a Saved Games profile name.
+   * Handles both `-w DCS.server1` and `-w "DCS.server1"`, and matches bare `DCS` when no `-w` flag is present.
+   */
+  public static matchProfileInCommandLine(commandLine: string | null | undefined, savedGamesName?: string): boolean {
+    if (!commandLine || !savedGamesName) return false;
+    const target = savedGamesName.trim().toLowerCase();
+    if (!target) return false;
+
+    // Look for -w "Profile Name" or -w ProfileName (case-insensitive)
+    const wMatch = /(?:^|\s)-w\s+(?:"([^"]+)"|([^\s"]+))/i.exec(commandLine);
+    if (wMatch) {
+      const arg = (wMatch[1] ?? wMatch[2] ?? '').trim().toLowerCase();
+      return arg === target;
+    }
+
+    // No -w flag -> DCS uses the default "DCS" Saved Games profile
+    return target === 'dcs';
+  }
+
+  private static scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[]> {
+    if (process.platform !== 'win32') return Promise.resolve([]);
+    const psCmd =
+      "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
+        { timeout: 6000, windowsHide: true },
+        (err, stdout) => {
+          if (err || !stdout || !stdout.trim()) {
+            resolve([]);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(stdout.trim());
+            const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+            resolve(
+              list
+                .filter((p) => p && typeof p.ProcessId === 'number')
+                .map((p) => ({
+                  ProcessId: Number(p.ProcessId),
+                  Name: String(p.Name ?? ''),
+                  CommandLine: typeof p.CommandLine === 'string' ? p.CommandLine : null,
+                }))
+            );
+          } catch {
+            resolve([]);
+          }
+        }
+      );
+    });
+  }
+
+  private static isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      // EPERM means the process exists but belongs to another privilege context
+      return code === 'EPERM';
+    }
+  }
+
+  private persistConfigs(): void {
+    if (!this.configFilePath) return;
+    const configs = this.getConfigs();
+    if (configs.length === 0 || configs.every((c) => c.simulated)) return;
+    try {
+      fs.writeFileSync(this.configFilePath, JSON.stringify(configs, null, 2) + '\n', 'utf8');
+    } catch (err) {
+      console.error(`[ServerManager] Failed persisting ${this.configFilePath}:`, err);
+    }
   }
 
   private sampleCpu(): void {
@@ -80,17 +177,81 @@ export class DcsServerManager {
   }
 
   public loadConfigs(configs: ManagedServerConfig[]): void {
+    const existing = new Map(this.servers);
+    this.servers.clear();
     for (const cfg of configs) {
+      const prev = existing.get(cfg.serverId);
       this.servers.set(cfg.serverId, {
         config: cfg,
-        state: cfg.simulated ? 'running' : 'stopped',
-        desiredRunning: Boolean(cfg.simulated),
-        pid: cfg.simulated ? 14000 + this.servers.size * 111 : null,
-        startedAt: cfg.simulated ? Date.now() - 4_300_000 : null,
-        restarts: 0,
-        proc: null,
+        state: cfg.simulated ? 'running' : (prev?.state ?? 'stopped'),
+        desiredRunning: cfg.simulated ? true : (prev?.desiredRunning ?? false),
+        adopted: cfg.simulated ? false : (prev?.adopted ?? false),
+        pid: cfg.simulated ? 14000 + this.servers.size * 111 : (prev?.pid ?? null),
+        startedAt: cfg.simulated ? Date.now() - 4_300_000 : (prev?.startedAt ?? null),
+        restarts: prev?.restarts ?? 0,
+        proc: prev?.proc ?? null,
       });
     }
+  }
+
+  /**
+   * Scans running Windows DCS_server.exe processes and adopts any that match
+   * our configured `-w <savedGamesName>` profiles, preventing duplicate launches.
+   */
+  public async adoptRunningProcesses(): Promise<number> {
+    const running = await this.processScanner();
+    if (running.length === 0) return 0;
+
+    let adoptedCount = 0;
+    for (const rt of this.servers.values()) {
+      if (rt.config.simulated || !rt.config.savedGamesName) continue;
+      if (rt.pid && DcsServerManager.isPidAlive(rt.pid)) continue;
+
+      const match = running.find((p) =>
+        DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
+      );
+      if (match) {
+        rt.pid = match.ProcessId;
+        rt.proc = null;
+        rt.state = 'running';
+        rt.desiredRunning = true;
+        rt.adopted = true;
+        rt.startedAt = rt.startedAt ?? Date.now();
+        rt.lastError = undefined;
+        adoptedCount++;
+        console.log(
+          `[ServerManager] Adopted already-running ${rt.config.serverName} (${match.Name} PID ${match.ProcessId})`
+        );
+      }
+    }
+    return adoptedCount;
+  }
+
+  /**
+   * Called on Command Center startup: first adopts any already-running DCS servers,
+   * then staggered-launches any remaining servers that have `autoStart: true`.
+   */
+  public async runAutoStart(staggerMs = 15_000): Promise<void> {
+    await this.adoptRunningProcesses();
+
+    const toLaunch = Array.from(this.servers.values()).filter(
+      (rt) => !rt.config.simulated && rt.config.autoStart === true && rt.state === 'stopped'
+    );
+    if (toLaunch.length === 0) return;
+
+    console.log(
+      `[ServerManager] Auto-Start enabled for ${toLaunch.length} server(s) (stagger ${Math.round(staggerMs / 1000)}s)`
+    );
+
+    toLaunch.forEach((rt, idx) => {
+      const delay = idx * staggerMs;
+      const timer = setTimeout(() => {
+        if (rt.config.autoStart && rt.state === 'stopped' && !this.dcsUpdating) {
+          void this.startServer(rt.config.serverId);
+        }
+      }, delay);
+      this.autoStartTimers.push(timer);
+    });
   }
 
   public static readConfigFile(filePath: string): ManagedServerConfig[] {
@@ -113,7 +274,22 @@ export class DcsServerManager {
     if (this.dcsUpdating) return;
     const now = Date.now();
     for (const rt of this.servers.values()) {
-      if (rt.config.simulated || !rt.desiredRunning || !rt.config.autoRestart) continue;
+      if (rt.config.simulated || !rt.desiredRunning) continue;
+
+      // Monitor adopted PIDs (not directly spawned by Node) for unexpected exit
+      if (rt.state === 'running' && rt.pid && !rt.proc && !DcsServerManager.isPidAlive(rt.pid)) {
+        rt.pid = null;
+        rt.adopted = false;
+        rt.state = 'crashed';
+        rt.lastError = 'Adopted DCS process exited unexpectedly';
+        this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
+        if (rt.config.autoRestart === true) {
+          setTimeout(() => void this.restartServer(rt.config.serverId, true), 5000);
+        }
+        continue;
+      }
+
+      if (!rt.config.autoRestart) continue;
 
       // Freeze detection: process running for >3 mins, NOT intentionally paused, telemetry silent >2 mins
       const summary = this.worldState.getSummary(rt.config.serverId);
@@ -145,7 +321,9 @@ export class DcsServerManager {
       pid: r.pid,
       startedAt: r.startedAt,
       restarts: r.restarts,
-      autoRestart: r.config.autoRestart !== false,
+      autoStart: r.config.autoStart === true,
+      autoRestart: r.config.autoRestart === true,
+      adopted: r.adopted || undefined,
       simulated: Boolean(r.config.simulated),
       commandPort: r.config.commandPort,
       lastError: r.lastError,
@@ -166,10 +344,19 @@ export class DcsServerManager {
     };
   }
 
+  public setAutoStart(serverId: string, enabled: boolean): boolean {
+    const rt = this.servers.get(serverId);
+    if (!rt) return false;
+    rt.config.autoStart = enabled;
+    this.persistConfigs();
+    return true;
+  }
+
   public setAutoRestart(serverId: string, enabled: boolean): boolean {
     const rt = this.servers.get(serverId);
     if (!rt) return false;
     rt.config.autoRestart = enabled;
+    this.persistConfigs();
     return true;
   }
 
@@ -186,6 +373,24 @@ export class DcsServerManager {
       rt.pid = 14000 + Math.floor(Math.random() * 5000);
       this.emit(serverId, rt.config.serverName, 'started', 'Simulated server started');
       return { ok: true, detail: `Started ${rt.config.serverName} (simulated)` };
+    }
+
+    // Duplicate-process guard: check if this Saved Games profile is already running
+    if (rt.config.savedGamesName) {
+      const existing = (await this.processScanner()).find((p) =>
+        DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
+      );
+      if (existing) {
+        rt.pid = existing.ProcessId;
+        rt.proc = null;
+        rt.state = 'running';
+        rt.adopted = true;
+        rt.startedAt = rt.startedAt ?? Date.now();
+        return {
+          ok: true,
+          detail: `Adopted already-running ${rt.config.serverName} (PID ${existing.ProcessId}) — skipped duplicate launch`,
+        };
+      }
     }
 
     if (process.platform !== 'win32') {
@@ -207,6 +412,7 @@ export class DcsServerManager {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore' });
     rt.proc = child;
     rt.pid = child.pid ?? null;
+    rt.adopted = false;
     rt.startedAt = Date.now();
     rt.state = 'running';
 
@@ -218,7 +424,7 @@ export class DcsServerManager {
       if (unexpected) {
         rt.lastError = `Process exited unexpectedly (code ${code ?? 'unknown'})`;
         this.emit(serverId, rt.config.serverName, 'crashed', rt.lastError);
-        if (rt.config.autoRestart !== false) {
+        if (rt.config.autoRestart === true) {
           setTimeout(() => void this.restartServer(serverId, true), 5000);
         }
       }
@@ -250,6 +456,7 @@ export class DcsServerManager {
 
     rt.proc = null;
     rt.pid = null;
+    rt.adopted = false;
     rt.startedAt = null;
     rt.state = 'stopped';
     this.emit(serverId, rt.config.serverName, 'stopped', 'Server stopped cleanly');
@@ -332,5 +539,7 @@ export class DcsServerManager {
   public close(): void {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
     if (this.cpuSampleTimer) clearInterval(this.cpuSampleTimer);
+    for (const t of this.autoStartTimers) clearTimeout(t);
+    this.autoStartTimers = [];
   }
 }

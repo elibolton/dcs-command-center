@@ -6,6 +6,7 @@ import { DcsCommandBridge } from '../src/commandBridge.js';
 import { CommandDatabase } from '../src/database.js';
 import { buildServerStatusEmbed, buildZoneBriefEmbed, formatProgressBar } from '../src/discordBot.js';
 import { ModerationEngine } from '../src/moderationEngine.js';
+import { DcsServerManager } from '../src/serverManager.js';
 import { SetupManager } from '../src/setupManager.js';
 import { WorldStateManager } from '../src/worldState.js';
 
@@ -253,6 +254,102 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
       // Verify existing Foothold save & DCSServerBot hook are 100% untouched
       expect(fs.readFileSync(saveFile, 'utf8')).toBe('zoneData = { captured = 14 }\n');
       expect(fs.readFileSync(dcssbHook, 'utf8')).toBe('-- existing DCSServerBot hook\n');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('DcsServerManager matches -w profiles accurately, adopts running PIDs without duplicating, and persists autoStart', async () => {
+    // Command-line matching edge cases
+    expect(
+      DcsServerManager.matchProfileInCommandLine(
+        '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w DCS.server1',
+        'DCS.server1'
+      )
+    ).toBe(true);
+    expect(
+      DcsServerManager.matchProfileInCommandLine(
+        '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w "DCS.server1"',
+        'dcs.server1'
+      )
+    ).toBe(true);
+    expect(
+      DcsServerManager.matchProfileInCommandLine(
+        '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w DCS.server10',
+        'DCS.server1'
+      )
+    ).toBe(false);
+    expect(
+      DcsServerManager.matchProfileInCommandLine(
+        '"C:\\DCS\\bin\\DCS_server.exe" --norender --server',
+        'DCS'
+      )
+    ).toBe(true);
+    expect(
+      DcsServerManager.matchProfileInCommandLine(
+        '"C:\\DCS\\bin\\DCS_server.exe" --norender --server',
+        'DCS.server1'
+      )
+    ).toBe(false);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dcs-sm-test-'));
+    const cfgPath = path.join(tmpRoot, 'servers.json');
+    try {
+      const state = new WorldStateManager();
+      const mgr = new DcsServerManager(state, {
+        configFilePath: cfgPath,
+        processScanner: async () => [
+          {
+            ProcessId: 4242,
+            Name: 'DCS_server.exe',
+            CommandLine: '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w DCS.server1',
+          },
+        ],
+      });
+
+      mgr.loadConfigs([
+        {
+          serverId: 'srv-1',
+          serverName: 'Foothold 1',
+          commandHost: '127.0.0.1',
+          commandPort: 41235,
+          savedGamesName: 'DCS.server1',
+          autoStart: false,
+          autoRestart: false,
+        },
+        {
+          serverId: 'srv-2',
+          serverName: 'Foothold 2',
+          commandHost: '127.0.0.1',
+          commandPort: 41236,
+          savedGamesName: 'DCS.server2',
+          autoStart: false,
+          autoRestart: false,
+        },
+      ]);
+
+      // Adopts already-running srv-1 PID without touching srv-2
+      const adopted = await mgr.adoptRunningProcesses();
+      expect(adopted).toBe(1);
+      const statuses = mgr.listStatuses();
+      expect(statuses[0].state).toBe('running');
+      expect(statuses[0].pid).toBe(4242);
+      expect(statuses[0].adopted).toBe(true);
+      expect(statuses[1].state).toBe('stopped');
+
+      // Calling startServer on srv-1 adopts instead of duplicating
+      const startRes = await mgr.startServer('srv-1');
+      expect(startRes.ok).toBe(true);
+      expect(startRes.detail).toContain('Adopted');
+
+      // Toggling autoStart / autoRestart persists to servers.json
+      expect(mgr.setAutoStart('srv-1', true)).toBe(true);
+      expect(mgr.setAutoRestart('srv-2', true)).toBe(true);
+      const saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      expect(saved[0].autoStart).toBe(true);
+      expect(saved[1].autoRestart).toBe(true);
+
+      mgr.close();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

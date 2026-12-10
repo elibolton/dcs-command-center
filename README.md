@@ -25,7 +25,7 @@ Built to run as a single lightweight **Node.js 24** process using built-in `node
 * Built-in `node:sqlite` (`data/dcs-command.db`) tracks career flight hours, Air-to-Air, SAM/SEAD, Ground, and Ship kills, takeoffs, landings, ejections, deaths, K/D ratio, Foothold ranks, and cross-server killboards.
 
 ### 🖥️ Server Admin Console, Scheduler, Backups & Moderation (`ADMIN`)
-* **Process Watchdog & DCS Auto-Updater:** Start / Stop / Restart / Reload `.miz` on Windows Server 2025 `DCS_server.exe` instances, real **DCS Simulation FPS (`simFps`)** readout, crash/freeze auto-recovery, and one-click or scheduled unattended `DCS_updater.exe --quiet update`.
+* **Process Watchdog, Auto-Start & DCS Auto-Updater:** Start / Stop / Restart / Reload `.miz` on Windows Server 2025 `DCS_server.exe` instances, per-server **Auto-Start on Boot** (staggered 15s launch with automatic adoption of already-running `DCS_server.exe` PIDs so live servers are never duplicated), real **DCS Simulation FPS (`simFps`)** readout, crash/freeze auto-recovery, and one-click or scheduled unattended `DCS_updater.exe --quiet update`.
 * **Scheduler:** Per-server timed restarts with 5m/1m in-game countdowns and **Wait Until Empty** / **Restart When Empty** queueing.
 * **Mission Browser & `.miz` Upload:** Browse, upload (up to 150 MB), and load `.miz` files directly from the browser — no RDP needed.
 * **Automated Foothold Save & DB Backups:** Scheduled `.tar.gz` backups of `Saved Games\*\Missions\Saves\*.lua`, `Foothold_Ranks.lua`, and `dcs-command.db` with 1-click download.
@@ -97,7 +97,7 @@ Designed so existing live Foothold servers and `DCSServerBot` remain **100% undi
 * **Git** (or download the ZIP release from GitHub)
 
 ### 2. Clone & Launch the Visual Guided Setup Wizard
-Open **PowerShell** on your Windows Server 2025 machine:
+Download the release ZIP (or `git clone`), then **double-click `Start-Guided-Setup.bat`** — or open **PowerShell** on your Windows Server 2025 machine:
 
 ```powershell
 git clone https://github.com/elibolton/dcs-command-center.git

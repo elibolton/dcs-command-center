@@ -259,6 +259,7 @@ return {
       savedGamesPath: s.savedGamesPath,
       dcsExePath: s.dcsExePath,
       updaterExePath: s.updaterExePath,
+      autoStart: false,
       autoRestart: Boolean(s.autoRestart),
       restartIntervalHours: Number(s.restartIntervalHours) || 0,
       waitUntilEmpty: s.waitUntilEmpty !== false,
