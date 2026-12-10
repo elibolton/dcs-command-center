@@ -172,7 +172,8 @@ describe('Foothold campaign stats', () => {
   });
 
   it('builds pilots from playerStats joined with ranks, sorted by points', () => {
-    expect(campaign.pilots.map((p) => p.name)).toEqual(['Viper One', 'Hornet Two', 'Old Hand']); // Lurker has nothing
+    // Lurker did nothing; Old Hand only has a rank from another campaign
+    expect(campaign.pilots.map((p) => p.name)).toEqual(['Viper One', 'Hornet Two']);
     const v = campaign.pilots[0];
     expect(v.kills).toMatchObject({ air: 16, helo: 9, sam: 61, ground: 417, infantry: 60, total: 563 });
     expect(v.missions).toEqual({ 'CAS mission': 11, 'Bomb runway': 11 });
@@ -188,7 +189,6 @@ describe('Foothold campaign stats', () => {
       { name: 'CH-47 Chinook', flightHours: 28.8, kills: 77, sorties: 178 },
     ]);
     expect(v.lastSeen).toBe(1794886085000);
-    expect(campaign.pilots[2]).toMatchObject({ name: 'Old Hand', rankName: 'Aviator', points: 0, career: null });
   });
 
   it('keeps the player ID on each pilot for name matching', () => {
@@ -276,12 +276,17 @@ describe('Foothold pilot names', () => {
       () => [{ serverId: 'srv', serverName: 'S', commandHost: '', commandPort: 1, savedGamesPath: root }],
       () => 'PersianGulf',
       0,
-      (ucids) => new Map(ucids.filter((u) => u.startsWith('a')).map((u) => [u, 'Maverick'] as [string, string]))
+      (ucids) =>
+        new Map(
+          ucids
+            .filter((u) => u.startsWith('a') || u.startsWith('c'))
+            .map((u) => [u, u.startsWith('a') ? 'Maverick' : 'Server'] as [string, string])
+        )
     );
 
     const pub = reader.readPublic('srv')!;
     expect(pub.pilots[0]).toMatchObject({ name: 'Maverick', footholdName: 'Viper One' });
-    expect(pub.pilots[1].name).toBe('Hornet Two'); // never seen by the Command Center: Foothold's name
+    expect(pub.pilots[1].name).toBe('Hornet Two'); // its account is the DCS host ("Server"): keep Foothold's name
     expect(pub.pilots[1].footholdName).toBeUndefined();
     expect(JSON.stringify(pub)).not.toMatch(/[a-d]{32}/);
 

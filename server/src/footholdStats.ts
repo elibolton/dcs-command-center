@@ -221,14 +221,16 @@ export function buildCampaign(
       lastSeen: num(rk.lastSeen) > 0 ? num(rk.lastSeen) * 1000 : null,
     });
   }
-  // Pilots who only ever connected (no points, kills or missions) add noise
-  const active = pilots.filter((p) => p.points > 0 || p.kills.total > 0 || p.missionsCompleted > 0 || p.rankCredits > 0);
+  // Only pilots who did something in this campaign. Rank files are shared by every map on the server,
+  // so a rank alone would list pilots from other campaigns with all-zero rows.
+  const active = pilots.filter(
+    (p) => p.points > 0 || p.kills.total > 0 || p.missionsCompleted > 0 || p.pilotRescues > 0 || p.enemyPilotCaptures > 0
+  );
   active.sort((a, b) => b.points - a.points || b.rankCredits - a.rankCredits);
 
   const totals = { pilots: 0, points: 0, kills: emptyKills(), missionsCompleted: 0, pilotRescues: 0, deaths: 0 };
   for (const p of active) {
-    // Pilot rank files are shared by every campaign on the server; count only pilots active in this one
-    if (p.points > 0 || p.kills.total > 0 || p.missionsCompleted > 0) totals.pilots++;
+    totals.pilots++;
     totals.points += p.points;
     totals.missionsCompleted += p.missionsCompleted;
     totals.pilotRescues += p.pilotRescues;
@@ -330,7 +332,9 @@ export class FootholdStatsReader {
   private named(pilots: FootholdPilot[], withIds: boolean): FootholdPilot[] {
     const current = this.resolveNames?.(pilots.map((p) => p.ucid).filter((u): u is string => !!u)) ?? new Map<string, string>();
     return pilots.map(({ ucid, ...p }) => {
-      const now = ucid ? current.get(ucid) : undefined;
+      // The DCS host joins its own server as "Server"; that is not the pilot's name
+      const found = ucid ? current.get(ucid) : undefined;
+      const now = found && found.trim().toLowerCase() !== 'server' ? found : undefined;
       const renamed = now && now !== p.name ? { name: now, footholdName: p.name } : {};
       return { ...p, ...renamed, ...(withIds && ucid ? { ucid } : {}) };
     });
