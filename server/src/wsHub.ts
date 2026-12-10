@@ -18,7 +18,9 @@ export class WsBroadcastHub {
     httpServer: HttpServer,
     private readonly state: WorldStateManager
   ) {
-    this.wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+    // Clients only ever send tiny subscribe/ping frames; cap frames at 16 KB (ws defaults to 100 MB)
+    this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 16 * 1024 });
+    this.wss.on('error', (err) => console.error('[WS] Server error:', err));
     this.setup();
   }
 
@@ -26,6 +28,10 @@ export class WsBroadcastHub {
     this.wss.on('connection', (ws) => {
       const client: ClientMeta = { ws, subscribedServerId: null };
       this.clients.add(client);
+      // Without an 'error' listener, a bad frame (or one over maxPayload) would throw and crash the process
+      ws.on('error', () => {
+        this.clients.delete(client);
+      });
 
       const summaries = this.state.getAllSummaries();
       this.send(ws, { type: 'servers', servers: summaries });

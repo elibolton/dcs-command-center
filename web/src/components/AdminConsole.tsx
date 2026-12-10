@@ -74,6 +74,7 @@ function formatDurationHm(sec: number): string {
 export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap }: AdminConsoleProps) {
   const [tab, setTab] = useState<AdminTab>('servers');
   const [authRequired, setAuthRequired] = useState(false);
+  const [setupCodeRequired, setSetupCodeRequired] = useState(false);
   const [authorized, setAuthorized] = useState(false);
   const [password, setPassword] = useState('');
   const [token, setToken] = useState<string>(() => localStorage.getItem('dcs_admin_token') || '');
@@ -141,6 +142,7 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
     const res = await fetch('/api/admin/auth-status', { headers: authHeaders() });
     const data = await res.json();
     setAuthRequired(Boolean(data.authRequired));
+    setSetupCodeRequired(Boolean(data.setupCodeRequired));
     setAuthorized(Boolean(data.authorized));
   }, [authHeaders]);
 
@@ -460,15 +462,23 @@ export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap 
             <Lock className="h-4 w-4 text-sky-400" />
             Admin Command Login
           </div>
-          <p className="mt-1 text-xs text-slate-400">
-            Enter your configured <code className="text-slate-300">ADMIN_PASSWORD</code> to unlock server controls.
-          </p>
+          {setupCodeRequired ? (
+            <p className="mt-1 text-xs text-slate-400">
+              First run: enter the one-time setup code from{' '}
+              <code className="text-slate-300">data\setup-code.txt</code> on the Command Center host (also printed in its
+              console), then finish Setup and choose an admin password.
+            </p>
+          ) : (
+            <p className="mt-1 text-xs text-slate-400">
+              Enter your configured <code className="text-slate-300">ADMIN_PASSWORD</code> to unlock server controls.
+            </p>
+          )}
           <input
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && void handleLogin()}
-            placeholder="Admin password"
+            placeholder={setupCodeRequired ? 'Setup code' : 'Admin password'}
             className="mt-4 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
           />
           {authError && <div className="mt-2 text-xs text-red-400">{authError}</div>}

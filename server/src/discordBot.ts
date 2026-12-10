@@ -7,7 +7,9 @@ import {
   EmbedBuilder,
   GatewayIntentBits,
   GuildMember,
+  InteractionContextType,
   Message,
+  PermissionFlagsBits,
   REST,
   Routes,
   SlashCommandBuilder,
@@ -181,6 +183,8 @@ export class DcsDiscordBot {
     await this.registerSlashCommands();
 
     const client = new Client({
+      // Never let relayed text ping anyone: a player typing "@everyone" in DCS chat used to ping the whole guild
+      allowedMentions: { parse: [] },
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
@@ -196,14 +200,26 @@ export class DcsDiscordBot {
       void this.updateStatusBoard();
     });
 
+    // Without an 'error' listener, a gateway error event would throw and take down the whole Command Center
+    client.on('error', (err) => console.error('[Discord] Client error:', err));
+
     client.on('interactionCreate', (interaction) => {
       if (interaction.isChatInputCommand()) {
-        void this.handleCommand(interaction);
+        this.handleCommand(interaction).catch(async (err) => {
+          console.error(`[Discord] /${interaction.commandName} failed:`, err);
+          try {
+            const content = '❌ Command failed — see Command Center logs.';
+            if (interaction.deferred || interaction.replied) await interaction.editReply({ content });
+            else await interaction.reply({ content, ephemeral: true });
+          } catch {
+            // interaction expired; nothing more to do
+          }
+        });
       }
     });
 
     client.on('messageCreate', (msg) => {
-      void this.handleDiscordChatMessage(msg);
+      this.handleDiscordChatMessage(msg).catch((err) => console.error('[Discord] Chat relay failed:', err));
     });
 
     this.client = client;
@@ -315,27 +331,41 @@ export class DcsDiscordBot {
         .setDescription('[Admin] Broadcast a message into DCS in-game chat')
         .addStringOption((o) => o.setName('message').setDescription('Message text').setRequired(true))
         .addStringOption((o) => o.setName('server_id').setDescription('Target server ID (optional)')),
-    ].map((c) => c.toJSON());
+    ];
+
+    // Admin commands can only be used inside a guild (never in DMs); isAdmin() enforces the role at runtime.
+    const ADMIN_COMMANDS = new Set(['server', 'kick', 'ban', 'unban', 'watch', 'missions', 'loadmission', 'backup', 'say']);
+    for (const c of commands) {
+      if (ADMIN_COMMANDS.has(c.name)) c.setContexts(InteractionContextType.Guild);
+    }
+    const commandsJson = commands.map((c) => c.toJSON());
 
     const rest = new REST({ version: '10' }).setToken(this.cfg.token);
     try {
       if (this.cfg.guildId) {
         await rest.put(Routes.applicationGuildCommands(this.cfg.clientId, this.cfg.guildId), {
-          body: commands,
+          body: commandsJson,
         });
       } else {
-        await rest.put(Routes.applicationCommands(this.cfg.clientId), { body: commands });
+        await rest.put(Routes.applicationCommands(this.cfg.clientId), { body: commandsJson });
       }
-      console.log(`[Discord] Registered ${commands.length} slash commands.`);
+      console.log(`[Discord] Registered ${commandsJson.length} slash commands.`);
     } catch (err) {
       console.error('[Discord] Slash command registration failed:', err);
     }
   }
 
   private isAdmin(interaction: ChatInputCommandInteraction): boolean {
-    if (!this.cfg.adminRoleId) return true;
-    const member = interaction.member as GuildMember | null;
-    return Boolean(member?.roles?.cache?.has(this.cfg.adminRoleId));
+    // Deny by default: admin commands only inside a guild (and only our guild when one is configured)
+    if (!interaction.inGuild()) return false;
+    if (this.cfg.guildId && interaction.guildId !== this.cfg.guildId) return false;
+    if (this.cfg.adminRoleId) {
+      const member = interaction.member as GuildMember | null;
+      return Boolean(member?.roles?.cache?.has(this.cfg.adminRoleId));
+    }
+    // No DISCORD_ADMIN_ROLE_ID configured: fall back to Discord's own Administrator permission
+    // (previously every guild member was treated as an admin).
+    return Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.Administrator));
   }
 
   private resolveSnapshot(serverIdOpt?: string | null): ServerSnapshot | undefined {

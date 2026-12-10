@@ -11,6 +11,10 @@ export class MissionManager {
 
   public resolveMissionsDir(serverId: string): string {
     const cfg = this.getConfigs().find((c) => c.serverId === serverId);
+    if (!cfg) {
+      // serverId is used to build a path below; never accept ids that are not configured.
+      throw new Error(`Unknown server ${serverId}`);
+    }
     if (cfg?.missionsDir) {
       fs.mkdirSync(cfg.missionsDir, { recursive: true });
       return cfg.missionsDir;
@@ -76,9 +80,28 @@ export class MissionManager {
     if (!safeName.toLowerCase().endsWith('.miz')) {
       throw new Error('Only .miz mission files are supported.');
     }
+    if (safeName.startsWith('.') || safeName.length <= 4) {
+      throw new Error('Invalid mission filename.');
+    }
+    // .miz files are zip archives: reject anything without the PK zip signature
+    if (data.length < 4 || data[0] !== 0x50 || data[1] !== 0x4b) {
+      throw new Error('File is not a valid .miz (zip) archive.');
+    }
     const dir = this.resolveMissionsDir(serverId);
     const fullPath = path.join(dir, safeName);
-    fs.writeFileSync(fullPath, data);
+    if (path.dirname(path.resolve(fullPath)) !== path.resolve(dir)) {
+      throw new Error('Invalid mission filename.');
+    }
+    // Never silently replace an existing mission (it may be the one a live Foothold campaign is running).
+    // 'wx' fails atomically if the file already exists.
+    try {
+      fs.writeFileSync(fullPath, data, { flag: 'wx' });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new Error(`${safeName} already exists — rename the file or delete the old one first.`);
+      }
+      throw err;
+    }
     const stat = fs.statSync(fullPath);
     return {
       name: safeName,

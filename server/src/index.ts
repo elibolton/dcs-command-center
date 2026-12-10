@@ -60,14 +60,100 @@ const MIME_TYPES: Record<string, string> = {
 
 const adminSessions = new Set<string>();
 
+/** Thrown inside the request handler to return a specific HTTP error instead of crashing. */
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+/** decodeURIComponent that returns a 400 instead of throwing a URIError (which used to crash the process). */
+function decodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'Malformed URL parameter');
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+// --- First-run setup code ---
+// When no ADMIN_PASSWORD is configured (and we are not in mock/dev mode), the admin & setup APIs are
+// locked behind a one-time code written to data/setup-code.txt and printed to the console, instead of
+// being wide open to anyone who can reach :8080.
+const SETUP_CODE_PATH = path.resolve(__dirname, '../../data/setup-code.txt');
+let setupCode = '';
+
+function refreshSetupCode(): void {
+  if (adminPassword || ENABLE_MOCK) {
+    setupCode = '';
+    try {
+      fs.rmSync(SETUP_CODE_PATH, { force: true });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  setupCode = crypto.randomBytes(5).toString('hex').toUpperCase();
+  try {
+    fs.mkdirSync(path.dirname(SETUP_CODE_PATH), { recursive: true });
+    fs.writeFileSync(
+      SETUP_CODE_PATH,
+      `${setupCode}\n\nOne-time DCS Command Center setup code. Enter it in the ADMIN tab to unlock Setup.\n` +
+        'It stops working once an ADMIN_PASSWORD is saved.\n',
+      'utf8'
+    );
+  } catch (err) {
+    console.error('[Admin API] Could not write setup code file:', err);
+  }
+  console.log(
+    `[Admin API] No ADMIN_PASSWORD set — admin & setup APIs are locked. One-time setup code: ${setupCode} (also in ${SETUP_CODE_PATH})`
+  );
+}
+
+// Simple per-IP brute-force guard for /api/admin/login
+const loginFailures = new Map<string, { count: number; firstAt: number }>();
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_MAX_FAILURES = 10;
+
+function loginBlocked(ip: string): boolean {
+  const rec = loginFailures.get(ip);
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.delete(ip);
+    return false;
+  }
+  return rec.count >= LOGIN_MAX_FAILURES;
+}
+
+function recordLoginFailure(ip: string): void {
+  const rec = loginFailures.get(ip);
+  if (!rec || Date.now() - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(ip, { count: 1, firstAt: Date.now() });
+  } else {
+    rec.count++;
+  }
+}
+
 function isAdminAuthorized(req: http.IncomingMessage): boolean {
-  if (!adminPassword) return true;
+  // Local mock/dev mode without a password stays open for convenience.
+  if (!adminPassword && ENABLE_MOCK) return true;
   const auth = req.headers.authorization ?? '';
   if (auth.startsWith('Bearer ')) {
     const token = auth.slice(7).trim();
-    if (adminSessions.has(token) || token === adminPassword) return true;
+    if (adminSessions.has(token)) return true;
+    if (adminPassword && safeEqual(token, adminPassword)) return true;
   }
-  if (req.headers['x-admin-password'] === adminPassword) return true;
+  const headerPw = req.headers['x-admin-password'];
+  if (adminPassword && typeof headerPw === 'string' && safeEqual(headerPw, adminPassword)) return true;
   return false;
 }
 
@@ -261,9 +347,29 @@ const banSyncTimer = setInterval(() => {
   commandBridge.broadcastToAll({ action: 'sync_bans', bans });
 }, 30_000);
 
-const httpServer = http.createServer(async (req, res) => {
+const httpServer = http.createServer((req, res) => {
+  handleRequest(req, res).catch((err: unknown) => {
+    const status = err instanceof HttpError ? err.status : 500;
+    if (!(err instanceof HttpError)) {
+      console.error(`[HTTP] Unhandled error on ${req.method} ${req.url}:`, err);
+    }
+    if (!res.headersSent) {
+      sendJson(res, status, { ok: false, error: err instanceof HttpError ? err.message : 'Internal server error' });
+    } else {
+      res.destroy();
+    }
+  });
+});
+
+async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const method = req.method ?? 'GET';
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  // Never build the URL from the client-controlled Host header: a malformed Host used to throw and crash the process.
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost');
+  } catch {
+    throw new HttpError(400, 'Malformed request URL');
+  }
   const p = url.pathname;
 
   // --- Public APIs ---
@@ -334,6 +440,20 @@ const httpServer = http.createServer(async (req, res) => {
     if (p === '/api/setup/apply' && method === 'POST') {
       try {
         const body = (await readJsonBody(req)) as unknown as SetupApplyPayload;
+        if (!ENABLE_MOCK) {
+          const submitted = typeof body.adminPassword === 'string' ? body.adminPassword.trim() : '';
+          if (!submitted) {
+            if (!adminPassword) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'Choose a Web Admin password — the console cannot be left unprotected.',
+              });
+            }
+            // Re-running Setup with the password field blank keeps the current password
+            // instead of writing an empty ADMIN_PASSWORD (which would unlock the console on restart).
+            body.adminPassword = adminPassword;
+          }
+        }
         const result = setupManager.applySetup(body);
         let sessionToken: string | undefined;
         // Hot-reload servers, UDP ingest/command token, and admin password live in production mode
@@ -346,6 +466,7 @@ const httpServer = http.createServer(async (req, res) => {
             adminPassword = body.adminPassword.trim();
             sessionToken = crypto.randomBytes(24).toString('hex');
             adminSessions.add(sessionToken);
+            refreshSetupCode(); // password is now set -> retire the one-time setup code
           }
           if (result.managedConfigs.length > 0) {
             serverManager.loadConfigs(result.managedConfigs);
@@ -369,19 +490,38 @@ const httpServer = http.createServer(async (req, res) => {
   // --- Admin Auth ---
   if (p === '/api/admin/auth-status' && method === 'GET') {
     return sendJson(res, 200, {
-      authRequired: Boolean(adminPassword),
+      authRequired: Boolean(adminPassword) || Boolean(setupCode),
+      setupCodeRequired: !adminPassword && Boolean(setupCode),
       authorized: isAdminAuthorized(req),
     });
   }
 
   if (p === '/api/admin/login' && method === 'POST') {
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    if (loginBlocked(ip)) {
+      return sendJson(res, 429, { ok: false, error: 'Too many failed attempts — try again in 15 minutes.' });
+    }
     const body = await readJsonBody(req);
-    if (!adminPassword || body.password === adminPassword) {
+    const submitted = typeof body.password === 'string' ? body.password.trim() : '';
+    let ok = false;
+    if (adminPassword) {
+      ok = safeEqual(submitted, adminPassword);
+    } else if (setupCode) {
+      ok = safeEqual(submitted.toUpperCase(), setupCode);
+    } else {
+      ok = ENABLE_MOCK; // mock/dev mode with no password
+    }
+    if (ok) {
+      loginFailures.delete(ip);
       const token = crypto.randomBytes(24).toString('hex');
       adminSessions.add(token);
       return sendJson(res, 200, { ok: true, token });
     }
-    return sendJson(res, 401, { ok: false, error: 'Invalid admin password' });
+    recordLoginFailure(ip);
+    return sendJson(res, 401, {
+      ok: false,
+      error: adminPassword ? 'Invalid admin password' : 'Invalid setup code (see data/setup-code.txt)',
+    });
   }
 
   // --- Protected Admin APIs ---
@@ -495,7 +635,7 @@ const httpServer = http.createServer(async (req, res) => {
     // Server lifecycle actions
     const serverActionMatch = /^\/api\/admin\/servers\/([^/]+)\/action$/.exec(p);
     if (serverActionMatch && method === 'POST') {
-      const serverId = decodeURIComponent(serverActionMatch[1]);
+      const serverId = decodeParam(serverActionMatch[1]);
       const body = await readJsonBody(req);
       const action = String(body.action ?? '');
 
@@ -542,7 +682,7 @@ const httpServer = http.createServer(async (req, res) => {
     // Scheduler APIs
     const schedMatch = /^\/api\/admin\/scheduler\/([^/]+)(?:\/([^/]+))?$/.exec(p);
     if (schedMatch && method === 'POST') {
-      const serverId = decodeURIComponent(schedMatch[1]);
+      const serverId = decodeParam(schedMatch[1]);
       const sub = schedMatch[2];
       if (sub === 'queue-empty-restart') {
         return sendJson(res, 200, { ok: true, schedule: scheduler.queueRestartWhenEmpty(serverId) });
@@ -566,8 +706,13 @@ const httpServer = http.createServer(async (req, res) => {
     // Mission Browser & .miz Upload APIs
     const missionMatch = /^\/api\/admin\/missions\/([^/]+)(?:\/([^/]+))?$/.exec(p);
     if (missionMatch) {
-      const serverId = decodeURIComponent(missionMatch[1]);
+      const serverId = decodeParam(missionMatch[1]);
       const sub = missionMatch[2];
+      // Only configured servers: the id is used to build a filesystem path, so an arbitrary
+      // value like "..%2F..%2FWindows" must never reach missionManager.
+      if (!serverManager.getConfigs().some((c) => c.serverId === serverId)) {
+        return sendJson(res, 404, { ok: false, error: `Unknown server ${serverId}` });
+      }
       if (!sub && method === 'GET') {
         return sendJson(res, 200, {
           serverId,
@@ -618,7 +763,7 @@ const httpServer = http.createServer(async (req, res) => {
     }
     const backupDlMatch = /^\/api\/admin\/backups\/([^/]+)$/.exec(p);
     if (backupDlMatch && method === 'GET') {
-      const filename = decodeURIComponent(backupDlMatch[1]);
+      const filename = decodeParam(backupDlMatch[1]);
       const fullPath = backupManager.getBackupPath(filename);
       if (!fullPath) return sendJson(res, 404, { ok: false, error: 'Backup not found' });
       res.writeHead(200, {
@@ -632,7 +777,7 @@ const httpServer = http.createServer(async (req, res) => {
     // Live dcs.log Tailer API
     const logMatch = /^\/api\/admin\/logs\/([^/]+)$/.exec(p);
     if (logMatch && method === 'GET') {
-      const serverId = decodeURIComponent(logMatch[1]);
+      const serverId = decodeParam(logMatch[1]);
       const lines = Math.min(400, Math.max(20, Number(url.searchParams.get('lines') || 180)));
       return sendJson(res, 200, logTailer.getTail(serverId, lines));
     }
@@ -697,7 +842,7 @@ const httpServer = http.createServer(async (req, res) => {
 
     const unbanMatch = /^\/api\/admin\/bans\/([^/]+)$/.exec(p);
     if (unbanMatch && method === 'DELETE') {
-      const ucid = decodeURIComponent(unbanMatch[1]);
+      const ucid = decodeParam(unbanMatch[1]);
       const removed = db.removeBan(ucid);
       commandBridge.broadcastToAll({ action: 'unban_ucid', ucid });
       return sendJson(res, 200, { ok: removed });
@@ -716,7 +861,7 @@ const httpServer = http.createServer(async (req, res) => {
 
     const watchDelMatch = /^\/api\/admin\/watchlist\/([^/]+)$/.exec(p);
     if (watchDelMatch && method === 'DELETE') {
-      const ucid = decodeURIComponent(watchDelMatch[1]);
+      const ucid = decodeParam(watchDelMatch[1]);
       return sendJson(res, 200, { ok: db.removeWatch(ucid) });
     }
 
@@ -740,12 +885,13 @@ const httpServer = http.createServer(async (req, res) => {
     service: 'dcs-command-center',
     message: 'API & WebSocket relay running. Start web dev server on :5173 or run npm run build.',
   });
-});
+}
 
 const wsHub = new WsBroadcastHub(httpServer, state);
 const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 
 async function main() {
+  refreshSetupCode();
   await udpIngest.start();
   serverManager.startWatchdog();
   void serverManager.runAutoStart();
@@ -763,6 +909,11 @@ async function main() {
     if (adminPassword) console.log('[Admin API] Password protection enabled.');
   });
 }
+
+// Last-resort guard: log stray promise rejections instead of letting Node 24 terminate the whole Command Center.
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process] Unhandled promise rejection:', reason);
+});
 
 process.on('SIGINT', async () => {
   clearInterval(banSyncTimer);

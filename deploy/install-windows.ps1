@@ -76,9 +76,15 @@ if (-not (Get-NetFirewallRule -DisplayName "DCS Command Center Web UI" -ErrorAct
     New-NetFirewallRule -DisplayName "DCS Command Center Web UI" -Direction Inbound -Protocol TCP -LocalPort $WebPort -Action Allow | Out-Null
     Write-Host "  Opened TCP $WebPort (Web UI / WebSocket)" -ForegroundColor Green
 }
+# The DCS hook sends telemetry to 127.0.0.1, and loopback traffic is never filtered by Windows Firewall,
+# so this port does NOT need to be reachable from the internet. Limit it to the local subnet only
+# (for setups where DCS runs on another LAN machine). Existing installs are tightened in place.
 if (-not (Get-NetFirewallRule -DisplayName "DCS Command Center UDP Ingest" -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -DisplayName "DCS Command Center UDP Ingest" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow | Out-Null
-    Write-Host "  Opened UDP $UdpPort (DCS Telemetry Ingest)" -ForegroundColor Green
+    New-NetFirewallRule -DisplayName "DCS Command Center UDP Ingest" -Direction Inbound -Protocol UDP -LocalPort $UdpPort -RemoteAddress LocalSubnet -Action Allow | Out-Null
+    Write-Host "  Opened UDP $UdpPort (DCS Telemetry Ingest, local subnet only)" -ForegroundColor Green
+} else {
+    Set-NetFirewallRule -DisplayName "DCS Command Center UDP Ingest" -RemoteAddress LocalSubnet
+    Write-Host "  Restricted existing UDP $UdpPort rule to local subnet only" -ForegroundColor Green
 }
 
 # 6. Register Auto-Starting Windows Task (survives reboots, restarts on failure)

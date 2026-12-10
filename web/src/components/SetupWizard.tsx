@@ -118,7 +118,9 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
     try {
       const res = await fetch('/api/setup/discover', { headers: authHeaders() });
       if (res.status === 401) {
-        setError('Admin password is already configured. Unlock the ADMIN tab first to re-run Setup.');
+        setError(
+          'Setup is locked. Unlock the ADMIN tab first — with your admin password, or on first run with the one-time code in data\\setup-code.txt on the Command Center host.'
+        );
         setLoading(false);
         return;
       }

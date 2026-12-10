@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import { UdpBasePacket } from './types.js';
 import { WorldStateManager } from './worldState.js';
@@ -8,11 +9,20 @@ export interface UdpIngestOptions {
   token?: string;
 }
 
+function tokenMatches(received: unknown, expected: string): boolean {
+  if (typeof received !== 'string') return false;
+  const a = Buffer.from(received, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 export class UdpIngestServer {
   private socket: dgram.Socket;
   private packetCount = 0;
   private droppedAuth = 0;
   private droppedMalformed = 0;
+  private droppedErrors = 0;
+  private lastErrorLogAt = 0;
 
   constructor(
     private readonly state: WorldStateManager,
@@ -47,19 +57,36 @@ export class UdpIngestServer {
   public handleRawMessage(buf: Buffer): boolean {
     let parsed: UdpBasePacket;
     try {
-      parsed = JSON.parse(buf.toString('utf8')) as UdpBasePacket;
+      const raw: unknown = JSON.parse(buf.toString('utf8'));
+      // `null`, numbers, strings and arrays are valid JSON but not packets (a bare `null` used to crash the process)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        this.droppedMalformed++;
+        return false;
+      }
+      parsed = raw as UdpBasePacket;
     } catch {
       this.droppedMalformed++;
       return false;
     }
 
-    if (this.options.token && parsed.token !== this.options.token) {
+    if (this.options.token && !tokenMatches(parsed.token, this.options.token)) {
       this.droppedAuth++;
       return false;
     }
 
     this.packetCount++;
-    this.state.ingestPacket(parsed, false);
+    try {
+      this.state.ingestPacket(parsed, false);
+    } catch (err) {
+      // A bad packet or a failing hook (SQLite, Discord) must never take down the Command Center
+      this.droppedErrors++;
+      const now = Date.now();
+      if (now - this.lastErrorLogAt > 10_000) {
+        this.lastErrorLogAt = now;
+        console.error('[UDP Ingest] Error processing packet:', err);
+      }
+      return false;
+    }
     return true;
   }
 
@@ -68,6 +95,7 @@ export class UdpIngestServer {
       packetCount: this.packetCount,
       droppedAuth: this.droppedAuth,
       droppedMalformed: this.droppedMalformed,
+      droppedErrors: this.droppedErrors,
     };
   }
 
