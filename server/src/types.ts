@@ -277,6 +277,8 @@ export interface ManagedServerConfig {
   discordStatusChannelId?: string;
   discordChatChannelId?: string;
   simulated?: boolean;
+  /** Public-map fog of war; unset = hide red on Foothold missions only */
+  fogOfWar?: 'auto' | 'off' | 'hide_red' | 'hide_blue';
 }
 
 export interface DcsServerSettingsSummary {
@@ -323,6 +325,8 @@ export interface ManagedServerStatus {
   restarts: number;
   autoStart: boolean;
   autoRestart: boolean;
+  /** Public-map fog of war setting ('auto' = hide red on Foothold missions only) */
+  fogOfWar: 'auto' | 'off' | 'hide_red' | 'hide_blue';
   adopted?: boolean;
   simulated: boolean;
   commandPort: number;
@@ -441,6 +445,8 @@ export interface ServerSummary {
   simulated?: boolean;
   isFoothold?: boolean;
   footholdProgress?: { blue: number; red: number; neutral: number; total: number; blueCredits: number };
+  /** Fog of war on the public map; admins always get the full picture */
+  fogOfWar?: 'off' | 'hide_red' | 'hide_blue';
 }
 
 export interface ServerSnapshot {
@@ -533,10 +539,13 @@ export interface UdpBasePacket {
 // WebSocket messages
 export type WsClientMessage =
   | { type: 'subscribe'; serverId: string }
-  | { type: 'ping' };
+  | { type: 'ping' }
+  /** Admin token: unlocks the unfiltered feed when fog of war is on */
+  | { type: 'auth'; token: string };
 
 export type WsServerMessage =
   | { type: 'servers'; servers: ServerSummary[] }
   | { type: 'snapshot'; data: ServerSnapshot }
   | { type: 'delta'; data: ServerDelta }
-  | { type: 'pong'; ts: number };
+  | { type: 'pong'; ts: number }
+  | { type: 'auth'; admin: boolean };

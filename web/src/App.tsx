@@ -16,6 +16,7 @@ import { TopBar } from "./components/TopBar";
 import { UnitInspector } from "./components/UnitInspector";
 import { ZoneStrikeBrief } from "./components/ZoneStrikeBrief";
 import { useTelemetry } from "./hooks/useTelemetry";
+import { FogNotice } from "./components/FogNotice";
 import {
   AppView,
   BasemapMode,
@@ -465,6 +466,7 @@ export function App() {
           />
 
           <CoordBar
+            notice={<FogNotice mode={telemetry.summary?.fogOfWar} isAdmin={telemetry.isAdmin} />}
             cursor={cursor}
             blueBullseye={telemetry.blueBullseye}
             ruler={ruler}

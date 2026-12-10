@@ -26,6 +26,7 @@ import {
   WeaponState,
   WeatherInfo,
 } from './types.js';
+import type { FogInputs } from './fogOfWar.js';
 
 interface BatchBuffer {
   batchId: number;
@@ -1006,6 +1007,17 @@ export class WorldStateManager {
       events: s.events,
       trails,
       foothold: this.buildFootholdState(s),
+    };
+  }
+
+  /** Current units, weapons and JTACs of one server, for the fog-of-war filter. */
+  public getFogInputs(serverId: string): FogInputs | undefined {
+    const s = this.servers.get(serverId);
+    if (!s) return undefined;
+    return {
+      units: Array.from(s.units.values()),
+      weapons: Array.from(s.weapons.values()),
+      jtacs: s.foothold?.active ? s.foothold.jtacs : [],
     };
   }
 

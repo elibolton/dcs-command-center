@@ -526,6 +526,7 @@ export class DcsServerManager {
       restarts: r.restarts,
       autoStart: r.config.autoStart === true,
       autoRestart: r.config.autoRestart === true,
+      fogOfWar: r.config.fogOfWar ?? 'auto',
       adopted: r.adopted || undefined,
       simulated: Boolean(r.config.simulated),
       commandPort: r.config.commandPort,
@@ -563,7 +564,16 @@ export class DcsServerManager {
     return true;
   }
 
-  /** Serializes start/stop/restart per server so overlapping requests can never interleave. */
+  public setFogOfWar(serverId: string, value: 'auto' | 'off' | 'hide_red' | 'hide_blue'): boolean {
+    const rt = this.servers.get(serverId);
+    if (!rt) return false;
+    if (value === 'auto') delete rt.config.fogOfWar;
+    else rt.config.fogOfWar = value;
+    this.persistConfigs();
+    return true;
+  }
+
+    /** Serializes start/stop/restart per server so overlapping requests can never interleave. */
   private async withLock(rt: ManagedRuntime, fn: () => Promise<ActionResult>): Promise<ActionResult> {
     if (rt.busy) {
       return { ok: false, detail: `${rt.config.serverName} is busy with another start/stop — try again shortly.` };

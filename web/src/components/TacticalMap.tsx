@@ -686,6 +686,9 @@ export function TacticalMap(props: TacticalMapProps) {
           ],
           'text-halo-color': 'rgba(7, 11, 18, 0.92)',
           'text-halo-width': 1.5,
+          // Fog of war: last-known positions are drawn faded
+          'icon-opacity': ['case', ['get', 'stale'], 0.45, 1],
+          'text-opacity': ['case', ['get', 'stale'], 0.6, 1],
         },
       });
 
@@ -1161,7 +1164,8 @@ export function TacticalMap(props: TacticalMapProps) {
         if (u.cat === 'ground' && !filters.ground) continue;
         if (u.cat === 'ship' && !filters.ship) continue;
 
-        const isMoving = u.cat === 'plane' || u.cat === 'heli' || u.spd > 2;
+        // Stale (fog of war) units sit at their last-known position: never dead-reckon them forward
+        const isMoving = !u.fogStale && (u.cat === 'plane' || u.cat === 'heli' || u.spd > 2);
         if (isMoving) hasMovingTargets = true;
 
         const dt = Math.max(0, (now - u.updatedAt) / 1000);
@@ -1186,6 +1190,10 @@ export function TacticalMap(props: TacticalMapProps) {
           } else {
             label = callsign;
           }
+          if (u.fogStale && u.fogLastSeen) {
+            const mins = Math.max(1, Math.round((now - u.fogLastSeen) / 60000));
+            label = `${label}\nlast seen ${mins} min ago`;
+          }
         }
 
         const isDirectional = u.cat === 'plane' || u.cat === 'heli' || u.cat === 'ship';
@@ -1200,6 +1208,7 @@ export function TacticalMap(props: TacticalMapProps) {
             rotate: isDirectional ? u.hdg : 0,
             label,
             minor: !isAir && u.cat !== 'ship' && !u.player,
+            stale: Boolean(u.fogStale),
           },
         });
 

@@ -1,4 +1,5 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { notifyAdminAuthChanged } from '../hooks/useTelemetry';
 import {
   Activity,
   Archive,
@@ -190,6 +191,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   const handleLogout = async () => {
     await fetch('/api/admin/logout', { method: 'POST', headers: authHeaders() }).catch(() => undefined);
     localStorage.removeItem('dcs_admin_token');
+    notifyAdminAuthChanged();
     setToken('');
     setAuthorized(false);
   };
@@ -250,6 +252,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     const data = await res.json();
     if (res.ok && data.token) {
       localStorage.setItem('dcs_admin_token', data.token);
+      notifyAdminAuthChanged();
       setToken(data.token);
       setAuthorized(true);
       setPassword('');
@@ -1003,6 +1006,22 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                             className="accent-sky-400"
                           />
                           Crash / Freeze Auto-Recovery (Restarts: {s.restarts})
+                        </label>
+                        <label
+                          className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-300"
+                          title="Public map fog of war: which side's units are hidden until the other side detects them. Signed-in admins always see everything."
+                        >
+                          <span>Fog of war</span>
+                          <select
+                            value={s.fogOfWar ?? 'auto'}
+                            onChange={(e) => void runServerAction(s.serverId, 'set_fog', { value: e.target.value })}
+                            className="rounded-md bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-200 ring-1 ring-slate-700"
+                          >
+                            <option value="auto">Auto (hide red on Foothold)</option>
+                            <option value="hide_red">Hide red</option>
+                            <option value="hide_blue">Hide blue</option>
+                            <option value="off">Off (show everything)</option>
+                          </select>
                         </label>
                       </div>
 

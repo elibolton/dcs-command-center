@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { LatLon } from '../types';
 import {
   formatBearing,
@@ -13,9 +14,11 @@ interface CoordBarProps {
   blueBullseye?: LatLon;
   ruler: RulerState;
   onClearRuler: () => void;
+  /** Shown above the readouts (e.g. the fog-of-war notice) */
+  notice?: ReactNode;
 }
 
-export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler }: CoordBarProps) {
+export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: CoordBarProps) {
   const rulerEnd = ruler.end ?? ruler.liveCursor;
   const rulerDistNm =
     ruler.active && ruler.start && rulerEnd
@@ -28,6 +31,7 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler }: CoordBar
 
   return (
     <div className="pointer-events-none absolute bottom-2 left-1/2 z-20 -translate-x-1/2 flex flex-col items-center gap-1.5">
+      {notice}
       {/* BRAA Ruler Readout Pill */}
       {ruler.active && (
         <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-amber-400/60 bg-slate-950/92 px-3.5 py-1 font-mono text-xs text-amber-200 shadow-xl backdrop-blur-md">

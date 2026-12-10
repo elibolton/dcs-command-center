@@ -33,6 +33,7 @@ import { FootholdStatsReader } from './footholdStats.js';
 import { UdpIngestServer } from './udpIngest.js';
 import { WorldStateManager } from './worldState.js';
 import { WsBroadcastHub } from './wsHub.js';
+import { isFogSetting } from './fogOfWar.js';
 
 const HTTP_PORT = Number(process.env.PORT ?? 8080);
 const UDP_PORT = Number(process.env.UDP_PORT ?? 41234);
@@ -774,6 +775,13 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           detail: `Crash Auto-Recovery set to ${Boolean(body.value) ? 'ON' : 'OFF'} (saved to servers.json)`,
         });
       }
+      if (action === 'set_fog') {
+        const value = body.value;
+        if (!isFogSetting(value)) throw new HttpError(400, 'value must be auto, off, hide_red or hide_blue');
+        const ok = serverManager.setFogOfWar(serverId, value);
+        const label = { auto: 'Auto (Foothold only)', off: 'Off', hide_red: 'Hide red', hide_blue: 'Hide blue' }[value];
+        return sendJson(res, 200, { ok, detail: `Fog of war set to ${label} (saved to servers.json)` });
+      }
       if (action === 'restart_mission') {
         return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' }));
       }
@@ -1024,7 +1032,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   });
 }
 
-const wsHub = new WsBroadcastHub(httpServer, state);
+const wsHub = new WsBroadcastHub(httpServer, state, {
+  isAdminToken: (token) => {
+    if (!adminPassword && ENABLE_MOCK) return true;
+    if (!token) return false;
+    return db.isAdminSessionValid(hashToken(token)) || (Boolean(adminPassword) && safeEqual(token, adminPassword));
+  },
+  fogSetting: (serverId) => serverManager.getConfigs().find((c) => c.serverId === serverId)?.fogOfWar,
+});
 const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 
 async function main() {

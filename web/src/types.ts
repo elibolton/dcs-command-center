@@ -1,6 +1,9 @@
 export type Coalition = 'blue' | 'red' | 'neutral';
 export type UnitCategory = 'plane' | 'heli' | 'ground' | 'ship';
 export type AirbaseCategory = 'airdrome' | 'helipad' | 'ship';
+export type FogMode = 'off' | 'hide_red' | 'hide_blue';
+export type FogSetting = FogMode | 'auto';
+
 export type BasemapMode = 'dark' | 'f10' | 'topo' | 'satellite';
 
 export interface LatLon {
@@ -44,6 +47,9 @@ export interface UnitState {
   life: number;
   radar: boolean;
   updatedAt: number;
+  /** Fog of war: contact lost, this is the last-known position */
+  fogStale?: boolean;
+  fogLastSeen?: number;
 }
 
 export interface WeaponState {
@@ -299,6 +305,7 @@ export interface ManagedServerStatus {
   restarts: number;
   autoStart: boolean;
   autoRestart: boolean;
+  fogOfWar?: FogSetting;
   adopted?: boolean;
   simulated: boolean;
   commandPort: number;
@@ -418,6 +425,8 @@ export interface ServerSummary {
   simulated?: boolean;
   isFoothold?: boolean;
   footholdProgress?: { blue: number; red: number; neutral: number; total: number; blueCredits: number };
+  /** Fog of war on the public map (counts above are what this viewer can see) */
+  fogOfWar?: FogMode;
 }
 
 export interface ServerSnapshot {
@@ -457,7 +466,8 @@ export type WsServerMessage =
   | { type: 'servers'; servers: ServerSummary[] }
   | { type: 'snapshot'; data: ServerSnapshot }
   | { type: 'delta'; data: ServerDelta }
-  | { type: 'pong'; ts: number };
+  | { type: 'pong'; ts: number }
+  | { type: 'auth'; admin: boolean };
 
 export interface LayerFilters {
   blue: boolean;

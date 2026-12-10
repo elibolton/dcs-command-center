@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ServerSummary } from '../types';
+import { notifyAdminAuthChanged } from '../hooks/useTelemetry';
 
 interface DiscoveredServer {
   folderName: string;
@@ -232,6 +233,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
       if (res.ok && data.ok) {
         if (data.sessionToken) {
           localStorage.setItem('dcs_admin_token', data.sessionToken);
+          notifyAdminAuthChanged();
         }
         setApplyResult(data);
       } else {

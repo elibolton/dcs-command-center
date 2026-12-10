@@ -31,7 +31,16 @@ export interface TelemetryWorld {
   trails: Map<string, Array<[number, number]>>;
   foothold?: FootholdState;
   revision: number;
+  /** Signed in as admin: this viewer gets the full picture even with fog of war on */
+  isAdmin: boolean;
   subscribe: (serverId: string) => void;
+}
+
+/** Fired after admin login/logout so the live feed re-authenticates without a reconnect. */
+export const ADMIN_AUTH_EVENT = 'dcs-admin-auth';
+
+export function notifyAdminAuthChanged(): void {
+  window.dispatchEvent(new Event(ADMIN_AUTH_EVENT));
 }
 
 const MAX_TRAIL_POINTS = 75;
@@ -52,6 +61,7 @@ export function useTelemetry(): TelemetryWorld {
   const [events, setEvents] = useState<MissionEvent[]>([]);
   const [foothold, setFoothold] = useState<FootholdState | undefined>();
   const [revision, setRevision] = useState(0);
+  const [isAdmin, setIsAdmin] = useState(false);
 
   const unitsRef = useRef<Map<string, UnitState>>(new Map());
   const trailsRef = useRef<Map<string, Array<[number, number]>>>(new Map());
@@ -118,6 +128,8 @@ export function useTelemetry(): TelemetryWorld {
 
       ws.onopen = () => {
         setConnected(true);
+        const token = localStorage.getItem('dcs_admin_token');
+        if (token) ws.send(JSON.stringify({ type: 'auth', token }));
         if (activeServerRef.current) {
           ws.send(JSON.stringify({ type: 'subscribe', serverId: activeServerRef.current }));
         }
@@ -126,7 +138,9 @@ export function useTelemetry(): TelemetryWorld {
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data) as WsServerMessage;
-          if (msg.type === 'servers') {
+          if (msg.type === 'auth') {
+            setIsAdmin(msg.admin);
+          } else if (msg.type === 'servers') {
             setServers(msg.servers);
           } else if (msg.type === 'snapshot') {
             applySnapshot(msg.data);
@@ -191,7 +205,21 @@ export function useTelemetry(): TelemetryWorld {
     };
 
     connect();
+    // Login/logout in this tab (or another tab: 'storage') switches between the public and full feed
+    const reauth = () => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'auth', token: localStorage.getItem('dcs_admin_token') ?? '' }));
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'dcs_admin_token') reauth();
+    };
+    window.addEventListener(ADMIN_AUTH_EVENT, reauth);
+    window.addEventListener('storage', onStorage);
     return () => {
+      window.removeEventListener(ADMIN_AUTH_EVENT, reauth);
+      window.removeEventListener('storage', onStorage);
       closed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
@@ -215,6 +243,7 @@ export function useTelemetry(): TelemetryWorld {
     trails: trailsRef.current,
     foothold,
     revision,
+    isAdmin,
     subscribe,
   };
 }
