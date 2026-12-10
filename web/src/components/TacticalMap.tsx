@@ -17,6 +17,7 @@ import {
   msToKnots,
 } from '../lib/geo';
 import { registerTacticalIcons } from '../lib/icons';
+import { buildMgrsGrid } from '../lib/mgrsGrid';
 import { isSupportAircraft, matchSamSpec } from '../lib/samRanges';
 import { getTheaterPreset } from '../lib/theaters';
 
@@ -87,6 +88,35 @@ const INITIAL_STYLE: maplibregl.StyleSpecification = {
       maxzoom: 16,
       attribution: '&copy; OpenStreetMap &copy; OpenTopoMap',
     },
+    // "F10" mode: light cartographic terrain like the DCS F10 map, plus roads and place names
+    'basemap-f10-terrain': {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      // Esri only has real tiles to z9 (it serves "Map data not yet available" beyond): stretch z9 instead
+      maxzoom: 9,
+      attribution: '&copy; Esri, USGS, NOAA',
+    },
+    'basemap-f10-hillshade': {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      maxzoom: 16,
+      attribution: '&copy; Esri, USGS, NOAA',
+    },
+    'basemap-f10-roads': {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      maxzoom: 16,
+      attribution: '&copy; Esri, HERE, Garmin, OpenStreetMap',
+    },
+    'basemap-f10-places': {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Reference_Overlay/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      maxzoom: 9, // same z9 limit as the terrain
+    },
     'basemap-satellite': {
       type: 'raster',
       tiles: [
@@ -98,6 +128,13 @@ const INITIAL_STYLE: maplibregl.StyleSpecification = {
     },
   },
   layers: [
+    {
+      // Warm paper tone under the F10 terrain (shows through its partial opacity)
+      id: 'layer-f10-paper',
+      type: 'background',
+      layout: { visibility: 'none' },
+      paint: { 'background-color': '#d9c7a1' },
+    },
     {
       id: 'layer-dark-base',
       type: 'raster',
@@ -111,6 +148,39 @@ const INITIAL_STYLE: maplibregl.StyleSpecification = {
       source: 'basemap-dark-ref',
       layout: { visibility: 'visible' },
       paint: { 'raster-opacity': 0.65 },
+    },
+    {
+      id: 'layer-f10-terrain',
+      type: 'raster',
+      source: 'basemap-f10-terrain',
+      layout: { visibility: 'none' },
+      // Warm, slightly flattened relief: closer to the F10 map's tan land than Esri's greens
+      paint: { 'raster-saturation': -0.3, 'raster-contrast': 0.08, 'raster-opacity': 0.8 },
+    },
+    {
+      // Close-up relief once the stretched z9 terrain gets soft
+      id: 'layer-f10-hillshade',
+      type: 'raster',
+      source: 'basemap-f10-hillshade',
+      minzoom: 8.5,
+      layout: { visibility: 'none' },
+      paint: { 'raster-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0, 10.5, 0.35] },
+    },
+    {
+      id: 'layer-f10-roads',
+      type: 'raster',
+      source: 'basemap-f10-roads',
+      layout: { visibility: 'none' },
+      paint: { 'raster-opacity': 0.75 },
+    },
+    {
+      id: 'layer-f10-places',
+      type: 'raster',
+      source: 'basemap-f10-places',
+      maxzoom: 11,
+      layout: { visibility: 'none' },
+      // Fades out before the stretched z9 labels get blurry
+      paint: { 'raster-opacity': ['interpolate', ['linear'], ['zoom'], 9.5, 0.9, 10.8, 0] },
     },
     {
       id: 'layer-topo',
@@ -137,6 +207,58 @@ function iconForUnit(u: UnitState): string {
   if (u.cat === 'ship') return `ship-${u.coalition}`;
   if (matchSamSpec(u.type)) return `sam-${u.coalition}`;
   return `ground-${u.coalition}`;
+}
+
+const BASEMAP_LAYERS: Record<BasemapMode, string[]> = {
+  dark: ['layer-dark-base', 'layer-dark-ref'],
+  f10: ['layer-f10-paper', 'layer-f10-terrain', 'layer-f10-hillshade', 'layer-f10-roads', 'layer-f10-places'],
+  topo: ['layer-topo'],
+  satellite: ['layer-satellite'],
+};
+
+/** Text layers whose colours flip between the dark map (light text) and the light F10 map (dark text). */
+const LABEL_LAYERS = [
+  'units-symbol',
+  'airbases-symbol',
+  'bullseye-symbol',
+  'marks-symbol',
+  'foothold-zones-label',
+  'foothold-jtac-symbol',
+  'foothold-csar-symbol',
+  'foothold-crates-symbol',
+  'weapons-symbol',
+];
+
+const LIGHT_TEXT: Record<string, maplibregl.ExpressionSpecification | string> = {
+  coalition: ['match', ['get', 'coalition'], 'blue', '#1e3a8a', 'red', '#991b1b', '#1f2937'],
+  side: ['match', ['get', 'side'], 'blue', '#1e3a8a', 'red', '#991b1b', '#78350f'],
+  plain: '#1f2937',
+};
+
+const originalTextPaint = new Map<string, { color: unknown; halo: unknown }>();
+
+function applyBasemap(map: maplibregl.Map, mode: BasemapMode): void {
+  for (const [m, layers] of Object.entries(BASEMAP_LAYERS)) {
+    for (const id of layers) {
+      if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', m === mode ? 'visible' : 'none');
+    }
+  }
+  const light = mode === 'f10';
+  for (const id of LABEL_LAYERS) {
+    if (!map.getLayer(id)) continue;
+    if (!originalTextPaint.has(id)) {
+      originalTextPaint.set(id, { color: map.getPaintProperty(id, 'text-color'), halo: map.getPaintProperty(id, 'text-halo-color') });
+    }
+    const orig = originalTextPaint.get(id)!;
+    const color = id === 'foothold-zones-label' ? LIGHT_TEXT.side : /units|airbases|bullseye/.test(id) ? LIGHT_TEXT.coalition : LIGHT_TEXT.plain;
+    map.setPaintProperty(id, 'text-color', (light ? color : orig.color) as never);
+    map.setPaintProperty(id, 'text-halo-color', (light ? 'rgba(255, 255, 255, 0.92)' : orig.halo) as never);
+  }
+  if (map.getLayer('mgrs-grid-line')) {
+    map.setPaintProperty('mgrs-grid-line', 'line-color', light ? 'rgba(15, 23, 42, 0.55)' : 'rgba(148, 163, 184, 0.45)');
+    map.setPaintProperty('mgrs-grid-label', 'text-color', light ? '#0f172a' : '#cbd5e1');
+    map.setPaintProperty('mgrs-grid-label', 'text-halo-color', light ? 'rgba(255, 255, 255, 0.85)' : 'rgba(7, 11, 18, 0.85)');
+  }
 }
 
 function isSoftwareWebGL(map: maplibregl.Map): boolean {
@@ -186,6 +308,7 @@ export function TacticalMap(props: TacticalMapProps) {
 
       // Sources
       const sourceIds = [
+        'mgrs-grid',
         'foothold-connections',
         'foothold-zones',
         'foothold-zone-labels',
@@ -205,6 +328,38 @@ export function TacticalMap(props: TacticalMapProps) {
       for (const id of sourceIds) {
         map.addSource(id, { type: 'geojson', data: EMPTY_FC });
       }
+
+      // MGRS grid (under all tactical layers)
+      map.addLayer({
+        id: 'mgrs-grid-line',
+        type: 'line',
+        source: 'mgrs-grid',
+        filter: ['==', ['geometry-type'], 'LineString'],
+        paint: {
+          'line-color': 'rgba(148, 163, 184, 0.45)',
+          'line-width': ['case', ['get', 'major'], 1.2, 0.6],
+          'line-opacity': ['case', ['get', 'major'], 1, 0.7],
+        },
+      });
+      map.addLayer({
+        id: 'mgrs-grid-label',
+        type: 'symbol',
+        source: 'mgrs-grid',
+        filter: ['==', ['geometry-type'], 'Point'],
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-font': ['Open Sans Semibold'],
+          'text-size': 12,
+          'text-letter-spacing': 0.08,
+          'text-allow-overlap': false,
+        },
+        paint: {
+          'text-color': '#cbd5e1',
+          'text-halo-color': 'rgba(7, 11, 18, 0.85)',
+          'text-halo-width': 1.4,
+          'text-opacity': 0.8,
+        },
+      });
 
       // 0. Foothold Supply Connections & Capturable Zones
       map.addLayer({
@@ -669,11 +824,29 @@ export function TacticalMap(props: TacticalMapProps) {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !loadedRef.current) return;
-    map.setLayoutProperty('layer-dark-base', 'visibility', props.basemap === 'dark' ? 'visible' : 'none');
-    map.setLayoutProperty('layer-dark-ref', 'visibility', props.basemap === 'dark' ? 'visible' : 'none');
-    map.setLayoutProperty('layer-topo', 'visibility', props.basemap === 'topo' ? 'visible' : 'none');
-    map.setLayoutProperty('layer-satellite', 'visibility', props.basemap === 'satellite' ? 'visible' : 'none');
-  }, [props.basemap]);
+    applyBasemap(map, props.basemap);
+  }, [props.basemap, mapReady]);
+
+  // MGRS grid: rebuilt for the visible area whenever the view settles
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const update = () => {
+      const src = map.getSource('mgrs-grid') as maplibregl.GeoJSONSource | undefined;
+      if (!src) return;
+      if (!latestPropsRef.current.filters.grid) {
+        src.setData(EMPTY_FC);
+        return;
+      }
+      const b = map.getBounds();
+      src.setData(buildMgrsGrid({ west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() }, map.getZoom()));
+    };
+    update();
+    map.on('moveend', update);
+    return () => {
+      map.off('moveend', update);
+    };
+  }, [mapReady, props.filters.grid]);
 
   // Auto-pan to theater when switching DCS server (wait until summary theatre matches serverId)
   useEffect(() => {

@@ -57,7 +57,7 @@ export function LayerPanel({
         key={key}
         onClick={() => onToggleFilter(key)}
         aria-pressed={on}
-        className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+        className={`flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs transition-colors ${
           on ? 'bg-slate-800/80 text-slate-100' : 'text-slate-500 hover:bg-slate-900 hover:text-slate-300'
         }`}
       >
@@ -93,16 +93,18 @@ export function LayerPanel({
       </div>
 
       {/* Basemap: segmented control */}
-      <div className="mb-3 grid grid-cols-3 rounded-lg bg-slate-900 p-0.5">
+      <div className="mb-3 grid grid-cols-4 rounded-lg bg-slate-900 p-0.5">
         {(
           [
-            ['dark', 'Map'],
-            ['topo', 'Terrain'],
-            ['satellite', 'Satellite'],
+            ['dark', 'Dark', 'Dark tactical map'],
+            ['f10', 'F10', 'Light map in the style of the DCS F10 map, with MGRS grid'],
+            ['topo', 'Topo', 'Topographic map'],
+            ['satellite', 'Sat', 'Satellite imagery'],
           ] as const
-        ).map(([mode, label]) => (
+        ).map(([mode, label, title]) => (
           <button
             key={mode}
+            title={title}
             onClick={() => onChangeBasemap(mode)}
             className={`rounded-md py-1 text-[11px] font-medium transition-colors ${
               basemap === mode ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
@@ -143,6 +145,7 @@ export function LayerPanel({
           {toggleBtn('airbases', 'Airbases', 'bg-slate-300')}
           {toggleBtn('bullseye', 'Bullseye', 'bg-slate-300')}
           {toggleBtn('marks', 'F10 marks', 'bg-amber-300')}
+          {toggleBtn('grid', 'MGRS grid', 'bg-slate-300')}
         </>
       )}
 

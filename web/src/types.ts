@@ -1,7 +1,7 @@
 export type Coalition = 'blue' | 'red' | 'neutral';
 export type UnitCategory = 'plane' | 'heli' | 'ground' | 'ship';
 export type AirbaseCategory = 'airdrome' | 'helipad' | 'ship';
-export type BasemapMode = 'dark' | 'topo' | 'satellite';
+export type BasemapMode = 'dark' | 'f10' | 'topo' | 'satellite';
 
 export interface LatLon {
   lat: number;
@@ -477,6 +477,8 @@ export interface LayerFilters {
   zones: boolean;
   supplyLines: boolean;
   jtacCsar: boolean;
+  /** MGRS grid lines and 100 km square IDs */
+  grid: boolean;
 }
 
 // --- Foothold campaign stats (read from the servers' Foothold save files) ---

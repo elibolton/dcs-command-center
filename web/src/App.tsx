@@ -68,6 +68,7 @@ const DEFAULT_FILTERS: LayerFilters = {
   zones: true,
   supplyLines: true,
   jtacCsar: true,
+  grid: false,
 };
 
 function getInitialViewFromUrl(): AppView {
@@ -84,8 +85,18 @@ export function App() {
   const [hasVisitedMap, setHasVisitedMap] = useState<boolean>(
     () => getInitialViewFromUrl() === "map",
   );
-  const [basemap, setBasemap] = useState<BasemapMode>("dark");
-  const [filters, setFilters] = useState<LayerFilters>(DEFAULT_FILTERS);
+  // Each viewer's basemap choice is remembered in this browser
+  const [basemap, setBasemapState] = useState<BasemapMode>(() => {
+    const saved = localStorage.getItem("dcs_basemap");
+    return saved === "f10" || saved === "topo" || saved === "satellite" ? saved : "dark";
+  });
+  const [filters, setFilters] = useState<LayerFilters>(() => ({ ...DEFAULT_FILTERS, grid: basemap === "f10" }));
+  const setBasemap = useCallback((mode: BasemapMode) => {
+    setBasemapState(mode);
+    localStorage.setItem("dcs_basemap", mode);
+    // The F10 look comes with its grid; it can still be turned off in Overlays
+    if (mode === "f10") setFilters((f) => ({ ...f, grid: true }));
+  }, []);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
   const [selectedZoneName, setSelectedZoneName] = useState<string | null>(null);
   const [myUnitId, setMyUnitId] = useState<string | null>(null);
