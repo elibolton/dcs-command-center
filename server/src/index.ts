@@ -28,6 +28,7 @@ import { ServerScheduler } from './scheduler.js';
 import { DcsServerManager } from './serverManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
 import { ManagedServerConfig, ServerLiveDetails } from './types.js';
+import { applyToFiles, missionScriptingFiles } from './footholdPersistence.js';
 import { UdpIngestServer } from './udpIngest.js';
 import { WorldStateManager } from './worldState.js';
 import { WsBroadcastHub } from './wsHub.js';
@@ -230,7 +231,34 @@ const db = new CommandDatabase(DB_PATH);
 const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
 const serverManager = new DcsServerManager(state, {
   configFilePath: ENABLE_MOCK ? undefined : SERVERS_CONFIG_PATH,
+  // DCS updates overwrite MissionScripting.lua; put Foothold saving back before servers relaunch
+  afterDcsUpdate: () => ensureFootholdPersistence('after DCS update'),
 });
+
+/**
+ * Opt-in (FOOTHOLD_PERSISTENCE=true): keeps Foothold campaign saving enabled by commenting out the
+ * io/lfs sanitize lines in each DCS install's Scripts\MissionScripting.lua. Runs at startup and after
+ * every DCS update, because updates restore the stock file.
+ */
+function ensureFootholdPersistence(when: string): void {
+  if (process.env.FOOTHOLD_PERSISTENCE !== 'true' || ENABLE_MOCK || process.platform !== 'win32') return;
+  const results = applyToFiles(missionScriptingFiles(serverManager.getConfigs()), 'enable');
+  for (const r of results) {
+    if (r.outcome === 'patched') {
+      console.log(`[Foothold] Campaign saving re-enabled in ${r.file} (${when}).`);
+      if (when === 'at startup') {
+        // Discord logs in after startup; give it a moment so the alert isn't dropped
+        setTimeout(() => void discordBot?.sendAlert(
+          '💾 Foothold saving re-enabled',
+          `MissionScripting.lua had been reset (usually by a DCS update). Restart running DCS servers so campaign progress is saved.`,
+          0xf59e0b
+        ), 30_000).unref();
+      }
+    } else if (r.outcome === 'unrecognized' || r.outcome === 'error') {
+      console.error(`[Foothold] Could not enable campaign saving in ${r.file}: ${r.detail}`);
+    }
+  }
+}
 const scheduler = new ServerScheduler(state, commandBridge, serverManager);
 const missionManager = new MissionManager(MISSIONS_FALLBACK_DIR, () => serverManager.getConfigs());
 const backupManager = new BackupManager(
@@ -973,6 +1001,7 @@ const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 async function main() {
   refreshSetupCode();
   runMaintenance();
+  ensureFootholdPersistence('at startup');
   await udpIngest.start();
   serverManager.startWatchdog();
   void serverManager.runAutoStart();

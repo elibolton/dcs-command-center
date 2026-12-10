@@ -33,6 +33,8 @@ export interface DcsServerManagerOptions {
   stopTimeoutsMs?: { graceful: number; force: number };
   /** Delay between stop and start during a restart. */
   restartDelayMs?: number;
+  /** Runs after DCS_updater.exe finishes and before servers relaunch (e.g. re-apply file patches the update overwrote). */
+  afterDcsUpdate?: () => void;
 }
 
 interface ManagedRuntime {
@@ -145,6 +147,7 @@ export class DcsServerManager {
     this.pidAlive = options?.isPidAlive ?? defaultIsPidAlive;
     this.stopTimeouts = options?.stopTimeoutsMs ?? { graceful: 20_000, force: 15_000 };
     this.restartDelayMs = options?.restartDelayMs;
+    this.afterDcsUpdate = options?.afterDcsUpdate;
     this.sampleCpu();
     this.cpuSampleTimer = setInterval(() => this.sampleCpu(), 3000);
   }
@@ -774,6 +777,8 @@ export class DcsServerManager {
     return { ok: true, detail: `Stopped ${rt.config.serverName}${forced ? ' (forced)' : ''}` };
   }
 
+  private afterDcsUpdate?: () => void;
+
   public async runDcsUpdater(): Promise<ActionResult> {
     if (this.dcsUpdating) {
       return { ok: false, detail: 'DCS update is already in progress.' };
@@ -827,6 +832,11 @@ export class DcsServerManager {
     }
 
     const result = await runCommand(updaterPath, ['--quiet', 'update']);
+    try {
+      this.afterDcsUpdate?.();
+    } catch (err) {
+      console.error('[ServerManager] Post-update hook failed:', err);
+    }
     this.dcsUpdating = false;
     const detail = result.error
       ? `DCS_updater.exe failed to run: ${result.error}`

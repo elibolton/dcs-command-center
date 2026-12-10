@@ -195,6 +195,7 @@ See **[deploy/.env.example](deploy/.env.example)** and **[deploy/servers.example
 | `TK_SPECTATE_THRESHOLD` | `20` | Friendly-fire points that move a player to spectators |
 | `TK_DECAY_PER_DAY` | `10` | Friendly-fire points forgiven per day (`0` = never) |
 | `ADMIN_SESSION_HOURS` | `168` | How long an admin web sign-in lasts |
+| `FOOTHOLD_PERSISTENCE` | `false` | Keep Foothold saving enabled: re-applies the `io`/`lfs` change to `MissionScripting.lua` at startup and after DCS updates (see `deploy\enable-foothold-persistence.ps1`) |
 | `CHAT_RETENTION_DAYS` / `COMBAT_RETENTION_DAYS` | `90` | Chat / combat log history kept (`0` = forever); career stats are always kept |
 | `DISCORD_TOKEN` / `DISCORD_CLIENT_ID` | *(empty)* | Enables the built-in Discord bot when set |
 | `DISCORD_GUILD_ID` / `DISCORD_ADMIN_ROLE_ID` | *(empty)* | Guild for instant slash-command sync + Admin role gate |

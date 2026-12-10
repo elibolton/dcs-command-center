@@ -15,7 +15,8 @@
   2. `DCS.server1` — running `Foothold_PG_6.5.0_Coldwar-Modern-Vietnam` (`port = 10306`, `pause_on_load = true`, `resume_mode = 2`)
   3. `DCS.server2` — third Foothold server instance (currently stopped during testing)
 - **Critical Production Constraints:**
-  - **Zero disruption to existing Foothold saves:** Never modify `Saved Games\DCS*\Missions\Saves\`, `.miz` files, `MissionScripting.lua`, or `serverSettings.lua`.
+  - **Zero disruption to existing Foothold saves:** Never modify `Saved Games\DCS*\Missions\Saves\`, `.miz` files, or `serverSettings.lua`.
+  - **`MissionScripting.lua` exception (approved Dec 2026):** Foothold can only save with `io` + `lfs`, so `deploy\enable-foothold-persistence.ps1` comments out exactly `sanitizeModule('io')` and `sanitizeModule('lfs')`. `os`/`require`/`package` stay removed, and the original is kept as `MissionScripting.lua.dcscc-original`. With `FOOTHOLD_PERSISTENCE=true`, the Command Center re-applies this after DCS updates.
   - **Stock `MissionScripting.lua`:** Confirmed from live `dcs.log` (`DCSServerBot` failed with `attempt to index global 'lfs' (a nil value)`), so the SSE sandbox sanitizes `lfs`, `io`, `os`, `require`. Our Lua collector MUST remain pure Lua with zero `io`/`os`/`lfs`/`require`.
   - **Coexistence:** Existing `DCSServerBot` hook files may still be present in `Scripts\Hooks\`; our hook must coexist cleanly.
 
@@ -257,10 +258,33 @@ Then restart each DCS server. Use `git checkout main` to go forward again.
 
 ### 6.9 Still open after deploying
 
-- **Foothold saves:**
-  - §1 says `MissionScripting.lua` is stock (`io`/`lfs` sanitized), but Foothold normally needs those to write its save files.
-  - Confirm `Saved Games\DCS.*\Missions\Saves\` has timestamps from the current session.
-  - If it doesn't, campaign progress isn't being saved. That was the case before this work too.
+- **Foothold saves:** confirmed broken on the VM (`[Persistence] Campaign write failed: nil`, because stock `MissionScripting.lua` removes `io`/`lfs`). Fix: see **§6.10**.
 - **Public map visibility:** all F10 marks and red units are visible to anyone with the map URL. Decide whether to hide red units or marks from the public view.
 - **Optional Caddy IP allowlist:** if the map is exposed through Caddy, `deploy/Caddyfile` has a commented-out allowlist for `/api/admin/*` and `/api/setup/*`. Enable it if you only administer from known IPs.
 - **Firewall rule tightening:** `install-windows.ps1` now limits the UDP ingest firewall rule to `LocalSubnet`. Existing installs keep their old rule unless the script is re-run. The hooks talk over `127.0.0.1`, so this only matters if remote hooks were ever intended.
+
+### 6.10 Enable Foothold campaign saving
+
+Foothold writes its campaign (`Missions\Saves\*.lua`, `Foothold_Ranks.lua`) with Lua `io` and finds the folder with `lfs`. DCS's stock `Scripts\MissionScripting.lua` removes both, so every save fails and each restart resets the campaign. Foothold's own scripts need nothing else; only the bundled MOOSE library uses `os`, and it guards those calls.
+
+In an **elevated** PowerShell:
+
+```powershell
+cd C:\dcs-command-center
+git pull
+npm run build
+.\deploy\enable-foothold-persistence.ps1 -Status   # shows the current state
+.\deploy\enable-foothold-persistence.ps1           # comments out only sanitizeModule('io') and ('lfs')
+```
+
+Then add `FOOTHOLD_PERSISTENCE=true` to `.env` and restart the Command Center (`Stop-ScheduledTask` / `Start-ScheduledTask -TaskName DCSCommandCenter`). From then on it re-applies the change at startup and right after each DCS update, before servers relaunch, because updates restore the stock file.
+
+Next, **restart each DCS server** so missions load with `io`/`lfs`. Check:
+- `dcs.log` no longer shows `[Persistence] Campaign write failed`.
+- `Saved Games\DCS.<server>\Missions\Saves\` gets fresh files within a few minutes of play.
+
+**Notes:**
+- **Every mission this server loads can now read and write files.** Only run missions you trust. That matters most for `.miz` uploads through the admin console.
+- **Undo** with `.\deploy\enable-foothold-persistence.ps1 -Revert`, or copy `Scripts\MissionScripting.lua.dcscc-original` back. Set `FOOTHOLD_PERSISTENCE=false` too, or the next start re-applies it.
+- **Campaigns that already reset aren't recovered.** Saving starts from the current in-mission state.
+
