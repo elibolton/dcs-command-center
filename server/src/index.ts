@@ -29,6 +29,7 @@ import { DcsServerManager } from './serverManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
 import { ManagedServerConfig, ServerLiveDetails } from './types.js';
 import { applyToFiles, missionScriptingFiles } from './footholdPersistence.js';
+import { FootholdStatsReader } from './footholdStats.js';
 import { UdpIngestServer } from './udpIngest.js';
 import { WorldStateManager } from './worldState.js';
 import { WsBroadcastHub } from './wsHub.js';
@@ -234,6 +235,13 @@ const serverManager = new DcsServerManager(state, {
   // DCS updates overwrite MissionScripting.lua; put Foothold saving back before servers relaunch
   afterDcsUpdate: () => ensureFootholdPersistence('after DCS update'),
 });
+
+const footholdStats = new FootholdStatsReader(
+  () => serverManager.getConfigs(),
+  (serverId) => state.getSummary(serverId)?.theatre,
+  15_000,
+  (ucids) => db.getPlayerNames(ucids)
+);
 
 /**
  * Opt-in (FOOTHOLD_PERSISTENCE=true): keeps Foothold campaign saving enabled by commenting out the
@@ -483,6 +491,19 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   if (p === '/api/stats/pilot' && method === 'GET') {
     const q = url.searchParams.get('q') || '';
     return sendJson(res, 200, { pilot: publicPilot(db.findPilot(q)) });
+  }
+
+  // Foothold campaign stats, read from each server's own save files (read-only)
+  if (p === '/api/stats/foothold' && method === 'GET') {
+    const campaigns = footholdStats
+      .servers()
+      .map((id) => footholdStats.readPublic(id))
+      .filter((c): c is NonNullable<typeof c> => !!c)
+      .map((c) => ({ ...c, serverName:
+          state.getSummary(c.serverId)?.serverName ??
+          serverManager.getConfigs().find((cfg) => cfg.serverId === c.serverId)?.serverName ??
+          c.serverId }));
+    return sendJson(res, 200, { campaigns });
   }
 
   if (p === '/api/stats/combat' && method === 'GET') {
@@ -869,6 +890,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       });
       fs.createReadStream(fullPath).pipe(res);
       return;
+    }
+
+    // Foothold campaign details that would help the enemy: bank, active tasks, downed pilot positions
+    const fhAdminMatch = /^\/api\/admin\/foothold\/([^/]+)$/.exec(p);
+    if (fhAdminMatch && method === 'GET') {
+      const data = footholdStats.readAdmin(decodeParam(fhAdminMatch[1]));
+      if (!data) return sendJson(res, 404, { ok: false, error: 'No Foothold save found for this server' });
+      return sendJson(res, 200, { ok: true, campaign: data.campaign, admin: data.admin });
     }
 
     // Live dcs.log Tailer API

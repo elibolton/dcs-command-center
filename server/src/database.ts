@@ -251,6 +251,17 @@ export class CommandDatabase {
     this.db.prepare(`UPDATE players SET deaths = deaths + 1 WHERE ucid = ?`).run(ucid);
   }
 
+  /** Current DCS name for each UCID the Command Center has seen connect. */
+  public getPlayerNames(ucids: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    const stmt = this.db.prepare(`SELECT last_name FROM players WHERE ucid = ?`);
+    for (const ucid of ucids) {
+      const row = stmt.get(ucid) as { last_name?: unknown } | undefined;
+      if (row?.last_name) out.set(ucid, String(row.last_name));
+    }
+    return out;
+  }
+
   private mapPilotRow(r: Record<string, unknown>): PilotRecord {
     const killsAir = Number(r.kills_air) || 0;
     const killsGround = Number(r.kills_ground) || 0;

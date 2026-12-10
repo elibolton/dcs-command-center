@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Award, Crosshair, Plane, RefreshCw, Search, Shield, Trophy } from 'lucide-react';
 import { CombatLogEntry, PilotRecord } from '../types';
+import { FootholdCampaign } from './FootholdCampaign';
 
 type Metric = 'total_kills' | 'flight_sec' | 'kills_air' | 'kills_sam' | 'kills_ground' | 'landings';
 
@@ -92,6 +93,8 @@ export function StatsView() {
             </button>
           </div>
         </div>
+
+        <FootholdCampaign />
 
         {/* Selected Pilot Profile Banner */}
         {selectedPilot && (

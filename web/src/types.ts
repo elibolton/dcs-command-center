@@ -478,3 +478,55 @@ export interface LayerFilters {
   supplyLines: boolean;
   jtacCsar: boolean;
 }
+
+// --- Foothold campaign stats (read from the servers' Foothold save files) ---
+export interface FootholdKills {
+  air: number; helo: number; ground: number; sam: number; ship: number; structure: number; infantry: number; total: number;
+}
+
+export interface FootholdPilotStats {
+  /** Current DCS name */
+  name: string;
+  /** Name Foothold saved, when the pilot has since renamed */
+  footholdName?: string;
+  /** DCS player ID (admin view only) */
+  ucid?: string;
+  rank: number;
+  rankName: string;
+  rankCredits: number;
+  rankFloorCredits: number;
+  nextRankCredits: number | null;
+  points: number;
+  deaths: number;
+  kills: FootholdKills;
+  missionsCompleted: number;
+  missions: Record<string, number>;
+  pilotRescues: number;
+  enemyPilotCaptures: number;
+  zoneCaptures: number;
+  supplyDeliveries: number;
+  achievements: number;
+  career: {
+    flightHours: number; takeoffs: number; landings: number; carrierTraps: number; ejections: number; pilotDeaths: number;
+    friendlyKills: number; bestAirStreak: number; ctldBuilds: number; troopDrops: number; fuelLbs: number;
+  } | null;
+  aircraft: Array<{ name: string; flightHours: number; kills: number; sorties: number }>;
+  lastSeen: number | null;
+}
+
+export interface FootholdCampaignStats {
+  serverId: string;
+  serverName: string;
+  file: string;
+  savedAt: number;
+  zones: { blue: number; red: number; neutral: number };
+  totals: { pilots: number; points: number; kills: FootholdKills; missionsCompleted: number; pilotRescues: number; deaths: number };
+  pilots: FootholdPilotStats[];
+}
+
+export interface FootholdCampaignAdmin {
+  bank: { red: number; blue: number };
+  activeMissions: Array<{ title: string; running: boolean }>;
+  downedPilots: Array<{ playerName: string; lat: number; lon: number }>;
+  shop: Array<{ item: string; stock: number }>;
+}
