@@ -127,6 +127,14 @@ Start-ScheduledTask -TaskName DCSCommandCenter
 
 The next time each DCS server restarts naturally, it loads the hook automatically while preserving all Foothold saves and lights up live on your map!
 
+### 4. (Optional) Turn On Automatic Updates
+
+```powershell
+.\deploy\install-auto-update.ps1          # every day at 05:00; add -At 04:30 to change the time
+```
+
+Each run fetches the latest version from GitHub, builds it and restarts the Command Center, then checks that it answers. If anything fails, it goes back to the version that was running. DCS servers stay up, and each picks up the new map hook at its next restart. The admin console shows the installed version and the last result, and has an **Update now** button. `-ManualOnly` keeps just the button; `-Remove` turns it off.
+
 > See **[deploy/MIGRATING_FROM_DCSSERVERBOT.md](deploy/MIGRATING_FROM_DCSSERVERBOT.md)** for a complete side-by-side cutover guide from DCSServerBot, and **[dcs-hook/INSTALL.md](dcs-hook/INSTALL.md)** for manual hook installation.
 
 ---
@@ -200,6 +208,7 @@ See **[deploy/.env.example](deploy/.env.example)** and **[deploy/servers.example
 | `UDP_PORT` | `41234` | UDP telemetry ingest port from DCS hooks |
 | `INGEST_TOKEN` | *(empty)* | Shared secret between Lua hooks and relay. Without it, UDP ingest only listens on 127.0.0.1 |
 | `UDP_BIND` | `0.0.0.0` with a token, `127.0.0.1` without | Address the UDP ingest listens on |
+| `HOOK_AUTO_UPDATE` | `true` | Keep each server's `dcs-moving-map-hook.lua` the same as this install's (servers already set up only; a restart loads it) |
 | `ADMIN_PASSWORD` | *(empty)* | Password protecting `/api/admin/*` and the `ADMIN` / `SETUP` UI |
 | `PUBLIC_MAP_URL` | `http://localhost:8080` | Public URL used in Discord embeds and `/map` deep links |
 | `MOCK_DCS` | `false` | Set `true` to run the 3-server local simulator |

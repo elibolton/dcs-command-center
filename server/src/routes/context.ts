@@ -4,6 +4,8 @@ import type { DcsCommandBridge } from '../commandBridge.js';
 import type { CommandDatabase } from '../database.js';
 import type { DcsDiscordBot } from '../discordBot.js';
 import type { FootholdStatsReader } from '../footholdStats.js';
+import type { HookUpdater } from '../hookUpdater.js';
+import type { AppUpdater } from '../appUpdate.js';
 import type { DcsLogTailer } from '../logTailer.js';
 import type { MissionManager } from '../missionManager.js';
 import type { ModerationEngine } from '../moderationEngine.js';
@@ -28,6 +30,8 @@ export interface RouteContext {
   logTailer: DcsLogTailer;
   moderation: ModerationEngine;
   udpIngest: UdpIngestServer;
+  hookUpdater: HookUpdater;
+  appUpdater: AppUpdater;
   readonly discordBot: DcsDiscordBot;
   readonly wsHub: WsBroadcastHub;
   enableMock: boolean;

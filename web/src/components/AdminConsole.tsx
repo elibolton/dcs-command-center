@@ -43,6 +43,7 @@ import {
 import { AdminLogsTab } from './AdminLogsTab';
 import { AdminMissionsTab } from './AdminMissionsTab';
 import { AdminModerationTab } from './AdminModerationTab';
+import { AppUpdateControl } from './AppUpdateControl';
 
 /** The hook protocol this build expects (`PROTOCOL_VERSION` in dcs-moving-map-hook.lua) */
 const CURRENT_HOOK_PROTOCOL = 2;
@@ -611,6 +612,8 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
               </select>
             </div>
 
+            <AppUpdateControl authHeaders={authHeaders} flash={flash} />
+
             <button
               onClick={() => void runDcsUpdate()}
               disabled={host?.dcsUpdating}
@@ -852,16 +855,32 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                             {fps !== undefined ? fps.toFixed(1) : '—'}
                           </span>
                         </div>
-                        {details?.hookProtocol !== undefined && details.hookProtocol < CURRENT_HOOK_PROTOCOL && (
-                          <div
-                            role="note"
-                            className="col-span-full rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-200"
-                          >
-                            This server runs an older map hook (v{details.hookProtocol}). Copy the new
-                            dcs-moving-map-hook.lua into its Scripts\Hooks folder and restart it for drawings, wind and
-                            sensor data.
-                          </div>
-                        )}
+                        {(() => {
+                          // The Command Center copies the map hook into each server by itself; DCS loads it on restart
+                          const olderRunning =
+                            details?.hookProtocol !== undefined && details.hookProtocol < CURRENT_HOOK_PROTOCOL;
+                          const file = s.hookFile;
+                          if (file?.state === 'error') {
+                            return (
+                              <div role="note" className="col-span-full rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-red-200">
+                                Couldn't update this server's map hook: {file.detail}
+                              </div>
+                            );
+                          }
+                          if (s.hookRestartNeeded || olderRunning) {
+                            const when = file?.installedAt
+                              ? new Date(file.installedAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
+                              : null;
+                            return (
+                              <div role="note" className="col-span-full rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-200">
+                                {file?.state === 'current' || file?.state === 'updated'
+                                  ? `A new map hook was installed${when ? ` (${when})` : ''}. Restart this server to load it.`
+                                  : 'This server runs an older map hook. Copy the new dcs-moving-map-hook.lua into its Scripts\\Hooks folder and restart it.'}
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
                         <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2 py-1.5 flex items-center justify-between">
                           <span className="text-slate-500">Units</span>
                           <span className="text-slate-200" title="Air / Ground / Weapons">

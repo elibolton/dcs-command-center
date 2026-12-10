@@ -418,6 +418,15 @@ export interface ServerLiveDetails {
   settings: DcsServerSettingsSummary | null;
 }
 
+/** The map hook file in one server's Scripts\Hooks, as the Command Center keeps it updated */
+export interface HookFileStatus {
+  /** current: same as this Command Center's; updated: just replaced; not_installed: the map isn't set up there */
+  state: 'current' | 'updated' | 'not_installed' | 'error' | 'disabled';
+  /** When the file on disk last changed (ms) */
+  installedAt?: number;
+  detail?: string;
+}
+
 export interface ManagedServerStatus {
   serverId: string;
   serverName: string;
@@ -434,6 +443,10 @@ export interface ManagedServerStatus {
   simulated: boolean;
   commandPort: number;
   lastError?: string;
+  /** The hook file on disk (admin overview only) */
+  hookFile?: HookFileStatus;
+  /** The hook file changed after this DCS process started: a restart loads the new one */
+  hookRestartNeeded?: boolean;
 }
 
 export interface HostTelemetry {

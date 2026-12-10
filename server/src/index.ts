@@ -16,6 +16,8 @@ try {
 }
 
 import { BackupManager } from './backupManager.js';
+import { HookUpdater } from './hookUpdater.js';
+import { AppUpdater } from './appUpdate.js';
 import { DcsCommandBridge } from './commandBridge.js';
 import { CommandDatabase } from './database.js';
 import { DcsDiscordBot } from './discordBot.js';
@@ -265,6 +267,13 @@ if (managedConfigs.length === 0 && ENABLE_MOCK) {
 }
 serverManager.loadConfigs(managedConfigs);
 scheduler.initFromConfigs(managedConfigs);
+// Updating the Command Center updates every server's map hook too (HOOK_AUTO_UPDATE=false to manage it by hand)
+const hookUpdater = new HookUpdater(
+  path.resolve(__dirname, '../../dcs-hook/dcs-moving-map-hook.lua'),
+  () => serverManager.getConfigs(),
+  (process.env.HOOK_AUTO_UPDATE ?? 'true').toLowerCase() !== 'false'
+);
+const appUpdater = new AppUpdater(path.resolve(__dirname, '../..'));
 for (const cfg of managedConfigs) {
   commandBridge.registerTarget(cfg);
 }
@@ -377,6 +386,8 @@ const routeContext: RouteContext = {
   logTailer,
   moderation,
   udpIngest,
+  hookUpdater,
+  appUpdater,
   enableMock: ENABLE_MOCK,
   udpPort: UDP_PORT,
   get discordBot() {
@@ -489,6 +500,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             for (const cfg of result.managedConfigs) {
               commandBridge.registerTarget(cfg);
             }
+            hookUpdater.syncAll();
           }
         }
         return sendJson(res, 200, { ...result, sessionToken });
@@ -571,6 +583,7 @@ async function main() {
   serverManager.startWatchdog();
   void serverManager.runAutoStart();
   scheduler.start();
+  hookUpdater.start();
   backupManager.startScheduled(Number(process.env.BACKUP_INTERVAL_HOURS ?? 6));
   if (mockSim) {
     mockSim.start();
@@ -605,6 +618,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(banSyncTimer);
   clearInterval(maintenanceTimer);
   mockSim?.stop();
+  hookUpdater.stop();
   scheduler.close();
   backupManager.close();
   serverManager.close();

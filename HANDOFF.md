@@ -37,6 +37,8 @@
 │   ├── udpIngest.ts                 # UDP :41234 telemetry receiver with token auth & stats
 │   ├── worldState.ts                # In-memory multi-server state, trails, Foothold watchdog alerts
 │   ├── wsHub.ts                     # WebSocket broadcaster (snapshots + 500 ms deltas, per-message deflate, admin vs public feed)
+│   ├── appUpdate.ts                 # Version, last self-update result, starts the update task
+│   ├── hookUpdater.ts               # Keeps each server's dcs-moving-map-hook.lua in step with the repo
 │   ├── httpSupport.ts               # Security headers, rate limits, gzip, static file serving
 │   ├── routes/                      # publicRoutes.ts (health, replay, stats), adminRoutes.ts (/api/admin/*), context.ts
 │   ├── worldParsing.ts              # Hook packet validation/parsing, unit-change test, spatial grid
@@ -77,7 +79,9 @@
 └── deploy/
     ├── start-guided-setup.ps1       # Zero-disruption Guided Setup launcher
     ├── install-windows.ps1          # Firewall rules + DCSCommandCenter Scheduled Task installer
-    ├── update-hooks.ps1             # Updates ONLY dcs-moving-map-hook.lua across configured Saved Games\DCS*
+    ├── self-update.ps1              # Fetch, build, restart, health-check; rolls back on failure
+    ├── install-auto-update.ps1      # Registers the DCSCommandCenterUpdate task (daily, plus 'Update now')
+    ├── update-hooks.ps1             # Manual version of the automatic hook update (HOOK_AUTO_UPDATE=false)
     ├── .env.example, servers.example.json, Caddyfile, MIGRATING_FROM_DCSSERVERBOT.md
 ```
 
@@ -206,14 +210,9 @@ Invoke-RestMethod http://127.0.0.1:8080/api/health | ConvertTo-Json -Depth 4
 
 Expect `ok: true`. On the first start, the database migration deletes old `hit` rows from `combat_log`. On a large database this can take a few extra seconds.
 
-### 6.5 Update the hooks, then restart each DCS server
+### 6.5 The hooks update themselves; restart each DCS server
 
-```powershell
-cd C:\dcs-command-center
-.\deploy\update-hooks.ps1
-```
-
-This replaces only `dcs-moving-map-hook.lua`. Configs, Foothold saves, `.miz` files and DCSServerBot files are left alone.
+When the Command Center starts (and every 10 minutes), it copies `dcs-hook\dcs-moving-map-hook.lua` into every managed server whose `Scripts\Hooks` already has `dcs-moving-map-config.lua`, if the copy there differs. It replaces only that one file: configs, Foothold saves, `.miz` files, DCSServerBot and other hooks are left alone. The server card in Admin → Servers then says "A new map hook was installed… Restart this server to load it". To manage hooks by hand instead, set `HOOK_AUTO_UPDATE=false` and run `.\deploy\update-hooks.ps1`.
 
 **Restart every DCS server** (Admin → Servers → Restart, or `/server restart` in Discord), **one at a time**:
 - A stop is now graceful. It can take up to ~20s, then falls back to a force-kill. Either result is reported.
@@ -263,8 +262,7 @@ Stop-ScheduledTask -TaskName DCSCommandCenter
 cd C:\dcs-command-center
 git checkout <hash from 6.1>        # e.g. d0f7b8f
 npm run build
-.\deploy\update-hooks.ps1           # puts the matching old hook back
-Start-ScheduledTask -TaskName DCSCommandCenter
+Start-ScheduledTask -TaskName DCSCommandCenter   # puts the matching old hook back by itself
 ```
 
 Then restart each DCS server. Use `git checkout main` to go forward again.
@@ -305,6 +303,13 @@ Next, **restart each DCS server** so missions load with `io`/`lfs`. Check:
 
 ## 7. Operations Runbook
 
+**Automatic updates**
+- Turn on once, in PowerShell as Administrator, as the user that runs `DCSCommandCenter`: `cd C:\dcs-command-center; .\deploy\install-auto-update.ps1` (daily at 05:00 VM time; `-At 04:30` to change it, `-ManualOnly` for no daily run, `-Remove` to turn it off).
+- `deploy\self-update.ps1` then fetches `main`, fast-forwards, runs `npm ci` only if `package-lock.json` changed, builds, restarts `DCSCommandCenter` and waits up to 2 minutes for `/api/health`. If the build fails or the new version doesn't answer, it resets to the previous commit, rebuilds it and starts it again.
+- It refuses to update if tracked files were edited on the VM or the VM has commits GitHub doesn't. It never touches `.env`, `servers.json`, `data\` or Saved Games. DCS servers keep running; map viewers reconnect within seconds. The new map hook is copied in automatically and loads at each DCS server's next restart.
+- Admin console header: installed version and commit, last result, **Update now**. Result file `data\update-status.json`, log `data\logs\self-update.log`.
+- A commit on `main` goes to the VM at the next run, so keep `main` deployable (CI runs the tests on every push).
+
 **Where things are logged**
 - Command Center: stdout/stderr of the `DCSCommandCenter` scheduled task. The installer starts `node` directly, so that output is discarded. To keep it, with the previous run's log rotated on each start, point the task at PowerShell instead (run once, elevated):
   ```powershell
@@ -326,9 +331,9 @@ Backups are `data\backups\dcs-backup-<time>.tar.gz` (every 6 h, the newest `BACK
 5. Start the Command Center again: `Start-ScheduledTask -TaskName DCSCommandCenter`. Admins sign in again only if the restored database predates their session.
 
 **When the hook protocol changes** (`PROTOCOL_VERSION` in `dcs-moving-map-hook.lua`, now 2)
-1. Update the Command Center first (`git pull`, `npm run build`, restart the task). It accepts older hooks.
-2. Copy the new hook into every server with `deploy\update-hooks.ps1` (it replaces only `dcs-moving-map-hook.lua`; configs stay).
-3. Restart each DCS server. Until then the admin server card shows "This server runs an older map hook".
+1. Update the Command Center (`git pull`, `npm run build`, restart the task). It accepts older hooks.
+2. On startup it copies the new hook into every server (only `dcs-moving-map-hook.lua`; configs stay). `deploy\update-hooks.ps1` does the same by hand, for `HOOK_AUTO_UPDATE=false`.
+3. Restart each DCS server when convenient. Until then its admin card says a new hook is waiting.
 
 **Security checklist**
 - Real `ADMIN_PASSWORD` and `INGEST_TOKEN` (the `change-me` examples are refused).

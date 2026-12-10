@@ -6,6 +6,7 @@ import { readDcsServerSettings } from '../dcsSettingsReader.js';
 import { ServerLiveDetails, ServerSnapshot } from '../types.js';
 import { isFogSetting } from '../fogOfWar.js';
 import { HttpError, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
+import { hookRestartNeeded } from '../hookUpdater.js';
 import { NOT_HANDLED, RouteContext, RouteResult } from './context.js';
 
 /** Backup count for the admin badge: listing the folder every 4 s poll isn't needed */
@@ -67,6 +68,8 @@ export async function handleAdminRoutes(
     logTailer,
     moderation,
     discordBot,
+    hookUpdater,
+    appUpdater,
     isAdminAuthorized,
     hashToken,
   } = ctx;
@@ -146,7 +149,10 @@ export async function handleAdminRoutes(
       const listCounts = db.countBansAndWatchlist();
       return sendJson(res, 200, {
         host: serverManager.getHostTelemetry(),
-        managedServers: serverManager.listStatuses(),
+        managedServers: serverManager.listStatuses().map((m) => {
+          const hookFile = hookUpdater.get(m.serverId);
+          return { ...m, hookFile, hookRestartNeeded: hookRestartNeeded(hookFile, m.startedAt) };
+        }),
         simFpsByServer,
         discord: discordBot.getStatus(),
         counts: { ...listCounts, backups: backupCount(backupManager) },
@@ -323,6 +329,22 @@ export async function handleAdminRoutes(
       const serverId = decodeParam(logMatch[1]);
       const lines = Math.min(400, Math.max(20, Number(url.searchParams.get('lines')) || 180));
       return sendJson(res, 200, logTailer.getTail(serverId, lines));
+    }
+
+    // The Command Center's own version, and the last self-update result
+    if (p === '/api/admin/app-update' && method === 'GET') {
+      return sendJson(res, 200, await appUpdater.getInfo());
+    }
+    // Start deploy\self-update.ps1 (its own Windows task, which restarts this process if there's a new version)
+    if (p === '/api/admin/app-update' && method === 'POST') {
+      const result = await appUpdater.start();
+      return sendJson(res, result.ok ? 202 : 409, result);
+    }
+
+    // Copy the map hook to every server now (it also happens at startup and every 10 minutes)
+    if (p === '/api/admin/hooks/sync' && method === 'POST') {
+      const result = Object.fromEntries(hookUpdater.syncAll());
+      return sendJson(res, 200, { ok: true, servers: result });
     }
 
     if (p === '/api/admin/dcs-update' && method === 'POST') {
