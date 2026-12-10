@@ -398,6 +398,10 @@ export function App() {
         <AdminConsole
           activeServerId={telemetry.activeServerId}
           onlinePlayers={telemetry.players}
+          onOpenServerOnMap={(serverId) => {
+            handleSelectServer(serverId);
+            setActiveView('map');
+          }}
         />
       )}
 

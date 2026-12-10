@@ -18,6 +18,7 @@ try {
 import { BackupManager } from './backupManager.js';
 import { DcsCommandBridge } from './commandBridge.js';
 import { CommandDatabase, LeaderboardMetric } from './database.js';
+import { readDcsServerSettings } from './dcsSettingsReader.js';
 import { DcsDiscordBot } from './discordBot.js';
 import { DcsLogTailer } from './logTailer.js';
 import { MissionManager } from './missionManager.js';
@@ -26,7 +27,7 @@ import { ModerationEngine } from './moderationEngine.js';
 import { ServerScheduler } from './scheduler.js';
 import { DcsServerManager } from './serverManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
-import { ManagedServerConfig } from './types.js';
+import { ManagedServerConfig, ServerLiveDetails } from './types.js';
 import { UdpIngestServer } from './udpIngest.js';
 import { WorldStateManager } from './worldState.js';
 import { WsBroadcastHub } from './wsHub.js';
@@ -392,13 +393,95 @@ const httpServer = http.createServer(async (req, res) => {
     if (p === '/api/admin/overview' && method === 'GET') {
       const serverId = url.searchParams.get('serverId') || undefined;
       const simFpsByServer: Record<string, number> = {};
+      const serverDetailsById: Record<string, ServerLiveDetails> = {};
+      const allConfigs = serverManager.getConfigs();
+
+      for (const cfg of allConfigs) {
+        const snap = state.getSnapshot(cfg.serverId);
+        const settings = readDcsServerSettings(cfg.savedGamesPath);
+        if (snap) {
+          if (typeof snap.summary.simFps === 'number') {
+            simFpsByServer[cfg.serverId] = snap.summary.simFps;
+          }
+          serverDetailsById[cfg.serverId] = {
+            serverId: cfg.serverId,
+            online: snap.summary.online,
+            theatre: snap.summary.theatre,
+            missionName: snap.summary.missionName,
+            missionTime: snap.summary.missionTime,
+            startTime: snap.summary.startTime,
+            paused: Boolean(snap.summary.paused),
+            simFps: snap.summary.simFps,
+            playerCount: snap.summary.playerCount,
+            unitCount: snap.summary.unitCount,
+            airCount: snap.summary.airCount,
+            groundCount: snap.summary.groundCount,
+            weaponCount: snap.summary.weaponCount,
+            lastSeen: snap.summary.lastSeen,
+            weather: snap.weather,
+            players: snap.players,
+            footholdProgress: snap.summary.footholdProgress,
+            settings,
+          };
+        } else {
+          const activeMiz =
+            settings?.missionList.find((m) => m.index === settings.currentMissionIdx) ??
+            settings?.missionList[0];
+          serverDetailsById[cfg.serverId] = {
+            serverId: cfg.serverId,
+            online: false,
+            theatre: '—',
+            missionName: activeMiz ? activeMiz.name.replace(/\.miz$/i, '') : 'Waiting for telemetry…',
+            missionTime: 0,
+            startTime: 0,
+            paused: false,
+            playerCount: 0,
+            unitCount: 0,
+            airCount: 0,
+            groundCount: 0,
+            weaponCount: 0,
+            lastSeen: 0,
+            players: [],
+            settings,
+          };
+        }
+      }
+
+      // Include any telemetry-only servers not yet listed in servers.json
       for (const s of state.getAllSummaries()) {
         if (typeof s.simFps === 'number') simFpsByServer[s.serverId] = s.simFps;
+        if (!serverDetailsById[s.serverId]) {
+          const snap = state.getSnapshot(s.serverId);
+          if (snap) {
+            serverDetailsById[s.serverId] = {
+              serverId: s.serverId,
+              online: snap.summary.online,
+              theatre: snap.summary.theatre,
+              missionName: snap.summary.missionName,
+              missionTime: snap.summary.missionTime,
+              startTime: snap.summary.startTime,
+              paused: Boolean(snap.summary.paused),
+              simFps: snap.summary.simFps,
+              playerCount: snap.summary.playerCount,
+              unitCount: snap.summary.unitCount,
+              airCount: snap.summary.airCount,
+              groundCount: snap.summary.groundCount,
+              weaponCount: snap.summary.weaponCount,
+              lastSeen: snap.summary.lastSeen,
+              weather: snap.weather,
+              players: snap.players,
+              footholdProgress: snap.summary.footholdProgress,
+              settings: null,
+            };
+          }
+        }
       }
+
       return sendJson(res, 200, {
         host: serverManager.getHostTelemetry(),
         managedServers: serverManager.listStatuses(),
         simFpsByServer,
+        serverDetailsById,
         schedules: scheduler.listStatuses(),
         discord: discordBot.getStatus(),
         bans: db.listBans(),

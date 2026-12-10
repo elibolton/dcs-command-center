@@ -12,6 +12,7 @@ export interface WindowsProcessEntry {
   ProcessId: number;
   Name: string;
   CommandLine: string | null;
+  WorkingSetSize?: number;
 }
 
 export type ProcessScanner = () => Promise<WindowsProcessEntry[]>;
@@ -22,6 +23,7 @@ interface ManagedRuntime {
   desiredRunning: boolean;
   adopted: boolean;
   pid: number | null;
+  ramMb?: number;
   startedAt: number | null;
   restarts: number;
   proc: ChildProcess | null;
@@ -86,7 +88,7 @@ export class DcsServerManager {
   private static scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[]> {
     if (process.platform !== 'win32') return Promise.resolve([]);
     const psCmd =
-      "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+      "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine,WorkingSetSize | ConvertTo-Json -Compress";
     return new Promise((resolve) => {
       execFile(
         'powershell.exe',
@@ -107,6 +109,7 @@ export class DcsServerManager {
                   ProcessId: Number(p.ProcessId),
                   Name: String(p.Name ?? ''),
                   CommandLine: typeof p.CommandLine === 'string' ? p.CommandLine : null,
+                  WorkingSetSize: typeof p.WorkingSetSize === 'number' ? Number(p.WorkingSetSize) : undefined,
                 }))
             );
           } catch {
@@ -187,6 +190,7 @@ export class DcsServerManager {
         desiredRunning: cfg.simulated ? true : (prev?.desiredRunning ?? false),
         adopted: cfg.simulated ? false : (prev?.adopted ?? false),
         pid: cfg.simulated ? 14000 + this.servers.size * 111 : (prev?.pid ?? null),
+        ramMb: cfg.simulated ? 5400 + this.servers.size * 850 : prev?.ramMb,
         startedAt: cfg.simulated ? Date.now() - 4_300_000 : (prev?.startedAt ?? null),
         restarts: prev?.restarts ?? 0,
         proc: prev?.proc ?? null,
@@ -205,13 +209,22 @@ export class DcsServerManager {
     let adoptedCount = 0;
     for (const rt of this.servers.values()) {
       if (rt.config.simulated || !rt.config.savedGamesName) continue;
-      if (rt.pid && DcsServerManager.isPidAlive(rt.pid)) continue;
+
+      // Refresh RAM for already-tracked PIDs
+      if (rt.pid && DcsServerManager.isPidAlive(rt.pid)) {
+        const byPid = running.find((p) => p.ProcessId === rt.pid);
+        if (byPid?.WorkingSetSize) {
+          rt.ramMb = Math.round(byPid.WorkingSetSize / (1024 * 1024));
+        }
+        continue;
+      }
 
       const match = running.find((p) =>
         DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
       );
       if (match) {
         rt.pid = match.ProcessId;
+        rt.ramMb = match.WorkingSetSize ? Math.round(match.WorkingSetSize / (1024 * 1024)) : undefined;
         rt.proc = null;
         rt.state = 'running';
         rt.desiredRunning = true;
@@ -272,6 +285,10 @@ export class DcsServerManager {
 
   private checkHealth(): void {
     if (this.dcsUpdating) return;
+    // Periodically refresh Windows DCS process RAM & auto-adopt externally launched servers
+    if (process.platform === 'win32') {
+      void this.adoptRunningProcesses();
+    }
     const now = Date.now();
     for (const rt of this.servers.values()) {
       if (rt.config.simulated || !rt.desiredRunning) continue;
@@ -319,6 +336,7 @@ export class DcsServerManager {
       serverName: r.config.serverName,
       state: r.state,
       pid: r.pid,
+      ramMb: r.ramMb,
       startedAt: r.startedAt,
       restarts: r.restarts,
       autoStart: r.config.autoStart === true,
@@ -382,6 +400,7 @@ export class DcsServerManager {
       );
       if (existing) {
         rt.pid = existing.ProcessId;
+        rt.ramMb = existing.WorkingSetSize ? Math.round(existing.WorkingSetSize / (1024 * 1024)) : undefined;
         rt.proc = null;
         rt.state = 'running';
         rt.adopted = true;
@@ -456,6 +475,7 @@ export class DcsServerManager {
 
     rt.proc = null;
     rt.pid = null;
+    rt.ramMb = undefined;
     rt.adopted = false;
     rt.startedAt = null;
     rt.state = 'stopped';

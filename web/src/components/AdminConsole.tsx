@@ -3,15 +3,22 @@ import {
   Activity,
   Archive,
   Ban,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Cloud,
   Cpu,
   Download,
   DownloadCloud,
   Eye,
   FileCode2,
   FolderOpen,
+  Globe,
+  List,
   Lock,
+  Map as MapIcon,
   MessageSquare,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
@@ -37,6 +44,7 @@ import {
   MissionFileInfo,
   PlayerInfo,
   ScheduleStatus,
+  ServerLiveDetails,
   WatchlistRecord,
 } from '../types';
 
@@ -45,9 +53,25 @@ type AdminTab = 'servers' | 'missions' | 'moderation' | 'logs';
 interface AdminConsoleProps {
   activeServerId: string | null;
   onlinePlayers: PlayerInfo[];
+  onOpenServerOnMap?: (serverId: string) => void;
 }
 
-export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProps) {
+function formatClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600) % 24;
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function formatDurationHm(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+export function AdminConsole({ activeServerId, onlinePlayers, onOpenServerOnMap }: AdminConsoleProps) {
   const [tab, setTab] = useState<AdminTab>('servers');
   const [authRequired, setAuthRequired] = useState(false);
   const [authorized, setAuthorized] = useState(false);
@@ -58,6 +82,8 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
   const [host, setHost] = useState<HostTelemetry | null>(null);
   const [managedServers, setManagedServers] = useState<ManagedServerStatus[]>([]);
   const [simFpsByServer, setSimFpsByServer] = useState<Record<string, number>>({});
+  const [serverDetailsById, setServerDetailsById] = useState<Record<string, ServerLiveDetails>>({});
+  const [expandedCardDrawer, setExpandedCardDrawer] = useState<Record<string, 'players' | 'missions' | null>>({});
   const [schedules, setSchedules] = useState<ScheduleStatus[]>([]);
   const [discord, setDiscord] = useState<{ configured: boolean; ready: boolean; botTag: string | null } | null>(
     null
@@ -130,6 +156,7 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
     setHost(data.host ?? null);
     setManagedServers(data.managedServers ?? []);
     setSimFpsByServer(data.simFpsByServer ?? {});
+    setServerDetailsById(data.serverDetailsById ?? {});
     setSchedules(data.schedules ?? []);
     setDiscord(data.discord ?? null);
     setBans(data.bans ?? []);
@@ -332,8 +359,8 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
     }
   };
 
-  const kickPlayer = async (target: string) => {
-    const targetServer = activeServerId || managedServers[0]?.serverId;
+  const kickPlayer = async (target: string, serverIdOverride?: string) => {
+    const targetServer = serverIdOverride || activeServerId || managedServers[0]?.serverId;
     if (!targetServer) return;
     const res = await fetch('/api/admin/kick', {
       method: 'POST',
@@ -344,8 +371,8 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
     flash(data.detail || `Kicked ${target}`);
   };
 
-  const spectatePlayer = async (target: string) => {
-    const targetServer = activeServerId || managedServers[0]?.serverId;
+  const spectatePlayer = async (target: string, serverIdOverride?: string) => {
+    const targetServer = serverIdOverride || activeServerId || managedServers[0]?.serverId;
     if (!targetServer) return;
     const res = await fetch('/api/admin/spectate', {
       method: 'POST',
@@ -354,6 +381,11 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
     });
     const data = await res.json();
     flash(data.detail || `Moved ${target} to spectators`);
+  };
+
+  const moderatePlayer = async (kind: 'kick' | 'spectate', target: string, serverId: string) => {
+    if (kind === 'kick') await kickPlayer(target, serverId);
+    else await spectatePlayer(target, serverId);
   };
 
   const addBan = async (ucidVal?: string, nameVal?: string, reasonVal?: string, hoursOverride?: number) => {
@@ -574,64 +606,332 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
         {/* ==================== TAB 1: SERVERS, SCHEDULER & CHAT ==================== */}
         {tab === 'servers' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
               {managedServers.map((s) => {
                 const uptimeMin = s.startedAt ? Math.floor((Date.now() - s.startedAt) / 60000) : 0;
-                const fps = simFpsByServer[s.serverId];
+                const details = serverDetailsById[s.serverId];
+                const fps = details?.simFps ?? simFpsByServer[s.serverId];
                 const sched = schedules.find((sc) => sc.serverId === s.serverId);
+                const settings = details?.settings ?? null;
+                const isPaused = Boolean(details?.paused);
+                const maxPlayers = settings?.maxPlayers ?? 32;
+                const playerCount = details?.playerCount ?? 0;
+                const playersList = details?.players ?? [];
+                const missionList = settings?.missionList ?? [];
+                const activeDrawer = expandedCardDrawer[s.serverId] ?? null;
+
+                const toggleDrawer = (which: 'players' | 'missions') =>
+                  setExpandedCardDrawer((prev) => ({
+                    ...prev,
+                    [s.serverId]: prev[s.serverId] === which ? null : which,
+                  }));
+
+                const stateLabel = isPaused && details?.online ? 'PAUSED' : s.state;
                 const stateBadge =
-                  s.state === 'running'
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                    : s.state === 'updating'
-                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                      : s.state === 'crashed'
-                        ? 'bg-red-500/20 text-red-300 border-red-500/40'
-                        : 'bg-slate-700/40 text-slate-400 border-slate-600';
+                  isPaused && details?.online
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : s.state === 'running'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : s.state === 'updating'
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                        : s.state === 'crashed'
+                          ? 'bg-red-500/20 text-red-300 border-red-500/40'
+                          : 'bg-slate-700/40 text-slate-400 border-slate-600';
+
+                const ramLabel =
+                  typeof s.ramMb === 'number'
+                    ? s.ramMb >= 1024
+                      ? `${(s.ramMb / 1024).toFixed(1)} GB`
+                      : `${s.ramMb} MB`
+                    : '—';
+
+                const fh = details?.footholdProgress;
+                const fhBluePct = fh && fh.total > 0 ? Math.round((fh.blue / fh.total) * 100) : 0;
 
                 return (
                   <div
                     key={s.serverId}
-                    className="rounded-lg border border-slate-800 bg-slate-900/70 p-3.5 flex flex-col justify-between gap-3"
+                    className="rounded-lg border border-slate-800 bg-slate-900/75 p-3.5 flex flex-col justify-between gap-3"
                   >
-                    <div>
+                    <div className="space-y-2.5">
+                      {/* Header: Name, Ports, Visibility, State */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <Server className="h-3.5 w-3.5 text-sky-400 shrink-0" />
                             <h3 className="truncate text-xs font-bold text-slate-100">{s.serverName}</h3>
                           </div>
-                          <div className="mt-0.5 font-mono text-[10px] text-slate-500">
-                            {s.serverId} · Cmd :{s.commandPort}
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-500">
+                            <span>{s.serverId}</span>
+                            {settings && (
+                              <>
+                                <span>·</span>
+                                <span className="text-slate-400">DCS :{settings.port}</span>
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-slate-400"
+                                  title={settings.isPublic ? 'Listed on DCS Master Server' : 'Private / Unlisted'}
+                                >
+                                  <Globe className="h-2.5 w-2.5" />
+                                  {settings.isPublic ? 'Pub' : 'Priv'}
+                                </span>
+                                {settings.hasPassword && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 text-amber-300"
+                                    title="Password protected"
+                                  >
+                                    <Lock className="h-2.5 w-2.5" />
+                                    PW
+                                  </span>
+                                )}
+                              </>
+                            )}
                           </div>
                         </div>
-                        <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${stateBadge}`}>
-                          {s.state}
-                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {details?.online && onOpenServerOnMap && (
+                            <button
+                              onClick={() => onOpenServerOnMap(s.serverId)}
+                              className="rounded border border-sky-500/40 bg-sky-500/15 p-1 text-sky-300 hover:bg-sky-500/25"
+                              title="Open Live F10 Map for this server"
+                            >
+                              <MapIcon className="h-3 w-3" />
+                            </button>
+                          )}
+                          <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${stateBadge}`}>
+                            {stateLabel}
+                          </span>
+                        </div>
                       </div>
 
-                      <div className="mt-2.5 flex items-center justify-between font-mono text-[11px] text-slate-400">
+                      {/* DCS Web GUI Live Mission Box */}
+                      <div className="rounded border border-slate-800 bg-slate-950/75 p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            {details?.online ? 'Running Mission' : 'Configured Mission'}
+                          </span>
+                          {details?.theatre && details.theatre !== '—' && (
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                              {details.theatre}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className="truncate font-mono text-xs font-semibold text-slate-100"
+                          title={details?.missionName || 'No mission telemetry yet'}
+                        >
+                          {details?.missionName || 'Waiting for telemetry…'}
+                        </div>
+
+                        {/* Mission Clock + Weather */}
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 font-mono text-[10px] text-slate-400">
+                          <span className="flex items-center gap-1">
+                            <Clock className="h-3 w-3 text-slate-500" />
+                            {details?.online
+                              ? `${formatClock(details.startTime + details.missionTime)} (T+${formatDurationHm(details.missionTime)})`
+                              : settings?.pauseMode || 'Offline'}
+                          </span>
+                          {details?.weather && (
+                            <span className="flex items-center gap-1 text-slate-300">
+                              <Cloud className="h-3 w-3 text-sky-400" />
+                              {Math.round(details.weather.tempC)}°C · {details.weather.windDir}°/{Math.round(details.weather.windKts)}kt
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Foothold Progress Strip */}
+                        {fh && fh.total > 0 && (
+                          <div className="pt-1 space-y-1">
+                            <div className="flex items-center justify-between font-mono text-[10px]">
+                              <span className="text-sky-300 font-semibold">
+                                Foothold: {fh.blue}B / {fh.red}R{fh.neutral > 0 ? ` / ${fh.neutral}N` : ''}
+                              </span>
+                              <span className="text-emerald-300">{fh.blueCredits.toLocaleString()} cr</span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-red-500/40">
+                              <div
+                                className="h-full bg-sky-400 transition-all"
+                                style={{ width: `${fhBluePct}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Server Telemetry Grid (Players, Sim FPS, Units, Process RAM) */}
+                      <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
+                        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2 py-1.5 flex items-center justify-between">
+                          <span className="text-slate-500">Players</span>
+                          <span className={`font-bold ${playerCount > 0 ? 'text-emerald-300' : 'text-slate-300'}`}>
+                            {playerCount}/{maxPlayers}
+                          </span>
+                        </div>
+                        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2 py-1.5 flex items-center justify-between">
+                          <span className="text-slate-500">Sim FPS</span>
+                          <span
+                            className={`flex items-center gap-1 font-bold ${
+                              fps === undefined
+                                ? 'text-slate-500'
+                                : fps >= 45
+                                  ? 'text-emerald-300'
+                                  : fps >= 25
+                                    ? 'text-amber-300'
+                                    : 'text-red-300'
+                            }`}
+                          >
+                            <Activity className="h-3 w-3" />
+                            {fps !== undefined ? fps.toFixed(1) : '—'}
+                          </span>
+                        </div>
+                        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2 py-1.5 flex items-center justify-between">
+                          <span className="text-slate-500">Units</span>
+                          <span className="text-slate-200" title="Air / Ground / Weapons">
+                            {details?.online ? `${details.airCount}A · ${details.groundCount}G` : '—'}
+                          </span>
+                        </div>
+                        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2 py-1.5 flex items-center justify-between">
+                          <span className="text-slate-500">RAM</span>
+                          <span className="text-slate-200">{ramLabel}</span>
+                        </div>
+                      </div>
+
+                      {/* Process Line (PID + Uptime) */}
+                      <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
                         <span>
                           PID: {s.pid ?? '—'}
                           {s.adopted ? ' (adopted)' : ''}
                         </span>
-                        <span>Up: {s.startedAt ? `${uptimeMin}m` : '—'}</span>
-                        <span
-                          className={`flex items-center gap-1 font-bold ${
-                            fps === undefined
-                              ? 'text-slate-500'
-                              : fps >= 45
-                                ? 'text-emerald-300'
-                                : fps >= 25
-                                  ? 'text-amber-300'
-                                  : 'text-red-300'
-                          }`}
-                        >
-                          <Activity className="h-3 w-3" />
-                          {fps !== undefined ? `${fps.toFixed(1)} FPS` : '— FPS'}
+                        <span>
+                          Proc Up: {s.startedAt ? formatDurationHm(uptimeMin * 60) : '—'} · Cmd :{s.commandPort}
                         </span>
                       </div>
 
-                      <div className="mt-2 space-y-1">
+                      {/* Expandable DCS Web GUI Drawers: Live Players & Mission List */}
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          onClick={() => toggleDrawer('players')}
+                          className={`flex items-center justify-between rounded border px-2 py-1 text-[10px] font-bold transition-colors ${
+                            activeDrawer === 'players'
+                              ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                              : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1">
+                            <Users className="h-3 w-3 text-sky-400" />
+                            Players ({playersList.length})
+                          </span>
+                          {activeDrawer === 'players' ? (
+                            <ChevronUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </button>
+                        <button
+                          onClick={() => toggleDrawer('missions')}
+                          className={`flex items-center justify-between rounded border px-2 py-1 text-[10px] font-bold transition-colors ${
+                            activeDrawer === 'missions'
+                              ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                              : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1">
+                            <List className="h-3 w-3 text-amber-400" />
+                            Mission List ({missionList.length})
+                          </span>
+                          {activeDrawer === 'missions' ? (
+                            <ChevronUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </button>
+                      </div>
+
+                      {activeDrawer === 'players' && (
+                        <div className="max-h-40 overflow-y-auto rounded border border-slate-800 bg-slate-950/85 p-2 space-y-1">
+                          {playersList.length === 0 ? (
+                            <div className="py-2 text-center text-[11px] text-slate-500">
+                              No pilots connected to this server.
+                            </div>
+                          ) : (
+                            playersList.map((p) => (
+                              <div
+                                key={`${p.id}-${p.name}`}
+                                className="flex items-center justify-between gap-2 rounded bg-slate-900/70 px-2 py-1 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={`h-2 w-2 rounded-full shrink-0 ${
+                                        p.coalition === 'blue'
+                                          ? 'bg-sky-400'
+                                          : p.coalition === 'red'
+                                            ? 'bg-red-400'
+                                            : 'bg-slate-400'
+                                      }`}
+                                    />
+                                    <span className="truncate font-semibold text-slate-100">{p.name}</span>
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-500">
+                                    {p.slot || 'Spectator'}
+                                    {typeof p.ping === 'number' && p.ping > 0 ? ` · ${p.ping}ms` : ''}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    onClick={() => void moderatePlayer('spectate', p.name, s.serverId)}
+                                    className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 hover:bg-amber-500/25"
+                                    title="Move to Spectators"
+                                  >
+                                    Spec
+                                  </button>
+                                  <button
+                                    onClick={() => void moderatePlayer('kick', p.name, s.serverId)}
+                                    className="rounded border border-red-500/40 bg-red-500/15 px-1.5 py-0.5 text-[10px] font-bold text-red-200 hover:bg-red-500/25"
+                                    title="Kick Pilot"
+                                  >
+                                    Kick
+                                  </button>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+
+                      {activeDrawer === 'missions' && (
+                        <div className="max-h-40 overflow-y-auto rounded border border-slate-800 bg-slate-950/85 p-2 space-y-1">
+                          {missionList.length === 0 ? (
+                            <div className="py-2 text-center text-[11px] text-slate-500">
+                              No missionList found in Config\serverSettings.lua (browse .miz files in Missions tab).
+                            </div>
+                          ) : (
+                            missionList.map((m) => {
+                              const isCurrent = m.index === settings?.currentMissionIdx;
+                              return (
+                                <div
+                                  key={m.index}
+                                  className="flex items-center justify-between gap-2 rounded bg-slate-900/70 px-2 py-1 text-[11px]"
+                                >
+                                  <div className="min-w-0 truncate font-mono text-[10px] text-slate-200" title={m.fullPath}>
+                                    <span className="mr-1 text-slate-500">#{m.index}</span>
+                                    {isCurrent && <span className="mr-1 text-emerald-400">●</span>}
+                                    {m.name}
+                                  </div>
+                                  <button
+                                    onClick={() =>
+                                      void runServerAction(s.serverId, 'load_mission', { missionPath: m.fullPath })
+                                    }
+                                    className="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 hover:bg-sky-500/25"
+                                  >
+                                    Load
+                                  </button>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+
+                      <div className="space-y-1 pt-0.5">
                         <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
                           <input
                             type="checkbox"
@@ -658,7 +958,7 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
 
                       {/* Per-Server Scheduler Controls */}
                       {sched && (
-                        <div className="mt-2.5 rounded border border-slate-800 bg-slate-950/60 p-2 space-y-1.5 text-[11px]">
+                        <div className="rounded border border-slate-800 bg-slate-950/60 p-2 space-y-1.5 text-[11px]">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-400">Auto-Restart Every:</span>
                             <select
@@ -708,24 +1008,40 @@ export function AdminConsole({ activeServerId, onlinePlayers }: AdminConsoleProp
                       )}
                     </div>
 
-                    <div className="grid grid-cols-4 gap-1.5">
+                    {/* Action Controls (Start, Stop, Reboot, Pause/Resume, Reload .miz) */}
+                    <div className="grid grid-cols-5 gap-1">
                       <button
                         onClick={() => void runServerAction(s.serverId, 'start')}
                         className="flex items-center justify-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 py-1 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/25"
+                        title="Start DCS_server.exe"
                       >
                         <Play className="h-3 w-3" /> Start
                       </button>
                       <button
                         onClick={() => void runServerAction(s.serverId, 'stop')}
                         className="flex items-center justify-center gap-1 rounded border border-red-500/40 bg-red-500/15 py-1 text-[10px] font-bold text-red-200 hover:bg-red-500/25"
+                        title="Stop DCS_server.exe"
                       >
                         <Square className="h-3 w-3" /> Stop
                       </button>
                       <button
                         onClick={() => void runServerAction(s.serverId, 'restart')}
                         className="flex items-center justify-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/25"
+                        title="Restart DCS_server.exe"
                       >
                         <RotateCcw className="h-3 w-3" /> Reboot
+                      </button>
+                      <button
+                        onClick={() => void runServerAction(s.serverId, isPaused ? 'unpause' : 'pause')}
+                        className={`flex items-center justify-center gap-1 rounded border py-1 text-[10px] font-bold ${
+                          isPaused
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                            : 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                        }`}
+                        title={isPaused ? 'Resume simulation' : 'Pause simulation'}
+                      >
+                        {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                        {isPaused ? 'Run' : 'Pause'}
                       </button>
                       <button
                         onClick={() => void runServerAction(s.serverId, 'restart_mission')}

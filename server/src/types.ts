@@ -279,11 +279,46 @@ export interface ManagedServerConfig {
   simulated?: boolean;
 }
 
+export interface DcsServerSettingsSummary {
+  dcsServerName?: string;
+  port: number;
+  maxPlayers: number;
+  isPublic: boolean;
+  hasPassword: boolean;
+  listLoop: boolean;
+  listShuffle: boolean;
+  currentMissionIdx: number;
+  pauseMode?: string;
+  missionList: Array<{ index: number; name: string; fullPath: string }>;
+}
+
+export interface ServerLiveDetails {
+  serverId: string;
+  online: boolean;
+  theatre: string;
+  missionName: string;
+  missionTime: number;
+  startTime: number;
+  paused: boolean;
+  simFps?: number;
+  playerCount: number;
+  unitCount: number;
+  airCount: number;
+  groundCount: number;
+  weaponCount: number;
+  lastSeen: number;
+  weather?: WeatherInfo;
+  players: PlayerInfo[];
+  footholdProgress?: { blue: number; red: number; neutral: number; total: number; blueCredits: number };
+  settings: DcsServerSettingsSummary | null;
+}
+
 export interface ManagedServerStatus {
   serverId: string;
   serverName: string;
   state: 'running' | 'stopped' | 'starting' | 'updating' | 'crashed';
   pid: number | null;
+  ramMb?: number;
   startedAt: number | null;
   restarts: number;
   autoStart: boolean;

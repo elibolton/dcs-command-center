@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DcsCommandBridge } from '../src/commandBridge.js';
 import { CommandDatabase } from '../src/database.js';
+import { parseServerSettingsLua } from '../src/dcsSettingsReader.js';
 import { buildServerStatusEmbed, buildZoneBriefEmbed, formatProgressBar } from '../src/discordBot.js';
 import { ModerationEngine } from '../src/moderationEngine.js';
 import { DcsServerManager } from '../src/serverManager.js';
@@ -353,5 +354,35 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('parseServerSettingsLua extracts port, maxPlayers, password flag, pause mode, and missionList read-only', () => {
+    const sample = `cfg = {
+      ["name"] = "Eli Foothold Afghanistan",
+      ["port"] = 10309,
+      ["maxPlayers"] = 24,
+      ["isPublic"] = true,
+      ["password"] = "secret123",
+      ["listLoop"] = true,
+      ["listShuffle"] = false,
+      ["current"] = 2,
+      ["missionList"] = {
+        [1] = "C:\\\\Users\\\\Administrator\\\\Saved Games\\\\DCS.server1\\\\Missions\\\\Training.miz",
+        [2] = "C:\\\\Users\\\\Administrator\\\\Saved Games\\\\DCS.server1\\\\Missions\\\\Foothold_AF_6.6.0.miz",
+      },
+      ["advanced"] = {
+        ["resume_mode"] = 2,
+      },
+    }`;
+    const parsed = parseServerSettingsLua(sample);
+    expect(parsed.dcsServerName).toBe('Eli Foothold Afghanistan');
+    expect(parsed.port).toBe(10309);
+    expect(parsed.maxPlayers).toBe(24);
+    expect(parsed.isPublic).toBe(true);
+    expect(parsed.hasPassword).toBe(true);
+    expect(parsed.currentMissionIdx).toBe(2);
+    expect(parsed.pauseMode).toBe('Resume with clients');
+    expect(parsed.missionList).toHaveLength(2);
+    expect(parsed.missionList[1].name).toBe('Foothold_AF_6.6.0.miz');
   });
 });
