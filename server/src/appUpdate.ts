@@ -21,6 +21,20 @@ export interface AppUpdateInfo {
   lastRun: AppUpdateStatus | null;
 }
 
+/** The update task's own time limit: a run still "checking" or "updating" after this has died. */
+export const UPDATE_RUN_LIMIT_MS = 30 * 60_000;
+
+/** A run that stopped without writing its result shows as failed instead of "checking" forever. */
+export function settleStaleStatus(status: AppUpdateStatus | null, now = Date.now()): AppUpdateStatus | null {
+  if (!status || (status.state !== 'checking' && status.state !== 'updating')) return status;
+  if (now - status.at < UPDATE_RUN_LIMIT_MS) return status;
+  return {
+    ...status,
+    state: 'failed',
+    message: "The last update stopped before it finished. See data\\logs\\self-update.log, then try Update now again.",
+  };
+}
+
 export function readUpdateStatus(file: string): AppUpdateStatus | null {
   try {
     // PowerShell may add a byte-order mark; JSON.parse doesn't accept one
@@ -74,15 +88,15 @@ export class AppUpdater {
       version: this.version,
       commit: this.commit,
       taskInstalled: await this.run(['/Query', '/TN', UPDATE_TASK]),
-      lastRun: readUpdateStatus(this.statusFile),
+      lastRun: settleStaleStatus(readUpdateStatus(this.statusFile)),
     };
   }
 
   /** Starts the update task. It restarts the Command Center when there is something new. */
   public async start(): Promise<{ ok: boolean; error?: string }> {
     if (this.platform !== 'win32') return { ok: false, error: 'Updating from the console works on the Windows install only.' };
-    const running = readUpdateStatus(this.statusFile);
-    if (running && (running.state === 'checking' || running.state === 'updating') && Date.now() - running.at < 30 * 60_000) {
+    const running = settleStaleStatus(readUpdateStatus(this.statusFile));
+    if (running && (running.state === 'checking' || running.state === 'updating')) {
       return { ok: false, error: 'An update is already running.' };
     }
     if (!(await this.run(['/Query', '/TN', UPDATE_TASK]))) {

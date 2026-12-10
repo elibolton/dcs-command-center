@@ -62,8 +62,10 @@ function Run([string]$exe, [string[]]$cmdArgs) {
     return ($LASTEXITCODE -eq 0)
 }
 
-function Git([string[]]$cmdArgs) {
-    $out = & git @cmdArgs 2>$null
+# Not named "Git": PowerShell runs a function before a program of the same name (case doesn't
+# matter), so a function called Git would call itself instead of git.exe, forever.
+function Get-GitText([string[]]$cmdArgs) {
+    $out = & git.exe @cmdArgs 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     return ($out -join "`n").Trim()
 }
@@ -111,17 +113,18 @@ if (Test-Path $LockPath) {
 }
 Set-Content -Path $LockPath -Value $PID
 
+$forcePackages = $false
 try {
     Log "=== Checking for updates ($Branch) ==="
     Write-Status "checking" "Checking GitHub for a new version"
 
-    if (-not (Run "git" @("fetch", "--quiet", "origin", $Branch))) {
+    if (-not (Run "git.exe" @("fetch", "--quiet", "origin", $Branch))) {
         Write-Status "failed" "Couldn't reach GitHub (git fetch failed). See data\logs\self-update.log."
         exit 1
     }
 
-    $old = Git @("rev-parse", "HEAD")
-    $new = Git @("rev-parse", "origin/$Branch")
+    $old = Get-GitText @("rev-parse", "HEAD")
+    $new = Get-GitText @("rev-parse", "origin/$Branch")
     if (-not $old -or -not $new) {
         Write-Status "failed" "Couldn't read the installed or the GitHub version. See data\logs\self-update.log."
         exit 1
@@ -135,25 +138,33 @@ try {
         exit 0
     }
 
-    $dirty = Git @("status", "--porcelain", "--untracked-files=no")
+    # "npm install" rewrites package-lock.json by itself (older installers ran it). That isn't anyone's
+    # work, and the update reinstalls from GitHub's copy, so put it back instead of refusing to update.
+    if (Get-GitText @("status", "--porcelain", "--", "package-lock.json")) {
+        Log "package-lock.json was rewritten by npm on this machine; restoring GitHub's copy."
+        Run "git.exe" @("checkout", "--", "package-lock.json") | Out-Null
+        $forcePackages = $true
+    }
+
+    $dirty = Get-GitText @("status", "--porcelain", "--untracked-files=no")
     if ($dirty) {
         Log "Files tracked by git were changed on this machine; not updating:`n$dirty"
         Write-Status "blocked" "Files in the install folder were edited by hand, so it wasn't updated. Run 'git status' in C:\dcs-command-center." $oldShort $newShort
         exit 1
     }
-    $ahead = Git @("rev-list", "--count", "origin/$Branch..HEAD")
+    $ahead = Get-GitText @("rev-list", "--count", "origin/$Branch..HEAD")
     if ($ahead -and [int]$ahead -gt 0) {
         Log "This copy has $ahead commit(s) GitHub doesn't; not updating."
         Write-Status "blocked" "This copy has commits that aren't on GitHub, so it wasn't updated." $oldShort $newShort
         exit 1
     }
 
-    $count = Git @("rev-list", "--count", "HEAD..origin/$Branch")
+    $count = Get-GitText @("rev-list", "--count", "HEAD..origin/$Branch")
     Log "Updating $oldShort -> $newShort ($count new commit(s))"
     Write-Status "updating" "Installing $count update(s)" $oldShort $newShort
 
-    $lockChanged = [bool](Git @("diff", "--name-only", $old, $new, "--", "package-lock.json"))
-    if (-not (Run "git" @("merge", "--ff-only", "--quiet", "origin/$Branch"))) {
+    $lockChanged = $forcePackages -or [bool](Get-GitText @("diff", "--name-only", $old, $new, "--", "package-lock.json"))
+    if (-not (Run "git.exe" @("merge", "--ff-only", "--quiet", "origin/$Branch"))) {
         Write-Status "failed" "git couldn't apply the update. Nothing was changed." $oldShort $newShort
         exit 1
     }
@@ -175,7 +186,7 @@ try {
 
     # --- Roll back ----------------------------------------------------------------
     Log "Rolling back to $oldShort"
-    Run "git" @("reset", "--hard", "--quiet", $old) | Out-Null
+    Run "git.exe" @("reset", "--hard", "--quiet", $old) | Out-Null
     $rebuilt = Build $lockChanged
     Restart-App
     if ($rebuilt -and (Test-Healthy)) {

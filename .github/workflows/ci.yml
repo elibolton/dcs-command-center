@@ -43,5 +43,10 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+      - name: Self-update script (Windows PowerShell 5.1, real git)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\deploy\test\self-update-test.ps1
+
       - name: Build server and web
         run: npm run build

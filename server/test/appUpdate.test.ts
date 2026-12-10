@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AppUpdater, readUpdateStatus } from '../src/appUpdate.js';
+import { AppUpdater, readUpdateStatus, settleStaleStatus, UPDATE_RUN_LIMIT_MS } from '../src/appUpdate.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -49,5 +49,22 @@ describe('AppUpdater', () => {
     fs.writeFileSync(path.join(d, 'status.json'), JSON.stringify({ state: 'updating', message: '', at: Date.now() }));
     const u = new AppUpdater(d, path.join(d, 'status.json'), 'win32');
     expect(await u.start()).toEqual({ ok: false, error: 'An update is already running.' });
+  });
+});
+
+describe('settleStaleStatus', () => {
+  const now = 10 * UPDATE_RUN_LIMIT_MS;
+  it('keeps a run that is still within its time limit', () => {
+    const s = { state: 'checking' as const, message: 'Checking', at: now - 60_000 };
+    expect(settleStaleStatus(s, now)).toEqual(s);
+  });
+  it('reports a run that never finished as failed', () => {
+    const s = settleStaleStatus({ state: 'checking', message: 'Checking', at: now - UPDATE_RUN_LIMIT_MS - 1 }, now);
+    expect(s?.state).toBe('failed');
+    expect(s?.message).toContain('stopped before it finished');
+  });
+  it('leaves finished results alone, however old', () => {
+    const s = { state: 'updated' as const, message: 'Updated', at: 0 };
+    expect(settleStaleStatus(s, now)).toEqual(s);
   });
 });

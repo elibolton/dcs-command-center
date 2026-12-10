@@ -25,7 +25,9 @@ Write-Host "Using Node: $nodePath ($(node -v))" -ForegroundColor Green
 
 # 2. Install & Build
 Write-Host "`n[1/5] Installing dependencies and building production bundle..." -ForegroundColor Yellow
-npm install
+# npm ci installs exactly what package-lock.json lists and leaves it unchanged (npm install rewrites it,
+# which then looks like a local edit and stops automatic updates)
+npm ci --no-audit --no-fund
 npm run build
 
 # 3. Bootstrap .env and servers.json if missing
