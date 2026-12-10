@@ -215,8 +215,11 @@ This replaces only `dcs-moving-map-hook.lua`. Configs, Foothold saves, `.miz` fi
    }
    ```
 
-   - `Mission collector injected into 'mission' state.` means units and Foothold data are flowing.
-   - `NO_SSE: missing world,coalition,...` means the `"mission"` state can't see the scripting engine. The map then only gets basic info from the hook, and a bridge (e.g. via `a_do_script`) still has to be built. Send that exact line back to whoever builds it.
+   - `Mission collector injected into the scripting engine (via a_do_script).` means the collector is running.
+   - `WARN: a_do_script ran but its result is not visible…` means the bridge can run code in the scripting engine but can't read results back. Report this line.
+   - `Collector diagnostic: …` lines contain the exact Lua error from a failing collector call.
+
+   > **Resolved Dec 2026:** live logs on DCS 2.9 showed that `net.dostring_in("mission", …)` reaches the mission's *trigger* state. That state has `a_do_script` but no `world`/`coalition`/`timer`/`env` and no Foothold `bc`. The hook now runs the collector inside the scripting engine through `a_do_script` (see `sseCall` in the hook), with no `MissionScripting.lua` edits.
 2. **Check the admin console.** Every browser has to sign in once more, because the session store changed. After that, sign-ins survive restarts.
 3. **Kick a test player** from **Admin → Moderation & Watchlist** or with `/kick`. The result should be confirmed (e.g. "kick confirmed by …" or "Player not found"). If it says *"did not confirm"*, the server is still on the old hook or the `INGEST_TOKEN` doesn't match.
 4. **Run `/status` in Discord.** It should answer even with many pilots online. Long lists are now trimmed instead of crashing the bot.

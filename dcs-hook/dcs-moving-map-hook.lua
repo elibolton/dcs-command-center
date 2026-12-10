@@ -203,8 +203,10 @@ local function sendRawBatchLines(msgType, rawLines, extraFields)
 end
 
 -- =============================================================================
--- Mission Scripting Environment (SSE) Collector — Injected via net.dostring_in
+-- Mission Scripting Environment (SSE) Collector — runs INSIDE the scripting engine via a_do_script
 -- Pure Lua, zero io/os/lfs usage, safe under default MissionScripting.lua
+-- (net.dostring_in("mission") reaches the trigger state, NOT the scripting engine: confirmed live on
+--  DCS 2.9, where that state has a_do_script but no world/coalition/timer/env/bc. See sseCall below.)
 -- =============================================================================
 local MISSION_COLLECTOR_LUA = [=[
 -- Diagnostic guard: report exactly which Simulator Scripting Engine globals this Lua state lacks,
@@ -1053,16 +1055,62 @@ local frameCounter = 0
 local lastFpsTime  = 0
 local currentSimFps = 0
 
+-- -----------------------------------------------------------------------------
+-- Bridge into the Simulator Scripting Engine (SSE)
+--
+-- net.dostring_in("mission", ...) runs in the mission's *trigger* Lua state. Live testing on DCS 2.9
+-- showed that state has no world/coalition/timer/env and no Foothold `bc`; its only way into the
+-- scripting engine is a_do_script() — the same thing a trigger "DO SCRIPT" action (and DCSServerBot)
+-- uses. So every collector call is wrapped: the trigger state runs a_do_script(code); the code runs in
+-- the SSE under pcall and leaves its string result in `string.__dcsmm_out` (the `string` library table
+-- is shared by both environments of the same Lua state); the trigger state then returns it.
+--
+-- Returns (result, ok) like net.dostring_in. Errors inside the SSE come back as ok=false.
+-- IMPORTANT: NEVER call net.dostring_in("server", ...) from a GameGUI hook — it causes a
+-- C++ 0xC0000005 access violation in DCS_server.exe.
+-- -----------------------------------------------------------------------------
+local SSE_ERR_PREFIX = "__DCSMM_ERR:"
+local SSE_NO_BRIDGE = "__DCSMM_NOBRIDGE"
+local bridgeWarned = false
+
+local function sseCall(code)
+    local inner = "string.__dcsmm_out = nil "
+        .. "local __ok, __r = pcall(function() " .. code .. "\nend) "
+        .. "if __ok then string.__dcsmm_out = (__r == nil) and '' or tostring(__r) "
+        .. "else string.__dcsmm_out = '" .. SSE_ERR_PREFIX .. "' .. tostring(__r) end "
+        .. "return string.__dcsmm_out"
+    local outer = "if type(a_do_script) ~= 'function' then return '" .. SSE_ERR_PREFIX .. "a_do_script unavailable' end "
+        .. "string.__dcsmm_out = nil "
+        .. "local __r = a_do_script(" .. string.format("%q", inner) .. ") "
+        .. "local __v = string.__dcsmm_out "
+        .. "string.__dcsmm_out = nil "
+        .. "if __v == nil and __r ~= nil then __v = tostring(__r) end "
+        .. "if __v == nil then return '" .. SSE_NO_BRIDGE .. "' end "
+        .. "return __v"
+    local res, ok = net.dostring_in("mission", outer)
+    if not ok then return res, false end
+    if type(res) ~= "string" then return res, false end
+    if res == SSE_NO_BRIDGE then
+        if not bridgeWarned then
+            bridgeWarned = true
+            logInfo("WARN: a_do_script ran but its result is not visible from the trigger state (no shared string table); collector data cannot be read.")
+        end
+        return "", false
+    end
+    if res:sub(1, #SSE_ERR_PREFIX) == SSE_ERR_PREFIX then
+        return res:sub(#SSE_ERR_PREFIX + 1), false
+    end
+    return res, true
+end
+
 local function ensureMissionInjected()
-    -- IMPORTANT: NEVER call net.dostring_in("server", ...) from a GameGUI hook — it causes a
-    -- C++ 0xC0000005 access violation in DCS_server.exe. Only use the "mission" state.
-    local res, ok = net.dostring_in("mission", MISSION_COLLECTOR_LUA)
+    local res, ok = sseCall(MISSION_COLLECTOR_LUA)
     -- Success only when the collector itself reports "OK": a "NO_SSE: missing ..." result means this
     -- Lua state does not expose the scripting engine (logged once so it is visible in dcs.log).
     if ok and res == "OK" then
         missionInjected = true
         lastInjectErr = nil
-        logInfo("Mission collector injected into 'mission' state.")
+        logInfo("Mission collector injected into the scripting engine (via a_do_script).")
         return true
     else
         local errMsg = "Mission collector inject failed (ok=" .. tostring(ok) .. "): " .. tostring(res)
@@ -1143,7 +1191,7 @@ end
 -- the caller only re-injects when it is really gone.
 local lastCollectorDiag = nil
 local function diagnoseCollector(where, raw, ok)
-    local probe, okProbe = net.dostring_in("mission",
+    local probe, okProbe = sseCall(
         "return type(_G.__DCSMovingMap) .. ',' .. type(_G.__DCSMovingMap and _G.__DCSMovingMap.getMeta) .. ',' .. type(world) .. ',' .. type(_G.bc)")
     local msg = where .. " returned ok=" .. tostring(ok) .. " result=" .. string.sub(tostring(raw), 1, 400)
         .. " | probe(collector,getMeta,world,bc)=" .. tostring(probe) .. " probeOk=" .. tostring(okProbe)
@@ -1160,7 +1208,7 @@ local function pushMeta()
         ensureMissionInjected()
     end
     if missionInjected then
-        local metaJson, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
+        local metaJson, ok = sseCall("return _G.__DCSMovingMap and _G.__DCSMovingMap.getMeta() or ''")
         if ok and metaJson and metaJson ~= "" then
             local okDec, decoded = pcall(net.json2lua, metaJson)
             if okDec and type(decoded) == "table" then
@@ -1201,7 +1249,7 @@ local function pushMeta()
 end
 
 local function pushFoothold()
-    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
+    local raw, ok = sseCall("return _G.__DCSMovingMap and _G.__DCSMovingMap.getFoothold() or ''")
     if not ok or not raw or raw == "" then return end
     local okDec, fh = pcall(net.json2lua, raw)
     if not okDec or type(fh) ~= "table" then return end
@@ -1246,7 +1294,7 @@ local function pushFoothold()
 end
 
 local function pushCategory(msgType, fnCall, extraFields)
-    local raw, ok = net.dostring_in("mission", "return _G.__DCSMovingMap and " .. fnCall .. " or ''")
+    local raw, ok = sseCall("return _G.__DCSMovingMap and " .. fnCall .. " or ''")
     if ok and raw and raw ~= "" then
         sendRawBatchLines(msgType, raw, extraFields)
     elseif not ok then
@@ -1297,9 +1345,9 @@ local function pollIncomingCommands()
                         ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
                     end
                 elseif action == "broadcast" and cmd.message then
-                    local msg = tostring(cmd.message):gsub("\\", "\\\\"):gsub("'", "\\'")
+                    -- trigger.action lives in the scripting engine too, so this must go through the bridge
                     local dur = tonumber(cmd.duration) or 15
-                    pcall(net.dostring_in, "mission", "trigger.action.outText('" .. msg .. "', " .. tostring(dur) .. ", false)")
+                    pcall(sseCall, "trigger.action.outText(" .. string.format("%q", tostring(cmd.message)) .. ", " .. tostring(dur) .. ", false) return ''")
                     pcall(net.send_chat, tostring(cmd.message), true)
                 elseif action == "kick" and cmd.target then
                     local pid = findPlayerId(cmd.target)
