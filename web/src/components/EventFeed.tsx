@@ -115,7 +115,7 @@ export function EventFeed({ events, startTime, onSelectLocation }: EventFeedProp
   }, [events]);
 
   return (
-    <section aria-label="Mission log" className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <section aria-label="Mission log" className="pointer-events-auto absolute bottom-10 left-3 z-20 w-80 max-w-[calc(100%-24px)] overflow-hidden rounded-xl bg-slate-950/90 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {announce}
       </div>

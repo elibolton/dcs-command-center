@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { isCoarsePointer } from '../lib/device';
 import { Box, ChevronLeft, ChevronRight, Layers, List, Ruler } from 'lucide-react';
 import { BasemapMode, LayerFilters, WeatherGrid } from '../types';
 
@@ -55,7 +56,16 @@ export function LayerPanel({
   onWindLevel,
   weatherGrid,
 }: LayerPanelProps) {
-  const [collapsed, setCollapsed] = useState(false);
+  // On an iPad in portrait the panel would cover a third of the map: start it folded there
+  const [collapsed, setCollapsedState] = useState(() => {
+    const saved = localStorage.getItem('dcs_layers_collapsed');
+    if (saved !== null) return saved === '1';
+    return isCoarsePointer() && window.innerWidth < 1100;
+  });
+  const setCollapsed = (v: boolean) => {
+    localStorage.setItem('dcs_layers_collapsed', v ? '1' : '0');
+    setCollapsedState(v);
+  };
 
   if (collapsed) {
     return (
@@ -111,7 +121,7 @@ export function LayerPanel({
   );
 
   return (
-    <aside className="pointer-events-auto absolute top-16 left-3 z-20 max-h-[calc(100vh-11rem)] w-60 overflow-y-auto rounded-xl bg-slate-950/90 p-2.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <aside className="pointer-events-auto absolute top-16 left-3 z-20 max-h-[calc(100%-21rem)] min-h-40 w-60 overflow-y-auto rounded-xl bg-slate-950/90 p-2.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <div className="mb-2 flex items-center justify-between px-1">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
           <Layers className="h-3.5 w-3.5 text-sky-400" />
@@ -168,7 +178,7 @@ export function LayerPanel({
         }`}
       >
         <Box className="h-3.5 w-3.5" />
-        {view3d ? '3D on · right-drag to tilt' : softwareGl ? '3D view (slow on this PC)' : '3D view'}
+        {view3d ? (isCoarsePointer() ? '3D on · two fingers to tilt' : '3D on · right-drag to tilt') : softwareGl ? '3D view (slow on this PC)' : '3D view'}
       </button>
 
       {section(
@@ -260,8 +270,15 @@ export function LayerPanel({
         }`}
       >
         <Ruler className="h-3.5 w-3.5" />
-        {rulerActive ? 'Ruler on · Esc to exit' : 'BRAA ruler'}
-        {!rulerActive && <kbd className="ml-1 rounded bg-slate-800 px-1 font-mono text-[11px] text-slate-400">R</kbd>}
+        {rulerActive ? (
+          <>
+            <span className="hover-only">Ruler on · Esc to exit</span>
+            <span className="touch-only">Ruler on · tap two points</span>
+          </>
+        ) : (
+          'BRAA ruler'
+        )}
+        {!rulerActive && <kbd className="hover-only ml-1 rounded bg-slate-800 px-1 font-mono text-[11px] text-slate-400">R</kbd>}
       </button>
       {onOpenList && (
         <button

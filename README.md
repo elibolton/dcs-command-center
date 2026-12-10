@@ -148,6 +148,16 @@ Or point a **Cloudflare Tunnel** (`cloudflared`) at `http://127.0.0.1:8080` — 
 
 ---
 
+## On an iPad (Home Screen App)
+
+The map, stats and admin console are built for touch as well as mouse: larger tap targets on touch screens, a tap radius around unit symbols, tap-for-coordinates, two-finger tilt in 3D, and layouts checked in portrait and landscape from iPad mini to iPad Pro.
+
+To install it as an app: open the map in **Safari**, tap **Share → Add to Home Screen**. It then opens full screen, without Safari's toolbars, under its own icon ("DCS Map").
+
+- Use the **HTTPS** address (see below). Over plain HTTP it still installs and works, but iPadOS won't cache the app for quick launch, and admin sign-in would cross the network unencrypted.
+- Live data always comes straight from the server: the app caches only its own files, never positions, stats or admin data.
+- After an update, close and reopen the app once to pick up the new version.
+
 ## Discord Bot Commands & In-Game Chat Commands
 
 ### Discord Slash Commands

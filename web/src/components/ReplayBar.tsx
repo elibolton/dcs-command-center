@@ -26,7 +26,7 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
     return (
       <button
         onClick={replay.open}
-        className="pointer-events-auto absolute bottom-12 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg ring-1 ring-slate-700 backdrop-blur-md hover:ring-sky-500/60"
+        className="pointer-events-auto absolute bottom-12 left-1/2 z-20 flex -translate-x-1/2 max-[900px]:left-auto max-[900px]:right-16 max-[900px]:translate-x-0 items-center gap-1.5 rounded-full bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg ring-1 ring-slate-700 backdrop-blur-md hover:ring-sky-500/60"
         title="Replay the last hour" aria-label="Replay the last hour"
       >
         <History className="h-3.5 w-3.5 text-sky-300" />

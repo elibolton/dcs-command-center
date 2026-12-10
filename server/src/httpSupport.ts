@@ -12,6 +12,7 @@ export const MIME_TYPES: Record<string, string> = {
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -115,7 +116,7 @@ export function takePublicBudget(ip: string, cost = 1, perMinute = 60): boolean 
 
 /** Built web files, gzipped once and kept (the bundle is a few MB at most). */
 export const gzCache = new Map<string, { mtimeMs: number; gz: Buffer }>();
-export const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.svg', '.map', '.txt']);
+export const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg', '.map', '.txt']);
 
 /**
  * Serves the built web app: hashed files under /assets/ are cached for a year, everything else is

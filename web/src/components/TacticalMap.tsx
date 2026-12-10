@@ -31,6 +31,7 @@ import { buildTargeting, segmentsToLines, TargetingInput } from '../lib/targetin
 import { getTheaterPreset } from '../lib/theaters';
 import { matchSamSpec } from '../lib/samRanges';
 import { addTacticalLayers } from '../lib/mapLayers';
+import { isCoarsePointer, nearestToPoint, tapRadiusPx } from '../lib/device';
 import {
   TRAIL_RGBA,
   LABEL_COLORS,
@@ -205,17 +206,23 @@ export function TacticalMap(props: TacticalMapProps) {
         else p.onSelectUnit(floating.id);
         return;
       }
+      // A finger covers several pixels: look in a box around the tap and take the nearest symbol
+      const r = tapRadiusPx();
+      const box: [maplibregl.PointLike, maplibregl.PointLike] = [
+        [e.point.x - r, e.point.y - r],
+        [e.point.x + r, e.point.y + r],
+      ];
+      const nearest = (layers: string[]) =>
+        nearestToPoint(map.queryRenderedFeatures(box, { layers }), e.point, (ll) => map.project(ll));
       // Weapons first: they are small and usually sit on top of the aircraft that fired them
-      const weaponHits = map.queryRenderedFeatures(e.point, { layers: ['weapons-symbol'] });
-      const weaponId = weaponHits[0]?.properties?.id as string | undefined;
+      const weaponId = nearest(['weapons-symbol'])?.properties?.id as string | undefined;
       if (weaponId) {
         p.onSelectZone(null);
         p.onSelectWeapon(weaponId);
         return;
       }
-      const hits = map.queryRenderedFeatures(e.point, { layers: ['units-symbol', 'units-static-symbol'] });
-      if (hits.length > 0) {
-        const unitId = hits[0].properties?.id as string | undefined;
+      {
+        const unitId = nearest(['units-symbol', 'units-static-symbol'])?.properties?.id as string | undefined;
         if (unitId) {
           p.onSelectZone(null);
           p.onSelectUnit(unitId);
@@ -233,6 +240,8 @@ export function TacticalMap(props: TacticalMapProps) {
       }
       p.onSelectUnit(null);
       p.onSelectZone(null);
+      // No hover on a touch screen: a tap on empty map reads out that point's coordinates instead
+      if (isCoarsePointer()) p.onCursorMove({ lat: e.lngLat.lat, lon: e.lngLat.lng });
     });
 
     mapRef.current = map;

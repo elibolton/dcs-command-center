@@ -353,7 +353,7 @@ export function App() {
   const followedUnitId = followUnit ? (selectedUnitId ?? myUnitId) : null;
 
   return (
-    <main id="main-content" className="relative h-screen w-screen overflow-hidden bg-slate-950">
+    <main id="main-content" className="app-frame overflow-hidden bg-slate-950">
       <a
         href="#map-region"
         onClick={(e) => {

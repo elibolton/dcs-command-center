@@ -34,7 +34,7 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
       {notice}
       {/* BRAA Ruler Readout Pill */}
       {ruler.active && (
-        <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-amber-400/60 bg-slate-950/92 px-3.5 py-1 font-mono text-xs text-amber-200 shadow-xl backdrop-blur-md">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-amber-400/60 bg-slate-950/92 px-3.5 py-1 font-mono text-xs text-amber-200 shadow-xl backdrop-blur-md">
           {rulerDistNm !== null && rulerBrg !== null ? (
             <>
               <span className="font-bold">BRG {formatBearing(rulerBrg)}°T</span>
@@ -43,7 +43,10 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
               <span className="text-slate-400">({(rulerDistNm * 1.852).toFixed(1)} km)</span>
             </>
           ) : (
-            <span>Click start point on map to measure BRAA &amp; range</span>
+            <span>
+              <span className="hover-only">Click start point on map to measure BRAA &amp; range</span>
+              <span className="touch-only">Tap two points to measure bearing &amp; range</span>
+            </span>
           )}
           <button
             onClick={onClearRuler}
@@ -55,7 +58,7 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
       )}
 
       {/* Bottom F10 Cursor Coordinates */}
-      <div className="flex items-center gap-3 rounded-md border border-slate-800/90 bg-slate-950/88 px-3 py-1 font-mono text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
+      <div className="flex items-center gap-3 whitespace-nowrap rounded-md border border-slate-800/90 bg-slate-950/88 px-3 py-1 font-mono text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
         {cursor ? (
           <>
             <span>
@@ -84,7 +87,10 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
             )}
           </>
         ) : (
-          <span className="text-slate-500">Move pointer over map for Lat/Lon, MGRS &amp; Bullseye</span>
+          <span className="text-slate-500">
+            <span className="hover-only">Move pointer over map for Lat/Lon, MGRS &amp; Bullseye</span>
+            <span className="touch-only">Tap the map for Lat/Lon, MGRS &amp; Bullseye</span>
+          </span>
         )}
       </div>
     </div>
