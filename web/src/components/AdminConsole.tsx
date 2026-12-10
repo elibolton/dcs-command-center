@@ -548,7 +548,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
         {insecureAdmin && (
           <div role="note" className="mb-3 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-200">
             This admin console is open over plain HTTP from another machine: your sign-in and session travel
-            unencrypted. Use the HTTPS address (Caddy or Cloudflare Tunnel, see README) for admin work.
+            unencrypted. Use the HTTPS address (Caddy or Cloudflare Tunnel, see docs/install.md) for admin work.
           </div>
         )}
         {offline && (

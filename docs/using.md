@@ -1,0 +1,120 @@
+# Using it
+
+## The map
+
+Open the Command Center's address in any browser. The server list at the top switches between your DCS
+servers; the search box finds a pilot, unit or Foothold zone.
+
+- **Tap or click a unit** for its details: type, pilot, altitude, speed, heading, fuel, and what it's
+  firing at. **Follow** keeps the map centred on it.
+- **Tap a missile or bomb** to see its launcher and target.
+- **Tap anywhere else on the map** for that point's coordinates (lat/long, MGRS, and bearing and range
+  from bullseye).
+- **Layers** (the stack button on the right) turn things on and off: aircraft, helicopters, ground,
+  naval, missiles, airbases, bullseye, SAM rings, trails, labels, F10 marks, the mission's drawings and
+  trigger zones, an MGRS grid, wind and weather, and the Foothold layers. You can also switch between
+  the dark map, satellite imagery and topographic maps.
+- **3D view** shows terrain, a tilted camera, aircraft at their real altitude and SAM coverage as domes.
+  Two-finger drag tilts it on a touch screen. It's slow on computers without a graphics card, and the
+  map says so.
+- **BRAA ruler** (press **R**, or the ruler button): measures bearing, range and altitude between two
+  points or units.
+- **Replay** (the clock button): scrub through the last hour on this server. Live updates continue in
+  the background; **Back to the live map** returns.
+- **Esc** closes panels and the ruler.
+
+On Foothold servers, the public map uses fog of war: red units only appear once blue detects them.
+[How it works](how-it-works.md#from-the-command-center-to-your-browser) explains what that means.
+
+### Foothold
+
+When a server runs Leka's Foothold, the map adds zones (coloured by owner, with their upgrade level),
+supply lines and front lines. The Foothold button opens the campaign panel: credits for each side,
+players online with their rank and unbanked credits, active JTACs and their laser codes, downed pilots
+waiting for rescue, side missions, and CTLD crates. Tap a zone for its strike brief: coordinates in the
+formats cockpit systems take, and what's defending it.
+
+### On an iPad or phone
+
+Everything works by touch. To install it as an app on an iPad or iPhone, open the map in Safari and tap
+**Share → Add to Home Screen**. It then opens full screen under its own icon.
+
+Use the HTTPS address if you have one: over plain HTTP it still works, but iPadOS won't keep the app's
+files for quick launch. The app only caches its own files, never positions, stats or admin data. After
+an update, close and reopen it once.
+
+## Stats
+
+The **Stats** page has a leaderboard (kills, flight hours, air, SAM and ground kills, landings), a
+profile for each pilot, and the recent combat log. Stats count across every server, from the first day
+the Command Center sees each pilot. The public pages don't show UCIDs or Discord IDs.
+
+## The admin console
+
+Sign in under **Admin** with the admin password. Sessions last 7 days on that browser.
+
+The top of the console shows the machine's CPU and memory, the Discord bot's state, the daily DCS
+update hour and the Command Center's version, with **Update now**.
+
+| Tab | What's there |
+| :--- | :--- |
+| **Servers & Scheduler** | One card per server: state, players, simulation frame rate, units, memory. Start, stop, restart, restart mission, pause. Per-server settings: Auto-Start on Boot, crash and freeze recovery, scheduled restarts (and whether to wait until empty), fog of war. A note when the server needs a restart to load a newer hook. The live chat bridge. |
+| **Missions & Backups** | `.miz` files in each server's `Missions` folder: load one, or upload a new one. **Backup Now**, and the list of backups. |
+| **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist and friendly-fire points. |
+| **Live dcs.log** | Each server's `dcs.log`, live, with search and filters. |
+
+With `ALONGSIDE_DCSSERVERBOT=true`, the start, stop, restart, update and recovery controls are hidden.
+See [Running alongside DCSServerBot](dcsserverbot.md).
+
+To change settings that Setup covers (password, Discord, servers), open **SETUP** at the top of the
+page, or run `Start-Guided-Setup.bat`.
+
+## Discord
+
+When the bot is set up, it keeps a status message for each server in your status channel, posts alerts
+in the alerts channel, and mirrors in-game chat both ways in the chat channel.
+
+Alerts include: server crashes and restarts, Foothold zone captures, downed pilots, players calling
+`-911`, and watchlisted players joining.
+
+### Slash commands
+
+| Command | Who | What it does |
+| :--- | :--- | :--- |
+| `/status [server]` | Everyone | Server and Foothold status, with a map link |
+| `/map [zone]` | Everyone | Link to the map, optionally zoomed to a zone |
+| `/brief <zone>` | Everyone | A Foothold zone's coordinates and defenders |
+| `/pilots` | Everyone | Who's flying, in what, their rank and unbanked credits |
+| `/leaderboard [metric]` | Everyone | Top 10 by kills, flight hours, air, SAM or ground kills, or landings |
+| `/stats <pilot>` | Everyone | A pilot's career stats |
+| `/linkme` | Everyone | A 10-minute code to link your Discord account to your DCS pilot |
+| `/server <action> [server_id]` | Admin | Start, stop, restart, restart the mission, or update DCS |
+| `/missions [server_id]` | Admin | List a server's missions |
+| `/loadmission <file> [server_id]` | Admin | Load a mission |
+| `/backup` | Admin | Make a backup now |
+| `/kick <pilot> [reason]` | Admin | Kick a player |
+| `/ban <target> <reason> [duration_hours]` | Admin | Ban on every server, permanently or for a time |
+| `/unban <ucid>` | Admin | Lift a ban |
+| `/watch <add\|remove\|list>` | Admin | The watchlist: alerts when these players join |
+| `/say <message> [server_id]` | Admin | Show a message in game, on screen and in chat |
+
+"Admin" means members with the Discord role set as `DISCORD_ADMIN_ROLE_ID`.
+
+## In-game commands
+
+Players type these in DCS chat. They start with `-`, or `!` when running alongside DCSServerBot (or
+whatever `CHAT_COMMAND_PREFIX` says).
+
+| Command | What it does |
+| :--- | :--- |
+| `-help` | Lists these commands, privately |
+| `-911 <message>` | Pages the admins in Discord with your server, name and message |
+| `-linkme <code>` | Links your DCS pilot to Discord, with the code from `/linkme`. Hidden from public chat. |
+| `-forgive` | Forgives a teamkill against you, within 60 seconds. The other player gets their points back. |
+
+### Friendly fire
+
+A teamkill adds points to the player responsible: 15 for killing another player, 5 for an AI unit. At
+20 points they're moved to spectators; at 30 they're kicked (both settings). Points fade by 10 a day, so
+one accident only brings a warning. Admins see everyone's points in the
+Moderation tab.

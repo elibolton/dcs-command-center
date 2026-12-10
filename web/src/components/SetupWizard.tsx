@@ -746,7 +746,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                       )
                     </>
                   )}
-                  . For players elsewhere, set up HTTPS first (README: &quot;Exposing Publicly Over HTTPS&quot;) and enter that address.
+                  . For players elsewhere, set up HTTPS first (docs/install.md: &quot;Reaching it from outside your network&quot;) and enter that address.
                 </p>
               </div>
 

@@ -1,0 +1,217 @@
+# How it works
+
+The DCS Command Center has four parts:
+
+1. **The map hook**: a Lua file in each DCS server's `Scripts\Hooks` folder. DCS loads it at startup.
+2. **The collector**: Lua code the hook hands to each mission as it loads, to read the mission's units
+   and Foothold data.
+3. **The Command Center**: a Node.js program running on the same Windows machine. It receives the data,
+   keeps the live picture, stores stats, serves the website, manages the DCS processes and runs the
+   Discord bot.
+4. **The web app**: the map, stats, admin console and setup pages, in your browser.
+
+```mermaid
+flowchart LR
+    subgraph DCS["Each DCS server"]
+        Mission["Mission scripting engine<br/>(collector runs here)"]
+        Hook["Map hook<br/>Scripts\Hooks\dcs-moving-map-hook.lua"]
+        Mission -- "units, events, Foothold" --> Hook
+    end
+    subgraph CC["DCS Command Center (Node.js)"]
+        Ingest["UDP receiver :41234"]
+        State["Live state + replay<br/>(memory)"]
+        DB["SQLite<br/>stats, bans, chat"]
+        Web["Web server + WebSocket :8080"]
+        Proc["Process manager, scheduler,<br/>backups, Discord bot"]
+    end
+    Hook -- "telemetry (UDP, token)" --> Ingest
+    Proc -- "commands (UDP, token)" --> Hook
+    Ingest --> State --> Web
+    State --> DB
+    Web --> Browser["Browsers"]
+    Proc --> Discord["Discord"]
+```
+
+## The map hook
+
+DCS loads every `.lua` file in `Saved Games\<server>\Scripts\Hooks` when the server starts. These
+"GameGUI hooks" are the supported way to extend a dedicated server. DCSServerBot and most server tools
+use the same folder. The map hook:
+
+- reads its settings from `dcs-moving-map-config.lua` next to it (server ID, name, ports, token),
+- opens two UDP sockets through the LuaSocket library that ships with DCS: one to send telemetry to the
+  Command Center, one to listen for commands from it,
+- registers callbacks with DCS: one that runs every simulation frame, and others for players joining,
+  chatting and leaving, and missions loading and ending.
+
+The per-frame work is small and spread out. The hook keeps a clock for each kind of data and only does
+the work that is due:
+
+| Data | How often | What |
+| :--- | :--- | :--- |
+| Aircraft and helicopters | every 1 s | position, altitude, speed, heading, fuel, damage, radar on/off |
+| Weapons in flight | every 0.5 s | missiles and bombs, their launcher and target |
+| Ground units and ships | every 5 s | position and type |
+| Mission info | every 2 s | mission name and clock, players and their slots, bullseye, weather |
+| Airbases and F10 marks | every 10 s | who owns each airbase, marks players placed |
+| Foothold | every 4 s | zones, credits, JTACs, CSAR, side missions, crates, support radios |
+| Events | every 0.5 s | shots, hits, kills, takeoffs, landings, ejections, crashes |
+| Detections | every 5 s | which units each side's radars, eyes and datalinks currently see |
+| Drawings and wind | every 60 s | the mission editor's drawings, trigger zones, wind at four altitudes |
+
+All of these are set in the hook's config file. Units go out in batches of 20 per packet, so every UDP
+packet stays small.
+
+Sockets are non-blocking: if the Command Center isn't running, packets are simply dropped and DCS
+carries on. Everything the hook does each frame runs inside `pcall`, Lua's error trap. If something
+fails, the error is written to `dcs.log` (at most every 30 seconds) and the frame continues. A bug in the
+hook can't stop the server.
+
+## The collector
+
+A GameGUI hook can see players and the server, but not units or mission scripts. Those live in the
+mission's own scripting engine, a separate Lua environment. DCS gives hooks one way in:
+`net.dostring_in("mission", code)`, which runs code in the mission's trigger environment. From there,
+`a_do_script` runs code in the scripting engine. That's the same path a trigger's "DO SCRIPT" action
+uses, and the same one DCSServerBot uses.
+
+When a mission loads, the hook sends the collector along that path. The collector is plain Lua: it
+doesn't use `io`, `os`, `lfs` or `require`, so it works with the stock, locked-down
+`MissionScripting.lua`. It defines a few read functions (for example "list aircraft") and registers an
+event listener, so shots, kills and landings are recorded as they happen. The hook then calls those
+functions on its timers and reads back their text results.
+
+The collector reads: `coalition`, `world`, `Unit`, `Group`, `Airbase`, `land`, `atmosphere`, `timer`,
+`coord`, trigger zones, `env.mission`, and, when Foothold is running, Foothold's `bc` object. It only writes in one case: when an
+admin sends a broadcast message, it shows it on screen with `trigger.action.outText`. It never changes
+units, flags, Foothold's state or anything else in the mission.
+
+If the collector can't be loaded (for example on an unusual DCS build), the hook says why in `dcs.log`
+and still sends what it can see itself: the mission name, clock and player list.
+
+## Telemetry from DCS to the Command Center
+
+Each packet is a small JSON message sent over UDP to `127.0.0.1:41234` (port and address are settings).
+It carries the server's ID, a sequence number and the shared token from `INGEST_TOKEN`.
+
+The Command Center:
+
+1. drops packets with the wrong token, or packets that don't parse, and counts both;
+2. checks each field and keeps the latest picture of every server in memory;
+3. adds trails, works out zone flips, Foothold alerts and "who can see what" for fog of war;
+4. records each server's last hour in memory for replay;
+5. writes career stats (flight time, kills, deaths, landings), chat and combat log to SQLite.
+
+Positions are never written to disk: the live picture and the replay live in memory only, and
+disappear when the Command Center restarts.
+
+## From the Command Center to your browser
+
+The website is served by the Command Center itself, on port 8080. When you open the map, the browser
+opens a WebSocket connection, gets a full snapshot of the selected server, then receives only the changes
+every half second. Between updates, the map moves aircraft smoothly along their heading and speed, so
+they don't jump once a second.
+
+Not everyone gets the same data:
+
+- **Fog of war.** On Foothold servers the public map hides red units until blue detects them (by radar,
+  sight, a JTAC, or because they fired), and shows their last known position afterwards. This is worked
+  out on the server, for each connection, before anything is sent. The hidden units never reach the
+  browser, so they can't be dug out of it. It can be set per server: off, hide red or hide blue.
+- **Admins** (signed in) get the full picture, player IDs, moderation data and the admin console.
+- **Public pages** never include player UCIDs or Discord IDs.
+
+## Commands from the Command Center to DCS
+
+When an admin kicks a player, sends a chat message, loads a mission or syncs the ban list, the Command
+Center sends a JSON command over UDP to that server's hook, on its own command port (41235, 41236, … one
+per server). The hook only listens on `127.0.0.1`, and ignores any command without the right token.
+
+The hook carries out commands with DCS's own server functions. These are the only things it will do:
+
+| Command | DCS function |
+| :--- | :--- |
+| Chat to everyone or one player | `net.send_chat`, `net.send_chat_to` |
+| On-screen broadcast | `trigger.action.outText` (through the collector) |
+| Kick, move to spectators | `net.kick`, `net.force_player_slot` |
+| Ban list | stored in the hook, checked in `onPlayerTryConnect` |
+| Load or restart a mission | `net.load_mission` |
+| Pause or unpause | `DCS.setPause` |
+| Set the chat command prefix | stored in the hook |
+
+Each command carries an ID. The hook answers with the result, so the console can say "kick confirmed"
+rather than guessing.
+
+Bans live in the Command Center's database and are sent to every server's hook. A banned player is
+turned away when they try to connect, on every server.
+
+## Managing the DCS processes
+
+On Windows, the Command Center can run the servers for you. Each server is listed in `servers.json`
+with the path to `DCS_server.exe` and its Saved Games folder name.
+
+- **Starting** runs `DCS_server.exe --norender --server -w <folder>`, detached, so DCS keeps running if
+  the Command Center stops or updates.
+- **Servers already running** when the Command Center starts are recognised by their command line and
+  adopted, never started twice. The scan repeats every 30 seconds.
+- **Stopping** first asks DCS to close normally and waits up to 20 seconds, then ends the process if it
+  hasn't. The console says which happened.
+- **Crash and freeze recovery** (optional, per server). After a crash, the server is started again. It
+  counts as frozen only when telemetry has stopped **and** DCS's CPU use has stayed flat for 60 seconds.
+  Otherwise it just posts an alert.
+- **Scheduled restarts** (optional) warn players in game 5 minutes and 1 minute ahead. They can wait
+  until the server is empty, confirmed by live data. Servers an admin stopped on purpose are skipped.
+- **DCS updates** run `DCS_updater.exe --quiet update`, then start the servers again one at a time,
+  15 seconds apart.
+
+With `ALONGSIDE_DCSSERVERBOT=true`, none of this runs: see
+[Running alongside DCSServerBot](dcsserverbot.md).
+
+## Storage
+
+Everything the Command Center keeps is in its own folder:
+
+| Where | What |
+| :--- | :--- |
+| `.env` | settings and secrets |
+| `servers.json` | your DCS servers |
+| `data\dcs-command.db` | SQLite: pilot stats, combat log, chat, bans, watchlist, Discord links, admin sessions |
+| `data\backups\` | backup archives |
+| `data\logs\` | self-update log |
+
+Chat and combat log entries older than 90 days are removed (both are settings). Career stats are kept.
+
+## Backups
+
+Every 6 hours (a setting), and whenever an admin asks, the Command Center makes a `.tar.gz` archive
+containing:
+
+- a consistent copy of the database,
+- a copy of every server's `Missions\Saves` folder, where Foothold keeps its campaign files and ranks.
+
+It keeps the newest 14. Making a backup only reads the save files. Restoring them is always done by hand,
+on purpose: see [Running it day to day](operations.md#restoring-a-backup).
+
+## Updates
+
+Two things update automatically, both optional:
+
+- **The Command Center** (`deploy\self-update.ps1`, run daily by a scheduled task, or from the console's
+  **Update now** button):
+  1. fetches the latest version from GitHub, builds it and restarts;
+  2. waits up to two minutes for the new version to answer;
+  3. if the build fails or the new version doesn't answer, puts the previous version back.
+
+  It refuses to run if files in the folder were edited by hand. DCS servers keep running throughout.
+- **The map hook**: every 10 minutes, the Command Center compares each server's
+  `dcs-moving-map-hook.lua` with its own copy, and replaces it if they differ. That's one file, written
+  safely (a temporary copy, then a rename), and only in servers that already have the hook's config file.
+  DCS loads the new hook at the server's next restart. Until then, the console shows that a restart is
+  waiting.
+
+## Discord
+
+The bot is part of the Command Center and only runs if you give it a bot token. It posts a status
+message per server and keeps it up to date, posts alerts (crashes, zone captures, CSAR, `-911` calls,
+watchlist joins), bridges a channel with in-game chat, and answers slash commands. Admin commands
+require the Discord role you choose.
