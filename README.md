@@ -110,12 +110,14 @@ cd dcs-command-center
 .\deploy\start-guided-setup.ps1
 ```
 
-This builds the app without touching any DCS folders and opens **`http://127.0.0.1:8080/?view=setup`**:
-1. **Step 1 — Discover & Backup:** Auto-detects all `Saved Games\DCS*` folders read-only and lets you take a 1-click `.tar.gz` snapshot of all existing `Missions\Saves\*.lua` Foothold campaigns.
-2. **Step 2 — Your DCS Servers:** Confirm display names, IDs, unique `commandPort` (`41235`, `41236`, `41237`…), and `DCS_server.exe` paths. (`Crash Auto-Recovery` defaults **OFF** until verified.)
-3. **Step 3 — Security & Network:** Set your `ADMIN_PASSWORD`, `PUBLIC_MAP_URL`, and auto-generated `INGEST_TOKEN`.
-4. **Step 4 — Discord Bot (Optional):** Paste your Discord Bot credentials or skip to test Web-only first.
-5. **Step 5 — Apply & Verify:** Writes `.env`, `servers.json`, and copies **only** `dcs-moving-map-hook.lua` + `dcs-moving-map-config.lua` into each server's `Scripts\Hooks\`. **Does not restart your running DCS servers.**
+This builds the app and opens Setup at **`http://127.0.0.1:8080/?view=setup`**. The first time, it asks for a one-time setup code, which is printed in the PowerShell window (and saved in `data\setup-code.txt`). Setup never stops or restarts DCS, and never changes missions, campaign saves, `MissionScripting.lua` or other hooks:
+1. **Find servers:** lists each `Saved Games\DCS*` folder (read-only), with an optional one-click backup of campaign saves.
+2. **Your servers:** whether DCSServerBot keeps running the servers (it's preselected when found) or the Command Center does; each server's name on the map and its short ID.
+3. **Access & network:** the admin password, and the map address used in Discord links (your network address is suggested). Ports and the telemetry token are under "advanced".
+4. **Discord (optional):** bot token and IDs, with a how-to and an invite link.
+5. **Review & apply:** shows what will change, and won't apply until everything is filled in correctly. It then writes `.env` and `servers.json`, adds the two map hook files to each server's `Scripts\Hooks`, and shows each server joining the map at its next restart.
+
+**Running Setup again** (to add a server or change a setting) starts from your current settings. It keeps everything it doesn't ask about, keeps the admin password and Discord token when those boxes are left blank, and keeps the telemetry token, so running servers stay on the map. When the Command Center already runs as a service, the launcher just opens Setup in it.
 
 ### 3. Register as an Auto-Starting Windows Service
 Press `Ctrl+C` in PowerShell, then open **PowerShell as Administrator**:

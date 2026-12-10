@@ -445,9 +445,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     if (p === '/api/setup/discover' && method === 'GET') {
+      const discovered = setupManager.discover();
       return sendJson(res, 200, {
-        ...setupManager.discover(),
-        suggestedToken: setupManager.generateToken(),
+        ...discovered,
+        // Someone re-running Setup has their admin password; on a first run the setup code is enough
+        runningAlongsideDcsServerBot: serverManager.externalControl,
         liveConnectedServers: state.getAllSummaries(),
       });
     }
@@ -473,6 +475,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const body = (await readJsonBody(req)) as unknown as SetupApplyPayload;
         if (!ENABLE_MOCK) {
           const submitted = typeof body.adminPassword === 'string' ? body.adminPassword.trim() : '';
+          if (submitted && submitted.length < 8) {
+            return sendJson(res, 400, { ok: false, error: 'Choose an admin password of at least 8 characters.' });
+          }
           if (!submitted) {
             if (!adminPassword) {
               return sendJson(res, 400, {
@@ -485,13 +490,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             body.adminPassword = adminPassword;
           }
         }
-        const result = setupManager.applySetup(body, serverManager.getConfigs());
+        const { effectiveIngestToken, ...result } = setupManager.applySetup(body, serverManager.getConfigs());
         let sessionToken: string | undefined;
         // Hot-reload servers, UDP ingest/command token, and admin password live in production mode
         if (!ENABLE_MOCK) {
-          if (body.ingestToken !== undefined) {
-            udpIngest.setToken(body.ingestToken.trim());
-            commandBridge.setToken(body.ingestToken.trim());
+          if (effectiveIngestToken !== (process.env.INGEST_TOKEN ?? '')) {
+            udpIngest.setToken(effectiveIngestToken);
+            commandBridge.setToken(effectiveIngestToken);
+            process.env.INGEST_TOKEN = effectiveIngestToken;
           }
           if (body.adminPassword && body.adminPassword.trim()) {
             const newPassword = body.adminPassword.trim();

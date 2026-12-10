@@ -1,50 +1,75 @@
 ﻿# =============================================================================
-# DCS Command Center — Zero-Disruption Guided Setup Launcher (Windows Server 2025)
+# DCS Command Center - Guided Setup launcher (Windows Server 2025)
 #
-# SAFE FOR LIVE FOOTHOLD SERVERS:
-#   * Does NOT modify any Saved Games\DCS* folders yet
-#   * Does NOT touch Missions\Saves\, .miz files, or MissionScripting.lua
-#   * Does NOT stop or restart any running DCS_server.exe processes
-#   * Opens the visual 5-step Guided Setup Wizard in your browser
+# Opens the Guided Setup in your browser. Safe on live servers: it does not stop or restart DCS, and does
+# not change missions, campaign saves, MissionScripting.lua or other hooks. Setup itself only adds the two
+# map hook files to each server's Scripts\Hooks folder and writes the Command Center's .env / servers.json.
+#
+#   .\deploy\start-guided-setup.ps1            # first install, or re-run Setup later
+#   .\deploy\start-guided-setup.ps1 -Port 8090 # if 8080 is taken
 # =============================================================================
 param(
-    [int]$Port = 8080
+    [int]$Port = 0
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
-Write-Host "=== DCS Command Center — Safe Guided Setup ===" -ForegroundColor Cyan
+Write-Host "=== DCS Command Center - Guided Setup ===" -ForegroundColor Cyan
 
-$nodePath = (Get-Command node -ErrorAction SilentlyContinue).Source
-if (-not $nodePath) {
-    throw "Node.js 24+ is required. Download from https://nodejs.org/ and re-run."
+# The port: -Port, else PORT in an existing .env, else 8080
+if ($Port -eq 0) {
+    $Port = 8080
+    if (Test-Path ".env") {
+        $m = Select-String -Path ".env" -Pattern "^\s*PORT\s*=\s*['""]?(\d+)" | Select-Object -First 1
+        if ($m) { $Port = [int]$m.Matches[0].Groups[1].Value }
+    }
 }
-Write-Host "Node detected: $(node -v)" -ForegroundColor Green
+$setupUrl = "http://127.0.0.1:$Port/?view=setup"
+
+# Already running as the DCSCommandCenter service? Then Setup is just a page in it.
+$task = Get-ScheduledTask -TaskName "DCSCommandCenter" -ErrorAction SilentlyContinue
+if ($task -and $task.State -eq "Running") {
+    Write-Host "The Command Center is already running, so Setup opens in it." -ForegroundColor Green
+    Write-Host "Sign in with your admin password when asked." -ForegroundColor DarkGray
+    Start-Process $setupUrl
+    exit 0
+}
+
+# Node.js 24 or newer
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCmd) {
+    throw "Node.js 24 or newer is needed. Install the LTS version from https://nodejs.org/ and run this again."
+}
+$nodeVersion = (node -v).TrimStart("v")
+if ([int]($nodeVersion.Split(".")[0]) -lt 24) {
+    throw "Node.js $nodeVersion is too old: version 24 or newer is needed. Install the LTS version from https://nodejs.org/."
+}
+Write-Host "Node.js $nodeVersion" -ForegroundColor Green
 
 if (-not (Test-Path "node_modules")) {
-    Write-Host "`nInstalling dependencies..." -ForegroundColor Yellow
-    npm install
+    Write-Host "`nInstalling packages (first run only)..." -ForegroundColor Yellow
+    npm ci --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "Installing packages failed (see above)." }
 }
 
-if (-not (Test-Path "server\dist\index.js") -or -not (Test-Path "web\dist\index.html")) {
-    Write-Host "`nBuilding production bundle..." -ForegroundColor Yellow
-    npm run build
-}
+# Always build, so a 'git pull' since the last build is included
+Write-Host "`nBuilding..." -ForegroundColor Yellow
+npm run build
+if ($LASTEXITCODE -ne 0) { throw "The build failed (see above)." }
 
 $env:PORT = "$Port"
 $env:MOCK_DCS = "false"
 
-$setupUrl = "http://127.0.0.1:$Port/?view=setup"
-Write-Host "`nStarting Guided Setup Wizard at $setupUrl" -ForegroundColor Green
-Write-Host "Your running DCS Foothold servers will NOT be modified or restarted." -ForegroundColor Cyan
-Write-Host "Press Ctrl+C after finishing setup, then run: .\deploy\install-windows.ps1 -SkipHooks`n" -ForegroundColor DarkGray
+Write-Host "`nSetup opens in your browser: $setupUrl" -ForegroundColor Green
+Write-Host "First time? It asks for a one-time setup code: look for 'setup code' in the lines below." -ForegroundColor Cyan
+Write-Host "When Setup is done, press Ctrl+C here and follow the 'Next steps' it shows.`n" -ForegroundColor DarkGray
 
-# Open browser after short delay
+# Open the browser once the server has had a moment to start
 Start-Job -ScriptBlock {
     param($u)
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 3
     Start-Process $u
 } -ArgumentList $setupUrl | Out-Null
 

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title DCS Command Center — Guided Setup
+title DCS Command Center - Guided Setup
 cd /d "%~dp0"
 echo Launching DCS Command Center Guided Setup...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0deploy\start-guided-setup.ps1" %*
