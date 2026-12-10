@@ -23,6 +23,8 @@ export interface DcsCommandPayload {
   bans?: Record<string, string>;
   missionPath?: string;
   paused?: boolean;
+  /** Set by sendCommandAcked; the hook echoes it back in a cmd_ack packet. */
+  cmdId?: string;
   /** Multi-part sync_bans: all parts of one sync share a syncId. */
   syncId?: number;
   part?: number;
@@ -60,7 +62,61 @@ export class DcsCommandBridge {
   // Seeded from the clock so ids from a previous Command Center run never collide with a hook's staged sync
   private syncCounter = Math.floor(Date.now() / 1000) % 1_000_000_000;
 
+  private pendingAcks = new Map<string, (ack: { ok: boolean; detail?: string } | null) => void>();
+  private ackCounter = 0;
+
   constructor(private token?: string) {}
+
+  /** Called when a cmd_ack packet arrives from a hook. */
+  public handleAck(serverId: string, ack: { cmdId: string; ok: boolean; detail?: string }): void {
+    const key = `${serverId}:${ack.cmdId}`;
+    const resolve = this.pendingAcks.get(key);
+    if (resolve) {
+      this.pendingAcks.delete(key);
+      resolve(ack);
+    }
+  }
+
+  /**
+   * Sends a command and waits briefly for the hook to confirm it ran (e.g. the player was found).
+   * With no confirmation the result is still ok — UDP may have delivered it to a hook too old to
+   * acknowledge — but `acked` is false and the detail says it is unconfirmed.
+   */
+  public async sendCommandAcked(
+    serverId: string,
+    cmd: DcsCommandPayload,
+    timeoutMs = 4000
+  ): Promise<{ ok: boolean; simulated: boolean; acked: boolean; detail: string }> {
+    const cmdId = `${Date.now().toString(36)}-${(++this.ackCounter).toString(36)}`;
+    const key = `${serverId}:${cmdId}`;
+    const waiter = new Promise<{ ok: boolean; detail?: string } | null>((resolve) => {
+      this.pendingAcks.set(key, resolve);
+      setTimeout(() => {
+        if (this.pendingAcks.delete(key)) resolve(null);
+      }, timeoutMs).unref?.();
+    });
+    const sent = this.sendCommand(serverId, { ...cmd, cmdId });
+    if (!sent.ok || sent.simulated) {
+      this.pendingAcks.get(key)?.(null);
+      this.pendingAcks.delete(key);
+      return { ...sent, acked: sent.simulated };
+    }
+    const ack = await waiter;
+    if (!ack) {
+      return {
+        ok: true,
+        simulated: false,
+        acked: false,
+        detail: `Sent ${cmd.action} to ${serverId}, but DCS did not confirm it (server busy, hook not updated, or token mismatch).`,
+      };
+    }
+    return {
+      ok: ack.ok,
+      simulated: false,
+      acked: true,
+      detail: ack.ok ? `${cmd.action} confirmed by ${serverId}` : ack.detail || `${cmd.action} failed on ${serverId}`,
+    };
+  }
 
   public setToken(token?: string): void {
     this.token = token || undefined;

@@ -585,8 +585,9 @@ export class DcsDiscordBot {
         return;
       }
       if (action === 'restart_mission') {
-        const res = this.commandBridge.sendCommand(serverId, { action: 'restart_mission' });
-        await interaction.reply({ content: `${res.ok ? '✅' : '❌'} ${res.detail}` });
+        await interaction.deferReply();
+        const res = await this.commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' });
+        await interaction.editReply({ content: clip(`${res.ok ? (res.acked ? '✅' : '📨') : '❌'} ${res.detail}`, 2000) });
         return;
       }
       // Start/stop/restart can take well over Discord's 3-second reply window (graceful stop waits for exit)
@@ -604,8 +605,20 @@ export class DcsDiscordBot {
     if (name === 'kick') {
       const pilot = interaction.options.getString('pilot', true);
       const reason = interaction.options.getString('reason') || 'Kicked via Discord';
-      this.commandBridge.broadcastToAll({ action: 'kick', target: pilot, reason });
-      await interaction.reply({ content: `👢 Dispatched kick for **${pilot}** (${reason}).` });
+      await interaction.deferReply();
+      // Ask every server; report which one actually had (and kicked) the pilot
+      const ids = this.serverManager.getConfigs().map((c) => c.serverId);
+      const results = await Promise.all(
+        ids.map(async (id) => ({ id, res: await this.commandBridge.sendCommandAcked(id, { action: 'kick', target: pilot, reason }) }))
+      );
+      const kickedOn = results.filter((r) => r.res.ok && r.res.acked).map((r) => r.id);
+      const unconfirmed = results.filter((r) => r.res.ok && !r.res.acked).map((r) => r.id);
+      const content = kickedOn.length
+        ? `👢 Kicked **${pilot}** from ${kickedOn.map((id) => `**${id}**`).join(', ')} (${reason}).`
+        : unconfirmed.length
+          ? `📨 Kick for **${pilot}** sent to ${unconfirmed.join(', ')}, but no server confirmed it.`
+          : `❌ **${pilot}** is not on any server (match the exact in-game name).`;
+      await interaction.editReply({ content: clip(content, 2000) });
       return;
     }
 
@@ -708,8 +721,16 @@ export class DcsDiscordBot {
         await interaction.reply({ content: clip(content, 2000), ephemeral: true });
         return;
       }
-      const res = this.commandBridge.sendCommand(serverId, { action: 'load_mission', missionPath: match.fullPath });
-      await interaction.reply({ content: `${res.ok ? '✅' : '❌'} Loading \`${match.name}\` on **${serverId}**` });
+      await interaction.deferReply();
+      const res = await this.commandBridge.sendCommandAcked(serverId, { action: 'load_mission', missionPath: match.fullPath });
+      await interaction.editReply({
+        content: clip(
+          res.ok
+            ? `${res.acked ? '✅' : '📨'} Loading \`${match.name}\` on **${serverId}**${res.acked ? '' : ' (not confirmed by DCS)'}`
+            : `❌ ${res.detail}`,
+          2000
+        ),
+      });
       return;
     }
 

@@ -1265,12 +1265,16 @@ local function pollIncomingCommands()
                 logDebug("Dropped unauthorized command packet.")
             else
                 local action = cmd.action
+                -- Result reported back to the Command Center when the command carries a cmdId
+                local ackOk, ackDetail = true, nil
                 if action == "send_chat" and cmd.message then
                     pcall(net.send_chat, tostring(cmd.message), true)
                 elseif action == "send_chat_to" and cmd.target and cmd.message then
                     local pid = findPlayerId(cmd.target)
                     if pid then
                         pcall(net.send_chat_to, tostring(cmd.message), pid)
+                    else
+                        ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
                     end
                 elseif action == "broadcast" and cmd.message then
                     local msg = tostring(cmd.message):gsub("\\", "\\\\"):gsub("'", "\\'")
@@ -1280,14 +1284,26 @@ local function pollIncomingCommands()
                 elseif action == "kick" and cmd.target then
                     local pid = findPlayerId(cmd.target)
                     if pid then
-                        pcall(net.kick, pid, tostring(cmd.reason or "Kicked by server admin"))
-                        logInfo("Kicked player " .. tostring(cmd.target))
+                        local okK, errK = pcall(net.kick, pid, tostring(cmd.reason or "Kicked by server admin"))
+                        if okK then
+                            logInfo("Kicked player " .. tostring(cmd.target))
+                        else
+                            ackOk, ackDetail = false, "Kick failed: " .. tostring(errK)
+                        end
+                    else
+                        ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
                     end
                 elseif action == "spectate" and cmd.target then
                     local pid = findPlayerId(cmd.target)
                     if pid then
-                        pcall(net.force_player_slot, pid, 0, "")
-                        logInfo("Moved player to spectators: " .. tostring(cmd.target))
+                        local okS, errS = pcall(net.force_player_slot, pid, 0, "")
+                        if okS then
+                            logInfo("Moved player to spectators: " .. tostring(cmd.target))
+                        else
+                            ackOk, ackDetail = false, "Move to spectators failed: " .. tostring(errS)
+                        end
+                    else
+                        ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
                     end
                 elseif action == "ban_ucid" and cmd.ucid then
                     local ucid = tostring(cmd.ucid)
@@ -1333,15 +1349,36 @@ local function pollIncomingCommands()
                     end
                 elseif action == "load_mission" and cmd.missionPath then
                     logInfo("Loading mission: " .. tostring(cmd.missionPath))
-                    pcall(net.load_mission, tostring(cmd.missionPath))
+                    local okL, resL = pcall(net.load_mission, tostring(cmd.missionPath))
+                    if not okL or resL == false then
+                        ackOk, ackDetail = false, "DCS refused to load " .. tostring(cmd.missionPath) .. (okL and "" or (": " .. tostring(resL)))
+                    end
                 elseif action == "restart_mission" then
                     local okF, fname = pcall(DCS.getMissionFilename)
                     if okF and fname and fname ~= "" then
                         logInfo("Restarting current mission: " .. tostring(fname))
-                        pcall(net.load_mission, fname)
+                        local okL, resL = pcall(net.load_mission, fname)
+                        if not okL or resL == false then
+                            ackOk, ackDetail = false, "DCS refused to reload " .. tostring(fname)
+                        end
+                    else
+                        ackOk, ackDetail = false, "No mission is loaded"
                     end
                 elseif action == "set_pause" then
-                    pcall(DCS.setPause, cmd.paused == true)
+                    local okP = pcall(DCS.setPause, cmd.paused == true)
+                    if not okP then ackOk, ackDetail = false, "Pause command failed" end
+                elseif action ~= "send_chat" and action ~= "broadcast" and action ~= "ban_ucid"
+                    and action ~= "unban_ucid" and action ~= "sync_bans" then
+                    ackOk, ackDetail = false, "Unknown or incomplete command: " .. tostring(action)
+                end
+                if cmd.cmdId ~= nil then
+                    sendJsonPacket({
+                        type = "cmd_ack",
+                        cmdId = tostring(cmd.cmdId),
+                        action = tostring(action),
+                        ok = ackOk,
+                        detail = ackDetail,
+                    })
                 end
             end
         end

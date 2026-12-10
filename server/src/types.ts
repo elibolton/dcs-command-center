@@ -492,7 +492,8 @@ export interface UdpBasePacket {
     | 'foothold_meta'
     | 'foothold_zones'
     | 'mission_reset'
-    | 'server_offline';
+    | 'server_offline'
+    | 'cmd_ack';
   seq: number;
   batchId?: number;
   batchIndex?: number;

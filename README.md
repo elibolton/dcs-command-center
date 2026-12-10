@@ -137,6 +137,8 @@ map.yourdomain.com {
 }
 ```
 
+The shipped Caddyfile also adds security headers and has an optional, commented-out block that limits `/api/admin/*` and `/api/setup/*` to IP addresses you trust.
+
 Or point a **Cloudflare Tunnel** (`cloudflared`) at `http://127.0.0.1:8080` — no router port-forwarding required.
 
 ---
@@ -188,7 +190,12 @@ See **[deploy/.env.example](deploy/.env.example)** and **[deploy/servers.example
 | `SERVERS_CONFIG` | `./servers.json` | Path to managed DCS server instances JSON |
 | `DB_PATH` | `./data/dcs-command.db` | Persistent SQLite database path |
 | `BACKUP_INTERVAL_HOURS` | `6` | Automated Foothold saves + DB backup interval |
-| `TK_KICK_THRESHOLD` | `30` | Friendly-fire point threshold for auto-kick (50% = auto-spectate) |
+| `BACKUP_KEEP` | `14` | Number of backup archives kept |
+| `TK_KICK_THRESHOLD` | `30` | Friendly-fire points that trigger an auto-kick |
+| `TK_SPECTATE_THRESHOLD` | `20` | Friendly-fire points that move a player to spectators |
+| `TK_DECAY_PER_DAY` | `10` | Friendly-fire points forgiven per day (`0` = never) |
+| `ADMIN_SESSION_HOURS` | `168` | How long an admin web sign-in lasts |
+| `CHAT_RETENTION_DAYS` / `COMBAT_RETENTION_DAYS` | `90` | Chat / combat log history kept (`0` = forever); career stats are always kept |
 | `DISCORD_TOKEN` / `DISCORD_CLIENT_ID` | *(empty)* | Enables the built-in Discord bot when set |
 | `DISCORD_GUILD_ID` / `DISCORD_ADMIN_ROLE_ID` | *(empty)* | Guild for instant slash-command sync + Admin role gate |
 | `DISCORD_STATUS_CHANNEL_ID` / `DISCORD_ALERTS_CHANNEL_ID` / `DISCORD_CHAT_CHANNEL_ID` | *(empty)* | Channels for live status embeds, alerts, and chat bridge |

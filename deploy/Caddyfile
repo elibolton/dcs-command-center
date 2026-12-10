@@ -2,5 +2,26 @@
 # Caddy automatically provisions free Let's Encrypt HTTPS + WebSocket (wss://)
 map.yourdomain.com {
     encode gzip
+
+    header {
+        # Browsers must only use HTTPS for this site from now on
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # --- Optional: only allow the admin console & setup APIs from trusted IPs --------------------
+    # The admin API is password-protected and rate-limited either way. If you only administer the
+    # servers from known locations, uncomment this block and list your home/VPN IPs (CIDR ok) to
+    # hide it from the rest of the internet entirely. The public map and stats stay open.
+    #
+    # @admin_untrusted {
+    #     path /api/admin/* /api/setup/*
+    #     not remote_ip 203.0.113.10 198.51.100.0/24
+    # }
+    # respond @admin_untrusted "Forbidden" 403
+
     reverse_proxy 127.0.0.1:8080
 }

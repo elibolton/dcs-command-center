@@ -157,6 +157,26 @@ function recordLoginFailure(ip: string): void {
   }
 }
 
+/**
+ * The real client address for rate limiting. Behind Caddy or a Cloudflare Tunnel every request comes
+ * from 127.0.0.1, which would make all visitors share one bucket (one attacker could lock the admin
+ * out). Forwarded headers are only trusted when the direct peer is this machine.
+ */
+function clientIp(req: http.IncomingMessage): string {
+  const peer = req.socket.remoteAddress ?? 'unknown';
+  const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  if (!isLoopback) return peer;
+  const cf = req.headers['cf-connecting-ip'];
+  if (typeof cf === 'string' && cf.trim()) return cf.trim();
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    // The right-most entry was added by our own proxy; anything left of it is client-supplied
+    const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return peer;
+}
+
 function isAdminAuthorized(req: http.IncomingMessage): boolean {
   // Local mock/dev mode without a password stays open for convenience.
   if (!adminPassword && ENABLE_MOCK) return true;
@@ -346,6 +366,7 @@ state.setHooks({
   onServerOnline: (serverId) => {
     commandBridge.syncBans(db.getBanMap(), serverId);
   },
+  onCommandAck: (serverId, ack) => commandBridge.handleAck(serverId, ack),
 });
 
 scheduler.setNotifier((title, detail) => {
@@ -535,7 +556,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   if (p === '/api/admin/login' && method === 'POST') {
-    const ip = req.socket.remoteAddress ?? 'unknown';
+    const ip = clientIp(req);
     if (loginBlocked(ip)) {
       return sendJson(res, 429, { ok: false, error: 'Too many failed attempts — try again in 15 minutes.' });
     }
@@ -705,13 +726,13 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         });
       }
       if (action === 'restart_mission') {
-        return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'restart_mission' }));
+        return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' }));
       }
       if (action === 'load_mission') {
         return sendJson(
           res,
           200,
-          commandBridge.sendCommand(serverId, {
+          await commandBridge.sendCommandAcked(serverId, {
             action: 'load_mission',
             missionPath: String(body.missionPath ?? ''),
           })
@@ -721,7 +742,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return sendJson(
           res,
           200,
-          commandBridge.sendCommand(serverId, { action: 'set_pause', paused: action === 'pause' })
+          await commandBridge.sendCommandAcked(serverId, { action: 'set_pause', paused: action === 'pause' })
         );
       }
       return sendJson(res, 400, { ok: false, detail: `Unsupported action: ${action}` });
@@ -786,7 +807,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         const filename = String(body.filename ?? '');
         const match = missionManager.listMissions(serverId).find((m) => m.name === filename);
         if (!match) return sendJson(res, 404, { ok: false, error: 'Mission file not found' });
-        const cmdRes = commandBridge.sendCommand(serverId, {
+        const cmdRes = await commandBridge.sendCommandAcked(serverId, {
           action: 'load_mission',
           missionPath: match.fullPath,
         });
@@ -875,14 +896,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       const serverId = String(body.serverId ?? '');
       const target = String(body.target ?? '');
       const reason = String(body.reason ?? 'Kicked by server admin');
-      return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'kick', target, reason }));
+      return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'kick', target, reason }));
     }
 
     if (p === '/api/admin/spectate' && method === 'POST') {
       const body = await readJsonBody(req);
       const serverId = String(body.serverId ?? '');
       const target = String(body.target ?? '');
-      return sendJson(res, 200, commandBridge.sendCommand(serverId, { action: 'spectate', target }));
+      return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'spectate', target }));
     }
 
     // Bans (Permanent & Temporary)
@@ -976,7 +997,13 @@ process.on('unhandledRejection', (reason) => {
   console.error('[Process] Unhandled promise rejection:', reason);
 });
 
-process.on('SIGINT', async () => {
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Process] ${signal} received — shutting down (DCS servers keep running).`);
+  // Never hang on a stuck connection or timer: exit regardless after 8s
+  setTimeout(() => process.exit(0), 8000).unref();
   clearInterval(banSyncTimer);
   clearInterval(maintenanceTimer);
   mockSim?.stop();
@@ -984,12 +1011,29 @@ process.on('SIGINT', async () => {
   backupManager.close();
   serverManager.close();
   discordBot.close();
-  commandBridge.close();
   wsHub.close();
-  db.close();
-  await udpIngest.close();
-  httpServer.close(() => process.exit(0));
-});
+  // Stop accepting requests and drop idle keep-alive sockets, then close storage last
+  await new Promise<void>((resolve) => {
+    httpServer.close(() => resolve());
+    httpServer.closeIdleConnections();
+    setTimeout(() => {
+      httpServer.closeAllConnections();
+      resolve();
+    }, 3000).unref();
+  });
+  await udpIngest.close().catch(() => undefined);
+  commandBridge.close();
+  try {
+    db.close();
+  } catch {
+    // already closed
+  }
+  process.exit(0);
+}
+// SIGTERM: service managers / `kill`; SIGBREAK: Ctrl+Break in a Windows console
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+  process.on(sig, () => void shutdown(sig));
+}
 
 main().catch((err) => {
   console.error('Fatal server startup error:', err);

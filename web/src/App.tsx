@@ -1,18 +1,54 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AdminConsole } from './components/AdminConsole';
-import { CockpitStrip } from './components/CockpitStrip';
-import { CoordBar } from './components/CoordBar';
-import { EventFeed } from './components/EventFeed';
-import { FootholdPanel } from './components/FootholdPanel';
-import { LayerPanel } from './components/LayerPanel';
-import { SetupWizard } from './components/SetupWizard';
-import { StatsView } from './components/StatsView';
-import { RulerState, TacticalMap } from './components/TacticalMap';
-import { TopBar } from './components/TopBar';
-import { UnitInspector } from './components/UnitInspector';
-import { ZoneStrikeBrief } from './components/ZoneStrikeBrief';
-import { useTelemetry } from './hooks/useTelemetry';
-import { AppView, BasemapMode, FootholdZone, LatLon, LayerFilters, UnitState } from './types';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { CockpitStrip } from "./components/CockpitStrip";
+import { CoordBar } from "./components/CoordBar";
+import { EventFeed } from "./components/EventFeed";
+import { FootholdPanel } from "./components/FootholdPanel";
+import { LayerPanel } from "./components/LayerPanel";
+import type { RulerState } from "./components/TacticalMap";
+import { TopBar } from "./components/TopBar";
+import { UnitInspector } from "./components/UnitInspector";
+import { ZoneStrikeBrief } from "./components/ZoneStrikeBrief";
+import { useTelemetry } from "./hooks/useTelemetry";
+import {
+  AppView,
+  BasemapMode,
+  FootholdZone,
+  LatLon,
+  LayerFilters,
+  UnitState,
+} from "./types";
+
+// Split the heavy views (MapLibre/WebGL, admin, setup) into their own chunks so each page only
+// downloads what it shows; the Setup and Admin pages no longer pull in the whole map engine.
+const TacticalMap = lazy(() =>
+  import("./components/TacticalMap").then((m) => ({ default: m.TacticalMap })),
+);
+const AdminConsole = lazy(() =>
+  import("./components/AdminConsole").then((m) => ({
+    default: m.AdminConsole,
+  })),
+);
+const SetupWizard = lazy(() =>
+  import("./components/SetupWizard").then((m) => ({ default: m.SetupWizard })),
+);
+const StatsView = lazy(() =>
+  import("./components/StatsView").then((m) => ({ default: m.StatsView })),
+);
+
+function ViewLoading() {
+  return (
+    <div className="absolute inset-0 top-16 flex items-center justify-center text-xs uppercase tracking-wider text-slate-500">
+      Loading…
+    </div>
+  );
+}
 
 const DEFAULT_FILTERS: LayerFilters = {
   blue: true,
@@ -35,18 +71,20 @@ const DEFAULT_FILTERS: LayerFilters = {
 };
 
 function getInitialViewFromUrl(): AppView {
-  const viewParam = new URLSearchParams(window.location.search).get('view');
-  if (viewParam === 'stats' || viewParam === 'admin' || viewParam === 'setup') {
+  const viewParam = new URLSearchParams(window.location.search).get("view");
+  if (viewParam === "stats" || viewParam === "admin" || viewParam === "setup") {
     return viewParam;
   }
-  return 'map';
+  return "map";
 }
 
 export function App() {
   const telemetry = useTelemetry();
   const [activeView, setActiveView] = useState<AppView>(getInitialViewFromUrl);
-  const [hasVisitedMap, setHasVisitedMap] = useState<boolean>(() => getInitialViewFromUrl() === 'map');
-  const [basemap, setBasemap] = useState<BasemapMode>('dark');
+  const [hasVisitedMap, setHasVisitedMap] = useState<boolean>(
+    () => getInitialViewFromUrl() === "map",
+  );
+  const [basemap, setBasemap] = useState<BasemapMode>("dark");
   const [filters, setFilters] = useState<LayerFilters>(DEFAULT_FILTERS);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
   const [selectedZoneName, setSelectedZoneName] = useState<string | null>(null);
@@ -70,21 +108,21 @@ export function App() {
   // Lazy-mount WebGL map only once the user actually opens the Map view.
   // Keeps Setup / Admin / Stats at ~0% CPU on GPU-less Windows VMs (Proxmox/RDP).
   useEffect(() => {
-    if (activeView === 'map' && !hasVisitedMap) {
+    if (activeView === "map" && !hasVisitedMap) {
       setHasVisitedMap(true);
     }
     // Keep URL ?view= in sync so leaving Setup clears ?view=setup even across browser refreshes
     try {
       const url = new URL(window.location.href);
-      const current = url.searchParams.get('view');
-      if (activeView === 'map') {
+      const current = url.searchParams.get("view");
+      if (activeView === "map") {
         if (current) {
-          url.searchParams.delete('view');
-          window.history.replaceState({}, '', url.toString());
+          url.searchParams.delete("view");
+          window.history.replaceState({}, "", url.toString());
         }
       } else if (current !== activeView) {
-        url.searchParams.set('view', activeView);
-        window.history.replaceState({}, '', url.toString());
+        url.searchParams.set("view", activeView);
+        window.history.replaceState({}, "", url.toString());
       }
     } catch {
       // ignore history errors
@@ -96,7 +134,7 @@ export function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
 
-    const serverParam = params.get('server');
+    const serverParam = params.get("server");
     if (
       serverParam &&
       !deepLinkAppliedRef.current.server &&
@@ -109,15 +147,26 @@ export function App() {
       }
     }
 
-    const zoneParam = params.get('zone');
-    if (zoneParam && !deepLinkAppliedRef.current.zone && telemetry.foothold?.zones.length) {
+    const zoneParam = params.get("zone");
+    if (
+      zoneParam &&
+      !deepLinkAppliedRef.current.zone &&
+      telemetry.foothold?.zones.length
+    ) {
       const match = telemetry.foothold.zones.find(
-        (z) => z.name.toLowerCase() === zoneParam.toLowerCase() || z.name.toLowerCase().includes(zoneParam.toLowerCase())
+        (z) =>
+          z.name.toLowerCase() === zoneParam.toLowerCase() ||
+          z.name.toLowerCase().includes(zoneParam.toLowerCase()),
       );
       if (match) {
         deepLinkAppliedRef.current.zone = true;
         setSelectedZoneName(match.name);
-        setFlyToTarget({ lat: match.lat, lon: match.lon, zoom: 9.8, ts: Date.now() });
+        setFlyToTarget({
+          lat: match.lat,
+          lon: match.lon,
+          zoom: 9.8,
+          ts: Date.now(),
+        });
       }
     }
   }, [telemetry]);
@@ -125,16 +174,20 @@ export function App() {
   // Keyboard shortcuts: R = toggle BRAA ruler, Escape = exit ruler / close drawers
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (activeView !== 'map') return;
-      if (e.key === 'r' || e.key === 'R') {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement
+      )
+        return;
+      if (activeView !== "map") return;
+      if (e.key === "r" || e.key === "R") {
         setRuler((prev) => ({
           active: !prev.active,
           start: null,
           end: null,
           liveCursor: null,
         }));
-      } else if (e.key === 'Escape') {
+      } else if (e.key === "Escape") {
         setRuler({ active: false, start: null, end: null, liveCursor: null });
         setSelectedUnitId(null);
         setSelectedZoneName(null);
@@ -142,8 +195,8 @@ export function App() {
         setFollowUnit(false);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeView]);
 
   const handleToggleFilter = useCallback((key: keyof LayerFilters) => {
@@ -159,11 +212,11 @@ export function App() {
       setFollowUnit(false);
       telemetry.subscribe(serverId);
     },
-    [telemetry]
+    [telemetry],
   );
 
   const handleJumpToUnit = useCallback((unit: UnitState) => {
-    setActiveView('map');
+    setActiveView("map");
     setSelectedZoneName(null);
     setFootholdPanelOpen(false);
     setSelectedUnitId(unit.id);
@@ -171,7 +224,7 @@ export function App() {
   }, []);
 
   const handleSelectZoneFromPanel = useCallback((zone: FootholdZone) => {
-    setActiveView('map');
+    setActiveView("map");
     setSelectedUnitId(null);
     setFollowUnit(false);
     setFootholdPanelOpen(false);
@@ -182,7 +235,7 @@ export function App() {
   const handleSelectUnitId = useCallback(
     (id: string | null) => {
       if (id) {
-        setActiveView('map');
+        setActiveView("map");
         setSelectedZoneName(null);
         setFootholdPanelOpen(false);
         const u = telemetry.units.get(id);
@@ -194,12 +247,16 @@ export function App() {
       }
       setSelectedUnitId(id);
     },
-    [telemetry.units]
+    [telemetry.units],
   );
 
   const handleCursorMove = useCallback((pos: LatLon | null) => {
     setCursor(pos);
-    setRuler((prev) => (prev.active && prev.start && !prev.end ? { ...prev, liveCursor: pos } : prev));
+    setRuler((prev) =>
+      prev.active && prev.start && !prev.end
+        ? { ...prev, liveCursor: pos }
+        : prev,
+    );
   }, []);
 
   const handleRulerClick = useCallback((pos: LatLon) => {
@@ -211,61 +268,72 @@ export function App() {
     });
   }, []);
 
-  const selectedUnit = selectedUnitId ? telemetry.units.get(selectedUnitId) ?? null : null;
-  const myUnit = myUnitId ? telemetry.units.get(myUnitId) ?? null : null;
+  const selectedUnit = selectedUnitId
+    ? (telemetry.units.get(selectedUnitId) ?? null)
+    : null;
+  const myUnit = myUnitId ? (telemetry.units.get(myUnitId) ?? null) : null;
   const selectedZone =
     selectedZoneName && telemetry.foothold
-      ? telemetry.foothold.zones.find((z) => z.name === selectedZoneName) ?? null
+      ? (telemetry.foothold.zones.find((z) => z.name === selectedZoneName) ??
+        null)
       : null;
 
-  const followedUnitId = followUnit ? selectedUnitId ?? myUnitId : null;
+  const followedUnitId = followUnit ? (selectedUnitId ?? myUnitId) : null;
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-slate-950">
       {/* Lazy-mounted WebGL map; pauses all animation & GeoJSON updates when viewing Setup/Admin/Stats */}
       {hasVisitedMap && (
-        <div className={activeView === 'map' ? 'h-full w-full' : 'invisible pointer-events-none h-full w-full'}>
-          <TacticalMap
-            active={activeView === 'map'}
-            revision={telemetry.revision}
-            serverId={telemetry.activeServerId}
-            theatre={telemetry.summary?.theatre}
-            basemap={basemap}
-            filters={filters}
-            units={telemetry.units}
-            weapons={telemetry.weapons}
-            airbases={telemetry.airbases}
-            marks={telemetry.marks}
-            trails={telemetry.trails}
-            blueBullseye={telemetry.blueBullseye}
-            redBullseye={telemetry.redBullseye}
-            foothold={telemetry.foothold}
-            selectedUnitId={followedUnitId ?? selectedUnitId ?? myUnitId}
-            selectedZoneName={selectedZoneName}
-            followUnit={followUnit}
-            ruler={ruler}
-            flyToTarget={flyToTarget}
-            onSelectUnit={(id) => {
-              setSelectedUnitId(id);
-              if (id) {
-                setSelectedZoneName(null);
-                setFootholdPanelOpen(false);
-              } else {
-                setFollowUnit(false);
-              }
-            }}
-            onSelectZone={(zName) => {
-              setSelectedZoneName(zName);
-              if (zName) {
-                setSelectedUnitId(null);
-                setFootholdPanelOpen(false);
-                setFollowUnit(false);
-              }
-            }}
-            onStopFollow={() => setFollowUnit(false)}
-            onCursorMove={handleCursorMove}
-            onRulerClick={handleRulerClick}
-          />
+        <div
+          className={
+            activeView === "map"
+              ? "h-full w-full"
+              : "invisible pointer-events-none h-full w-full"
+          }
+        >
+          <Suspense fallback={<ViewLoading />}>
+            <TacticalMap
+              active={activeView === "map"}
+              revision={telemetry.revision}
+              serverId={telemetry.activeServerId}
+              theatre={telemetry.summary?.theatre}
+              basemap={basemap}
+              filters={filters}
+              units={telemetry.units}
+              weapons={telemetry.weapons}
+              airbases={telemetry.airbases}
+              marks={telemetry.marks}
+              trails={telemetry.trails}
+              blueBullseye={telemetry.blueBullseye}
+              redBullseye={telemetry.redBullseye}
+              foothold={telemetry.foothold}
+              selectedUnitId={followedUnitId ?? selectedUnitId ?? myUnitId}
+              selectedZoneName={selectedZoneName}
+              followUnit={followUnit}
+              ruler={ruler}
+              flyToTarget={flyToTarget}
+              onSelectUnit={(id) => {
+                setSelectedUnitId(id);
+                if (id) {
+                  setSelectedZoneName(null);
+                  setFootholdPanelOpen(false);
+                } else {
+                  setFollowUnit(false);
+                }
+              }}
+              onSelectZone={(zName) => {
+                setSelectedZoneName(zName);
+                if (zName) {
+                  setSelectedUnitId(null);
+                  setFootholdPanelOpen(false);
+                  setFollowUnit(false);
+                }
+              }}
+              onStopFollow={() => setFollowUnit(false)}
+              onCursorMove={handleCursorMove}
+              onRulerClick={handleRulerClick}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -284,7 +352,7 @@ export function App() {
         onSelectServer={handleSelectServer}
         onJumpToUnit={handleJumpToUnit}
         onToggleFootholdPanel={() => {
-          setActiveView('map');
+          setActiveView("map");
           setFootholdPanelOpen((open) => {
             if (!open) {
               setSelectedUnitId(null);
@@ -295,7 +363,7 @@ export function App() {
         }}
       />
 
-      {activeView === 'map' && (
+      {activeView === "map" && (
         <>
           <CockpitStrip
             myUnit={myUnit}
@@ -366,7 +434,9 @@ export function App() {
               onToggleFollow={() => setFollowUnit((f) => !f)}
               onToggleMyUnit={() => {
                 if (!selectedUnit) return;
-                setMyUnitId((prev) => (prev === selectedUnit.id ? null : selectedUnit.id));
+                setMyUnitId((prev) =>
+                  prev === selectedUnit.id ? null : selectedUnit.id,
+                );
               }}
               onClose={() => {
                 setSelectedUnitId(null);
@@ -387,31 +457,40 @@ export function App() {
             cursor={cursor}
             blueBullseye={telemetry.blueBullseye}
             ruler={ruler}
-            onClearRuler={() => setRuler({ active: false, start: null, end: null, liveCursor: null })}
+            onClearRuler={() =>
+              setRuler({
+                active: false,
+                start: null,
+                end: null,
+                liveCursor: null,
+              })
+            }
           />
         </>
       )}
 
-      {activeView === 'stats' && <StatsView />}
+      <Suspense fallback={<ViewLoading />}>
+        {activeView === "stats" && <StatsView />}
 
-      {activeView === 'admin' && (
-        <AdminConsole
-          activeServerId={telemetry.activeServerId}
-          onlinePlayers={telemetry.players}
-          onOpenServerOnMap={(serverId) => {
-            handleSelectServer(serverId);
-            setActiveView('map');
-          }}
-        />
-      )}
+        {activeView === "admin" && (
+          <AdminConsole
+            activeServerId={telemetry.activeServerId}
+            onlinePlayers={telemetry.players}
+            onOpenServerOnMap={(serverId) => {
+              handleSelectServer(serverId);
+              setActiveView("map");
+            }}
+          />
+        )}
 
-      {activeView === 'setup' && (
-        <SetupWizard
-          liveServers={telemetry.servers}
-          onFinishToMap={() => setActiveView('map')}
-          onFinishToAdmin={() => setActiveView('admin')}
-        />
-      )}
+        {activeView === "setup" && (
+          <SetupWizard
+            liveServers={telemetry.servers}
+            onFinishToMap={() => setActiveView("map")}
+            onFinishToAdmin={() => setActiveView("admin")}
+          />
+        )}
+      </Suspense>
     </main>
   );
 }

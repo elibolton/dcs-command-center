@@ -7,6 +7,16 @@ import { BackupRecord, ManagedServerConfig } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * On Windows use the OS's own bsdtar explicitly. If Git for Windows' GNU tar is earlier on PATH it
+ * reads "C:\\..." as a remote host ("host:path") and the backup fails.
+ */
+function tarBinary(): string {
+  if (process.platform !== 'win32') return 'tar';
+  const systemTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  return fs.existsSync(systemTar) ? systemTar : 'tar';
+}
+
 export class BackupManager {
   private timer?: NodeJS.Timeout;
   private maxBackups = Math.max(1, Number(process.env.BACKUP_KEEP ?? 14) || 14);
@@ -121,7 +131,7 @@ export class BackupManager {
       // Both macOS and Windows Server 2025 ship with native bsdtar (`tar`)
       // Write to a temp name first so a failed/killed tar never leaves a truncated "backup" in the list
       const partialPath = `${archivePath}.partial`;
-      await execFileAsync('tar', ['-czf', partialPath, '-C', stageDir, '.'], { timeout: 10 * 60_000 });
+      await execFileAsync(tarBinary(), ['-czf', partialPath, '-C', stageDir, '.'], { timeout: 10 * 60_000 });
       fs.renameSync(partialPath, archivePath);
       const stat = fs.statSync(archivePath);
 

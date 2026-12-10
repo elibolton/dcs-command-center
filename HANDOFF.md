@@ -3,7 +3,7 @@
 **Repository:** `https://github.com/elibolton/dcs-command-center`  
 **Local Path:** `/Users/elibolton/Documents/Repos/DCS Moving Map`  
 **Current Version / Tag:** `v1.2.2` (branch `main`)  
-**Stack:** Node.js 24+ (built-in `node:sqlite`, `process.loadEnvFile`), TypeScript, React 18, Vite, Tailwind CSS, MapLibre GL JS, `discord.js` v14, pure Lua 5.1 DCS Server Hook.
+**Stack:** Node.js 24+ (built-in `node:sqlite`, `process.loadEnvFile`), TypeScript, React 19, Vite, Tailwind CSS, MapLibre GL JS, `discord.js` v14, pure Lua 5.1 DCS Server Hook.
 
 ---
 

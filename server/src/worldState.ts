@@ -175,6 +175,8 @@ export interface WorldStateHooks {
   onZoneFlipped?: (serverId: string, serverName: string, zoneName: string, fromSide: Coalition, toSide: Coalition) => void;
   /** Fired when a server is first seen or comes back after being offline (e.g. DCS restarted). */
   onServerOnline?: (serverId: string) => void;
+  /** The hook confirmed (or rejected) a command that carried a cmdId. */
+  onCommandAck?: (serverId: string, ack: { cmdId: string; ok: boolean; detail?: string }) => void;
 }
 
 export class WorldStateManager {
@@ -249,6 +251,20 @@ export class WorldStateManager {
 
   public ingestPacket(pkt: UdpBasePacket, simulated = false): void {
     if (!pkt || typeof pkt.serverId !== 'string' || !pkt.serverId) return;
+    if (pkt.type === 'cmd_ack') {
+      const raw = pkt as unknown as Record<string, unknown>;
+      if (typeof raw.cmdId === 'string') {
+        this.hooks.onCommandAck?.(pkt.serverId, {
+          cmdId: raw.cmdId,
+          ok: raw.ok !== false,
+          detail: typeof raw.detail === 'string' ? raw.detail.slice(0, 300) : undefined,
+        });
+      }
+      const known = this.servers.get(pkt.serverId);
+      if (known) known.lastSeen = Date.now();
+      return;
+    }
+
     const now = Date.now();
     const isNew = !this.servers.has(pkt.serverId);
     const s = this.getOrCreate(pkt.serverId, pkt.serverName, simulated);
