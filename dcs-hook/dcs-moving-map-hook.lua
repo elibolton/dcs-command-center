@@ -2167,7 +2167,10 @@ local function pollIncomingCommands()
                     -- trigger.action lives in the scripting engine too, so this must go through the bridge
                     local dur = tonumber(cmd.duration) or 15
                     pcall(sseCall, "trigger.action.outText(" .. string.format("%q", tostring(cmd.message)) .. ", " .. tostring(dur) .. ", false) return ''")
-                    pcall(net.send_chat, tostring(cmd.message), true)
+                    -- Chat shows one line per message
+                    for line in tostring(cmd.message):gmatch("[^\n]+") do
+                        pcall(net.send_chat, line, true)
+                    end
                 elseif action == "kick" and cmd.target then
                     local pid = findPlayerId(cmd.target)
                     if pid then
@@ -2436,6 +2439,20 @@ function callbacks.onPlayerConnect(id)
                     actorCoalition = "neutral",
                 },
             },
+        })
+    end
+end
+
+-- The player has finished loading and is in the slot screen: the moment a welcome message can be read
+function callbacks.onPlayerStart(id)
+    if not DCS.isServer() or id == 1 then return end
+    local ok, info = pcall(net.get_player_info, id)
+    if ok and info then
+        sendJsonPacket({
+            type = "player_ready",
+            id = id,
+            name = tostring(info.name or ("Player " .. tostring(id))),
+            ucid = tostring(info.ucid or ""),
         })
     end
 end

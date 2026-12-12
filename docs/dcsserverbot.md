@@ -71,6 +71,7 @@ updater only write its own two hook files.
   [Why it's safe](safety.md#missionscriptinglua-and-foothold-saving).
 - **Reserved slots**: if DCSServerBot's slot blocking is on too, a player needs to pass both to take a
   slot. Keep each slot's rules in one tool.
+- **Welcome messages**: if DCSServerBot's message of the day is on too, players get both. Use one.
 - **Bans**: the two ban lists are separate. A player banned in one isn't banned in the other. Pick one
   to ban with, or ban in both.
 - **CPU**: each hook does its own reading of the mission. The Command Center spreads its work out (see

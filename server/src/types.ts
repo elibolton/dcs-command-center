@@ -631,7 +631,8 @@ export interface UdpBasePacket {
     | 'detections'
     | 'mission_reset'
     | 'server_offline'
-    | 'cmd_ack';
+    | 'cmd_ack'
+    | 'player_ready';
   seq: number;
   batchId?: number;
   batchIndex?: number;

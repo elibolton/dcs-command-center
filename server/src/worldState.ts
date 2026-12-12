@@ -178,6 +178,8 @@ export interface WorldStateHooks {
   onServerOnline?: (serverId: string) => void;
   /** The hook confirmed (or rejected) a command that carried a cmdId. */
   onCommandAck?: (serverId: string, ack: { cmdId: string; ok: boolean; detail?: string }) => void;
+  /** A player finished loading and is in the slot screen (the hook's onPlayerStart). */
+  onPlayerReady?: (serverId: string, player: { id: number; name: string; ucid: string }) => void;
 }
 
 export class WorldStateManager {
@@ -283,6 +285,18 @@ export class WorldStateManager {
       }
       const known = this.servers.get(pkt.serverId);
       if (known) known.lastSeen = Date.now();
+      return;
+    }
+    if (pkt.type === 'player_ready') {
+      const raw = pkt as unknown as Record<string, unknown>;
+      // Only for a server we already know is up; the meta heartbeat creates and owns server state
+      if (this.servers.get(pkt.serverId)?.online && typeof raw.name === 'string') {
+        this.hooks.onPlayerReady?.(pkt.serverId, {
+          id: Number(raw.id) || 0,
+          name: raw.name.slice(0, 80),
+          ucid: typeof raw.ucid === 'string' ? raw.ucid.slice(0, 64) : '',
+        });
+      }
       return;
     }
 

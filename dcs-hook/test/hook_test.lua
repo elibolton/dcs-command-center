@@ -401,6 +401,14 @@ sendCommand({ action = "sync_slot_rules", syncId = "r2", parts = 1, part = 1, to
 frames(1)
 check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "an empty sync removes every reservation")
 
+-- A player who finishes loading is reported, so the Command Center can welcome them
+local readyMark = #SENT + 1
+CALLBACKS.onPlayerStart(2)
+CALLBACKS.onPlayerStart(1)
+local ready = packets("player_ready", readyMark)
+check(#ready == 1 and ready[1]:find('"ucid":"ucid-maverick"', 1, true) and ready[1]:find('"name":"Maverick"', 1, true),
+    "a player who finished loading is reported once, the server host never")
+
 -- Chat commands: "-" until the Command Center says otherwise; only our own link command is hidden
 local chatMark = #SENT + 1
 check(CALLBACKS.onPlayerTrySendChat(2, "-linkme ABC123", true) == "", "our -linkme is hidden from public chat")

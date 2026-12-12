@@ -8,6 +8,12 @@ import { isFogSetting } from '../fogOfWar.js';
 import { HttpError, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
 import { hookRestartNeeded } from '../hookUpdater.js';
 import { MAX_SLOT_RULES, validateSlotRule } from '../slotAccess.js';
+import {
+  DEFAULT_MESSAGES,
+  MAX_ANNOUNCEMENTS,
+  ServerMessagesConfig,
+  validateServerMessages,
+} from '../serverMessages.js';
 import { NOT_HANDLED, RouteContext, RouteResult } from './context.js';
 
 /** Backup count for the admin badge: listing the folder every 4 s poll isn't needed */
@@ -72,6 +78,7 @@ export async function handleAdminRoutes(
     hookUpdater,
     appUpdater,
     slotAccess,
+    serverMessenger,
     isAdminAuthorized,
     hashToken,
   } = ctx;
@@ -466,6 +473,33 @@ export async function handleAdminRoutes(
       const removed = db.deleteSlotRule(Number(slotRuleMatch[1]));
       void slotAccess.sync();
       return sendJson(res, 200, { ok: removed });
+    }
+
+    // Welcome messages and announcements
+    if (p === '/api/admin/server-messages' && method === 'GET') {
+      return sendJson(res, 200, {
+        config: db.getSetting<ServerMessagesConfig>('serverMessages') ?? DEFAULT_MESSAGES,
+        maxAnnouncements: MAX_ANNOUNCEMENTS,
+        chatPrefix: moderation.commandPrefix,
+      });
+    }
+    if (p === '/api/admin/server-messages' && method === 'PUT') {
+      const checked = validateServerMessages(await readJsonBody(req));
+      if (!checked.ok) return sendJson(res, 400, { ok: false, error: checked.error });
+      db.setSetting('serverMessages', checked.value);
+      return sendJson(res, 200, { ok: true, config: checked.value });
+    }
+    // Send one announcement now, to one server, without saving it
+    if (p === '/api/admin/server-messages/announce' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const serverId = String(body.serverId ?? '');
+      const text = String(body.text ?? '').slice(0, 600);
+      if (!serverManager.getConfigs().some((c) => c.serverId === serverId)) {
+        return sendJson(res, 400, { ok: false, error: 'Unknown server' });
+      }
+      const lines = serverMessenger.announce(serverId, { text, onScreen: body.onScreen === true });
+      if (lines.length === 0) return sendJson(res, 400, { ok: false, error: 'Nothing to send' });
+      return sendJson(res, 200, { ok: true, lines });
     }
 
     // Watchlist APIs

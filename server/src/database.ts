@@ -131,6 +131,11 @@ export class CommandDatabase {
         created_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS admin_sessions (
         token_hash TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL,
@@ -301,6 +306,31 @@ export class CommandDatabase {
   public linkDiscordAccount(ucid: string, playerName: string, discordId: string): void {
     this.upsertPlayerSeen(ucid, playerName, 0);
     this.db.prepare(`UPDATE players SET discord_id = ? WHERE ucid = ?`).run(discordId, ucid);
+  }
+
+  /** A JSON setting the admin console saves (welcome messages, announcements), or null if never set */
+  public getSetting<T>(key: string): T | null {
+    const row = this.db.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(key) as { value: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  public setSetting(key: string, value: unknown): void {
+    this.db
+      .prepare(`INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(key, JSON.stringify(value));
+  }
+
+  /** When a pilot was first seen, or null if never */
+  public getFirstSeen(ucid: string): number | null {
+    const row = this.db.prepare(`SELECT first_seen FROM players WHERE lower(ucid) = lower(?)`).get(ucid) as
+      | { first_seen: number }
+      | undefined;
+    return row ? Number(row.first_seen) : null;
   }
 
   /** Every pilot linked to a Discord account (for reserved slots by role) */

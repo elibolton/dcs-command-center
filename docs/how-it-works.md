@@ -42,7 +42,7 @@ use the same folder. The map hook:
 - opens two UDP sockets through the LuaSocket library that ships with DCS: one to send telemetry to the
   Command Center, one to listen for commands from it,
 - registers callbacks with DCS: one that runs every simulation frame, and others for players joining,
-  picking a slot, chatting and leaving, and missions loading and ending.
+  finishing loading, picking a slot, chatting and leaving, and missions loading and ending.
 
 The per-frame work is small and spread out. The hook keeps a clock for each kind of data and only does
 the work that is due:
@@ -131,7 +131,7 @@ The hook carries out commands with DCS's own server functions. These are the onl
 
 | Command | DCS function |
 | :--- | :--- |
-| Chat to everyone or one player | `net.send_chat`, `net.send_chat_to` |
+| Chat to everyone or one player (also welcomes and announcements) | `net.send_chat`, `net.send_chat_to` |
 | On-screen broadcast | `trigger.action.outText` (through the collector) |
 | Kick, move to spectators | `net.kick`, `net.force_player_slot` |
 | Ban list | stored in the hook, checked in `onPlayerTryConnect` |

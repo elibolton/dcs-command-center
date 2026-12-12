@@ -62,6 +62,7 @@ update hour and the Command Center's version, with **Update now**.
 | **Missions & Backups** | `.miz` files in each server's `Missions` folder: load one, or upload a new one. **Backup Now**, and the list of backups. |
 | **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist and friendly-fire points. |
 | **Reserved Slots** | Rules that keep some aircraft slots for Discord roles or named pilots. See below. |
+| **Messages** | A welcome message for joining players, and announcements repeated on a timer. See below. |
 | **Live dcs.log** | Each server's `dcs.log`, live, with search and filters. |
 
 With `ALONGSIDE_DCSSERVERBOT=true`, the start, stop, restart, update and recovery controls are hidden.
@@ -91,6 +92,25 @@ otherwise paste role ids.
 
 Servers check slots once they run the hook from this version. The admin console shows when a server
 needs a restart to load it.
+
+### Welcome messages and announcements
+
+The **welcome message** goes privately, in chat, to each player when they have finished loading and
+are picking a slot. Use it for the rules, SRS frequencies or your Discord link. Optionally, write a
+different message for **first visits**: pilots the Command Center has never seen before get that one
+instead, once. A player who rejoins within 30 minutes isn't welcomed again.
+
+**Announcements** go to everyone on a server, every 10 minutes to 3 hours. Tick **Also on screen** to
+show one on screen for 15 seconds as well as in chat. They're only sent while someone is playing on that
+server, and the first one goes out one full interval after players arrive. **Send now** sends one
+straight away, without saving.
+
+In both you can write `{name}` (the player, welcome only), `{server}`, `{mission}`, `{players}` and
+`{prefix}` (the in-game command prefix). Each line becomes its own chat line; up to six are sent. Both
+can be limited to some servers.
+
+The welcome needs each server's hook from this version, like reserved slots. Announcements work on any
+version.
 
 ## Discord
 

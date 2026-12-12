@@ -28,6 +28,7 @@ import { MockDcsSimulator } from './mockSimulator.js';
 import { ModerationEngine } from './moderationEngine.js';
 import { ServerScheduler } from './scheduler.js';
 import { SlotAccessManager } from './slotAccess.js';
+import { DEFAULT_MESSAGES, ServerMessagesConfig, ServerMessenger } from './serverMessages.js';
 import { DcsServerManager } from './serverManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
 import { ManagedServerConfig } from './types.js';
@@ -247,6 +248,26 @@ const slotAccess = new SlotAccessManager({
   chatPrefix: CHAT_PREFIX,
 });
 
+// Welcome messages and repeating announcements, set in the admin console
+const serverMessenger = new ServerMessenger({
+  getConfig: () => db.getSetting<ServerMessagesConfig>('serverMessages') ?? DEFAULT_MESSAGES,
+  send: (serverId, cmd) => commandBridge.sendCommand(serverId, cmd),
+  serverInfo: (serverId) => {
+    const snap = state.getSnapshot(serverId);
+    if (!snap) return undefined;
+    return {
+      online: snap.summary.online,
+      name: snap.summary.serverName,
+      mission: snap.summary.missionName,
+      // Player id 1 is the dedicated server itself
+      players: snap.players.filter((p) => String(p.id) !== '1').length,
+    };
+  },
+  serverIds: () => serverManager.getConfigs().map((c) => c.serverId),
+  firstSeen: (ucid) => db.getFirstSeen(ucid),
+  chatPrefix: CHAT_PREFIX,
+});
+
 // Load managed servers config (or mock servers in dev mode)
 let managedConfigs: ManagedServerConfig[] = DcsServerManager.readConfigFile(SERVERS_CONFIG_PATH);
 if (managedConfigs.length === 0 && ENABLE_MOCK) {
@@ -364,6 +385,9 @@ state.setHooks({
     void slotAccess.sync(serverId);
   },
   onCommandAck: (serverId, ack) => commandBridge.handleAck(serverId, ack),
+  onPlayerReady: (serverId, player) => {
+    serverMessenger.playerReady(serverId, player);
+  },
 });
 
 scheduler.setNotifier((title, detail) => {
@@ -387,6 +411,7 @@ const banSyncTimer = setInterval(() => {
 }, 30_000);
 // Reserved slots: re-sent every minute (the hook forgets them when DCS restarts); roles are cached 10 min
 const slotSyncTimer = setInterval(() => void slotAccess.sync(), 60_000);
+const announcementTimer = setInterval(() => serverMessenger.tick(), 60_000);
 
 // Keep the database from growing forever: chat/combat logs are trimmed daily, career stats are kept.
 const CHAT_RETENTION_DAYS = Number(process.env.CHAT_RETENTION_DAYS ?? 90);
@@ -422,6 +447,7 @@ const routeContext: RouteContext = {
   hookUpdater,
   appUpdater,
   slotAccess,
+  serverMessenger,
   enableMock: ENABLE_MOCK,
   udpPort: UDP_PORT,
   get discordBot() {
@@ -657,6 +683,7 @@ async function shutdown(signal: string): Promise<void> {
   setTimeout(() => process.exit(0), 8000).unref();
   clearInterval(banSyncTimer);
   clearInterval(slotSyncTimer);
+  clearInterval(announcementTimer);
   clearInterval(maintenanceTimer);
   mockSim?.stop();
   hookUpdater.stop();
