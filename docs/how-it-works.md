@@ -136,6 +136,7 @@ The hook carries out commands with DCS's own server functions. These are the onl
 | Kick, move to spectators | `net.kick`, `net.force_player_slot` |
 | Ban list | stored in the hook, checked in `onPlayerTryConnect` |
 | Reserved slots | stored in the hook, checked in `onPlayerTryChangeSlot` |
+| Chat filter | stored in the hook, checked in `onPlayerTrySendChat` |
 | Load or restart a mission | `net.load_mission` |
 | Pause or unpause | `DCS.setPause` |
 | Set the chat command prefix | stored in the hook |
@@ -145,6 +146,15 @@ rather than guessing.
 
 Bans live in the Command Center's database and are sent to every server's hook. A banned player is
 turned away when they try to connect, on every server.
+
+### Chat filter
+
+The filter's word list is sent to every hook, like the ban list. The hook checks each chat message as
+the player sends it (`onPlayerTrySendChat`): it lowers the case, swaps common look-alikes (0 for o, @
+for a, ...) and looks for each word as a whole word. A match is starred out, or the message is hidden,
+before DCS shows it to anyone. The hook only ever sends the starred version on to the Command Center,
+which counts it against the player and kicks or bans them if the admin set limits. If the check fails,
+the message goes through as typed.
 
 ### Reserved slots
 

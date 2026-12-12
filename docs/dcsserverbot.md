@@ -52,10 +52,11 @@ act through the Command Center's own hook, and don't involve DCSServerBot's proc
 
 DCS loads every hook in `Scripts\Hooks` side by side, and each gets the same callbacks. The Command
 Center's hook doesn't replace, block or change any of DCS's events, so DCSServerBot sees everything it saw
-before. Hooks can say "no" in two places: a player connecting and a player picking a slot. The
-Command Center uses the first only to turn away players on its own ban list, and the second only for
-slots covered by a reserved-slot rule you created. With no rules, it refuses no slots. When it lets a
-player in, it says nothing, so DCSServerBot still gets to decide.
+before. Hooks can say "no" or change things in three places: a player connecting, picking a slot, and
+sending a chat message. The Command Center uses them only for its own ban list, for reserved-slot rules
+you created, and for the chat filter if you turn it on. With none of those set up, it refuses and
+changes nothing. When it lets something through, it says nothing, so DCSServerBot still gets to
+decide.
 
 Neither tool's installer or updater writes the other's files. The Command Center's Setup and hook
 updater only write its own two hook files.
@@ -72,6 +73,7 @@ updater only write its own two hook files.
 - **Reserved slots**: if DCSServerBot's slot blocking is on too, a player needs to pass both to take a
   slot. Keep each slot's rules in one tool.
 - **Welcome messages**: if DCSServerBot's message of the day is on too, players get both. Use one.
+- **Chat filter**: if DCSServerBot's profanity filter is on too, both apply. Keep the word list in one.
 - **Bans**: the two ban lists are separate. A player banned in one isn't banned in the other. Pick one
   to ban with, or ban in both.
 - **CPU**: each hook does its own reading of the mission. The Command Center spreads its work out (see

@@ -29,6 +29,7 @@ import { ModerationEngine } from './moderationEngine.js';
 import { ServerScheduler } from './scheduler.js';
 import { SlotAccessManager } from './slotAccess.js';
 import { DEFAULT_MESSAGES, ServerMessagesConfig, ServerMessenger } from './serverMessages.js';
+import { ChatFilterConfig, ChatFilterEnforcer, DEFAULT_CHAT_FILTER, buildFilterParts } from './chatFilter.js';
 import { DcsServerManager } from './serverManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
 import { ManagedServerConfig } from './types.js';
@@ -268,6 +269,22 @@ const serverMessenger = new ServerMessenger({
   chatPrefix: CHAT_PREFIX,
 });
 
+// Chat filter: the hook filters, the Command Center counts strikes and kicks or bans
+const chatFilterConfig = () => db.getSetting<ChatFilterConfig>('chatFilter') ?? DEFAULT_CHAT_FILTER;
+const chatFilter = new ChatFilterEnforcer({
+  getConfig: chatFilterConfig,
+  send: (serverId, cmd) => commandBridge.sendCommand(serverId, cmd),
+  broadcast: (cmd) => commandBridge.broadcastToAll(cmd),
+  addBan: (ucid, name, reason, hours) => db.addBan(ucid, name, reason, 'ChatFilter', hours),
+  recordInfraction: (e) => db.addInfraction({ ...e, kind: 'chat', target: '' }),
+  alert: (title, detail) => void discordBot?.sendAlert(title, detail, 0xf59e0b),
+});
+function syncChatFilter(serverId?: string): void {
+  const parts = buildFilterParts(chatFilterConfig());
+  const ids = serverId ? [serverId] : serverManager.getConfigs().map((c) => c.serverId);
+  for (const id of ids) commandBridge.syncChatFilter(id, parts);
+}
+
 // Load managed servers config (or mock servers in dev mode)
 let managedConfigs: ManagedServerConfig[] = DcsServerManager.readConfigFile(SERVERS_CONFIG_PATH);
 if (managedConfigs.length === 0 && ENABLE_MOCK) {
@@ -329,6 +346,7 @@ if (ENABLE_MOCK) {
 state.setHooks({
   onChat: (chat) => {
     const srvName = state.getSummary(chat.serverId)?.serverName ?? chat.serverId;
+    if (chat.filtered) chatFilter.handleFiltered(chat.serverId, srvName, { name: chat.author, ucid: chat.ucid }, chat.filtered);
     if (chat.message.trim().startsWith(CHAT_PREFIX)) {
       const handled = moderation.handleInGameCommand(
         chat.serverId,
@@ -343,7 +361,8 @@ state.setHooks({
       }
     }
     const saved = db.addChatMessage(chat);
-    void discordBot.forwardDcsChatToDiscord(saved);
+    // A hidden message stays out of Discord too (the log keeps it starred out)
+    if (chat.filtered !== 'block') void discordBot.forwardDcsChatToDiscord(saved);
   },
   onMissionEvent: (serverId, serverName, ev, ucidLookup) => {
     db.recordEvent(serverId, serverName, ev, ucidLookup);
@@ -383,6 +402,7 @@ state.setHooks({
     commandBridge.sendCommand(serverId, { action: 'set_chat_prefix', prefix: CHAT_PREFIX });
     commandBridge.syncBans(db.getBanMap(), serverId);
     void slotAccess.sync(serverId);
+    syncChatFilter(serverId);
   },
   onCommandAck: (serverId, ack) => commandBridge.handleAck(serverId, ack),
   onPlayerReady: (serverId, player) => {
@@ -410,7 +430,10 @@ const banSyncTimer = setInterval(() => {
   commandBridge.syncBans(db.getBanMap());
 }, 30_000);
 // Reserved slots: re-sent every minute (the hook forgets them when DCS restarts); roles are cached 10 min
-const slotSyncTimer = setInterval(() => void slotAccess.sync(), 60_000);
+const slotSyncTimer = setInterval(() => {
+  void slotAccess.sync();
+  syncChatFilter();
+}, 60_000);
 const announcementTimer = setInterval(() => serverMessenger.tick(), 60_000);
 
 // Keep the database from growing forever: chat/combat logs are trimmed daily, career stats are kept.
@@ -448,6 +471,7 @@ const routeContext: RouteContext = {
   appUpdater,
   slotAccess,
   serverMessenger,
+  syncChatFilter: () => syncChatFilter(),
   enableMock: ENABLE_MOCK,
   udpPort: UDP_PORT,
   get discordBot() {

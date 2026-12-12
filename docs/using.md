@@ -60,7 +60,7 @@ update hour and the Command Center's version, with **Update now**.
 | :--- | :--- |
 | **Servers & Scheduler** | One card per server: state, players, simulation frame rate, units, memory. Start, stop, restart, restart mission, pause. Per-server settings: Auto-Start on Boot, crash and freeze recovery, scheduled restarts (and whether to wait until empty), fog of war. A note when the server needs a restart to load a newer hook. The live chat bridge. |
 | **Missions & Backups** | `.miz` files in each server's `Missions` folder: load one, or upload a new one. **Backup Now**, and the list of backups. |
-| **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist and friendly-fire points. |
+| **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist, friendly-fire points and the chat filter. |
 | **Reserved Slots** | Rules that keep some aircraft slots for Discord roles or named pilots. See below. |
 | **Messages** | A welcome message for joining players, and announcements repeated on a timer. See below. |
 | **Live dcs.log** | Each server's `dcs.log`, live, with search and filters. |
@@ -92,6 +92,25 @@ otherwise paste role ids.
 
 Servers check slots once they run the hook from this version. The admin console shows when a server
 needs a restart to load it.
+
+### Chat filter
+
+At the bottom of **Moderation & Watchlist**. List the words and phrases to keep out of in-game chat,
+one per line; **Add common swear words** gives you a starting list to edit. Add anything else your
+community wants kept out. The filter:
+
+- matches whole words, so `heck` doesn't catch `checkered`. End a word with `*` to also catch longer
+  forms: `noob*` catches `noobs`.
+- catches common look-alikes: `h3ck`, `@` for `a`, `$` for `s`, and so on. Words are English letters
+  and digits only.
+- either stars out the words and lets the rest through, or hides the whole message.
+- can send the player a private warning each time.
+- can kick a player after so many filtered messages in an hour, and ban them for a number of hours
+  after so many in a day. Both are off (0) to start.
+
+Every filtered message is listed under the incidents, and reaches Discord and the chat log starred
+out. A hidden message isn't sent to Discord at all. The filter applies to all servers and needs each
+server's hook from this version.
 
 ### Welcome messages and announcements
 

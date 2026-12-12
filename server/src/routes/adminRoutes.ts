@@ -8,6 +8,7 @@ import { isFogSetting } from '../fogOfWar.js';
 import { HttpError, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
 import { hookRestartNeeded } from '../hookUpdater.js';
 import { MAX_SLOT_RULES, validateSlotRule } from '../slotAccess.js';
+import { ChatFilterConfig, DEFAULT_CHAT_FILTER, MAX_FILTER_WORDS, validateChatFilter } from '../chatFilter.js';
 import {
   DEFAULT_MESSAGES,
   MAX_ANNOUNCEMENTS,
@@ -79,6 +80,7 @@ export async function handleAdminRoutes(
     appUpdater,
     slotAccess,
     serverMessenger,
+    syncChatFilter,
     isAdminAuthorized,
     hashToken,
   } = ctx;
@@ -473,6 +475,21 @@ export async function handleAdminRoutes(
       const removed = db.deleteSlotRule(Number(slotRuleMatch[1]));
       void slotAccess.sync();
       return sendJson(res, 200, { ok: removed });
+    }
+
+    // Chat filter
+    if (p === '/api/admin/chat-filter' && method === 'GET') {
+      return sendJson(res, 200, {
+        config: db.getSetting<ChatFilterConfig>('chatFilter') ?? DEFAULT_CHAT_FILTER,
+        maxWords: MAX_FILTER_WORDS,
+      });
+    }
+    if (p === '/api/admin/chat-filter' && method === 'PUT') {
+      const checked = validateChatFilter(await readJsonBody(req));
+      if (!checked.ok) return sendJson(res, 400, { ok: false, error: checked.error });
+      db.setSetting('chatFilter', checked.value);
+      syncChatFilter();
+      return sendJson(res, 200, { ok: true, config: checked.value });
     }
 
     // Welcome messages and announcements

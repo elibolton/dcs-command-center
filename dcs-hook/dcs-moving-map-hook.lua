@@ -107,6 +107,10 @@ local pendingBanSync = nil -- staging area for multi-part sync_bans
 local slotRules = {}        -- { id, field ("group" | "unit" | "type"), pattern (lower case), message }
 local slotAllowed = {}      -- [ucid] = { [ruleId] = true }
 local pendingSlotSync = nil -- staging area for multi-part sync_slot_rules
+-- Chat filter, pushed by the Command Center (sync_chat_filter). Off until the first sync.
+local chatFilter = { enabled = false, mode = "censor", warn = "", words = {} }
+local pendingFilterSync = nil
+local addFilterWord -- defined with the matching code, below
 
 local function initUdp()
     if udp then
@@ -2277,6 +2281,33 @@ local function pollIncomingCommands()
                         slotAllowed = pendingSlotSync.allow
                         pendingSlotSync = nil
                     end
+                elseif action == "sync_chat_filter" then
+                    -- Same staging as the other lists: the old filter stays until every part is in
+                    local sid = tostring(cmd.syncId)
+                    if not pendingFilterSync or pendingFilterSync.id ~= sid then
+                        pendingFilterSync = { id = sid, parts = tonumber(cmd.parts) or 1, got = {}, count = 0, words = {} }
+                    end
+                    local part = tonumber(cmd.part) or 1
+                    if not pendingFilterSync.got[part] then
+                        pendingFilterSync.got[part] = true
+                        pendingFilterSync.count = pendingFilterSync.count + 1
+                        if type(cmd.words) == "table" then
+                            for _, w in ipairs(cmd.words) do addFilterWord(pendingFilterSync.words, w) end
+                        end
+                    end
+                    if pendingFilterSync.count >= pendingFilterSync.parts then
+                        local was = chatFilter.enabled
+                        chatFilter = {
+                            enabled = cmd.enabled == true,
+                            mode = (cmd.mode == "block") and "block" or "censor",
+                            warn = tostring(cmd.warn or ""),
+                            words = pendingFilterSync.words,
+                        }
+                        pendingFilterSync = nil
+                        if chatFilter.enabled ~= was then
+                            logInfo("Chat filter " .. (chatFilter.enabled and ("on, " .. tostring(#chatFilter.words) .. " word(s)") or "off") .. ".")
+                        end
+                    end
                 elseif action == "load_mission" and cmd.missionPath then
                     logInfo("Loading mission: " .. tostring(cmd.missionPath))
                     local okL, resL = pcall(net.load_mission, tostring(cmd.missionPath))
@@ -2389,6 +2420,43 @@ function callbacks.onPlayerTryChangeSlot(playerID, side, slotID)
     end
 end
 
+-- Chat filter matching. Lower case plus common look-alikes (0 for o, 3 for e, @ for a, ...), one
+-- character for one, so a match's position is the same in the original message.
+-- ("!" and "|" are left out: they usually end a sentence or separate words, not spell one)
+local LOOKALIKE = { ["0"] = "o", ["1"] = "i", ["3"] = "e", ["4"] = "a", ["5"] = "s", ["7"] = "t", ["8"] = "b",
+    ["@"] = "a", ["$"] = "s" }
+local function normalizeChat(text)
+    return (text:lower():gsub("[01345780@%$]", LOOKALIKE))
+end
+
+-- A filter word: letters, digits and single spaces; a trailing * also matches longer words ("noob*")
+addFilterWord = function(list, raw)
+    local w = tostring(raw or "")
+    local prefix = w:sub(-1) == "*"
+    if prefix then w = w:sub(1, -2) end
+    w = normalizeChat(w)
+    if #w < 2 or #w > 40 or w:find("[^%w ]") then return end
+    list[#list + 1] = prefix and ("%f[%w]" .. w .. "%w*") or ("%f[%w]" .. w .. "%f[%W]")
+end
+
+-- Returns the message with every match starred out and how many matches, or nil when it's clean
+local function filterChat(text)
+    local norm = normalizeChat(text)
+    local hits, starred = 0, text
+    for _, pat in ipairs(chatFilter.words) do
+        local init = 1
+        while true do
+            local a, b = norm:find(pat, init)
+            if not a then break end
+            hits = hits + 1
+            starred = starred:sub(1, a - 1) .. string.rep("*", b - a + 1) .. starred:sub(b + 1)
+            init = b + 1
+        end
+    end
+    if hits == 0 then return nil end
+    return starred, hits
+end
+
 function callbacks.onPlayerTrySendChat(playerID, msg, all)
     if not DCS.isServer() then return end
     -- Ignore server host (playerID == 1) and bot-prefixed echoes to prevent chat loops
@@ -2405,6 +2473,12 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
         if info.side == 1 then side = "red"
         elseif info.side == 2 then side = "blue" end
         local isCmd = trimmed:sub(1, #chatPrefix) == chatPrefix
+        -- The filter never decides on an error: the message then goes through as typed
+        local starred = nil
+        if chatFilter.enabled and #chatFilter.words > 0 then
+            local okF, res = pcall(filterChat, trimmed)
+            if okF then starred = res end
+        end
         sendJsonPacket({
             type = "chat",
             author = info.name or ("Player " .. tostring(playerID)),
@@ -2412,8 +2486,15 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
             coalition = side,
             all = (all == true),
             isCommand = isCmd,
-            message = trimmed,
+            -- What was filtered out is never sent on, so it can't reach Discord or the chat log
+            message = starred or trimmed,
+            filtered = starred and chatFilter.mode or nil,
         })
+        if starred then
+            if chatFilter.warn ~= "" then pcall(net.send_chat_to, chatFilter.warn, playerID) end
+            if chatFilter.mode == "block" then return "" end
+            return starred
+        end
         -- Keep private link codes out of public DCS chat. Only our own command: with another prefix,
         -- "-linkme" belongs to DCSServerBot and is left for it.
         local linkCmd = chatPrefix .. "linkme"

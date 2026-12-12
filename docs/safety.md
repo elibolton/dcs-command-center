@@ -66,7 +66,8 @@ The hook runs inside `DCS_server.exe`, so it was written with that in mind:
   gone, packets are dropped and DCS doesn't wait.
 - **Every frame is guarded.** The per-frame work, and separately the command handling, run inside
   `pcall`. An error is logged to `dcs.log` at most every 30 seconds, and the frame carries on.
-  The reserved-slot check is guarded the same way: if it fails, the player is let in.
+  The reserved-slot check and the chat filter are guarded the same way: if one fails, the player is
+  let in, or their message goes through as typed.
 - **Small, spread-out work.** Each kind of data has its own timer (from every half second for missiles
   to every 60 seconds for drawings). Units go out 20 per packet, so no single frame does much.
 - **A call known to crash DCS is never made.** In DCS 2.9, calling `net.dostring_in("server", ...)` from
@@ -87,7 +88,7 @@ It writes to the mission in only one case: an admin broadcast is shown on screen
 `trigger.action.outText`.
 
 The commands the hook accepts from the Command Center are a fixed list: chat, broadcast, kick, move to
-spectators, ban list, reserved slots, load or restart a mission, pause, and the chat command prefix. There's no "run
+spectators, ban list, reserved slots, chat filter, load or restart a mission, pause, and the chat command prefix. There's no "run
 this code" command. See [How it works](how-it-works.md#commands-from-the-command-center-to-dcs).
 
 ## `MissionScripting.lua` and Foothold saving

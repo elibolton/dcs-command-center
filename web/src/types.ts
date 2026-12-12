@@ -324,7 +324,7 @@ export interface InfractionRecord {
   id: number;
   ts: number;
   serverId: string;
-  kind: 'tk' | '911' | 'watchlist';
+  kind: 'tk' | '911' | 'watchlist' | 'chat';
   actor: string;
   actorUcid: string;
   target: string;

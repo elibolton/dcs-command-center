@@ -36,6 +36,8 @@ export interface RouteContext {
   appUpdater: AppUpdater;
   slotAccess: SlotAccessManager;
   serverMessenger: ServerMessenger;
+  /** Pushes the saved chat filter to every server's hook */
+  syncChatFilter(): void;
   readonly discordBot: DcsDiscordBot;
   readonly wsHub: WsBroadcastHub;
   enableMock: boolean;

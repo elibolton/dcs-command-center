@@ -12,6 +12,7 @@ export interface DcsCommandPayload {
     | 'unban_ucid'
     | 'sync_bans'
     | 'sync_slot_rules'
+    | 'sync_chat_filter'
     | 'load_mission'
     | 'restart_mission'
     | 'set_pause'
@@ -36,6 +37,11 @@ export interface DcsCommandPayload {
   /** sync_slot_rules: reserved-slot rules and, per UCID, the comma-separated rule ids that let them in */
   rules?: Array<{ id: string; field: string; pattern: string; message: string }>;
   allow?: Record<string, string>;
+  /** sync_chat_filter */
+  enabled?: boolean;
+  mode?: 'censor' | 'block';
+  warn?: string;
+  words?: string[];
 }
 
 /**
@@ -184,6 +190,17 @@ export class DcsCommandBridge {
         part: i + 1,
         parts: parts.length,
       });
+    });
+  }
+
+  /** Sends one server's chat filter, in parts the hook swaps in together. */
+  public syncChatFilter(
+    serverId: string,
+    parts: Array<{ enabled: boolean; mode: 'censor' | 'block'; warn: string; words: string[] }>
+  ): void {
+    const syncId = ++this.syncCounter;
+    parts.forEach((p, i) => {
+      this.sendCommand(serverId, { action: 'sync_chat_filter', ...p, syncId, part: i + 1, parts: parts.length });
     });
   }
 

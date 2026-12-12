@@ -319,7 +319,7 @@ export interface InfractionRecord {
   id: number;
   ts: number;
   serverId: string;
-  kind: 'tk' | '911' | 'watchlist';
+  kind: 'tk' | '911' | 'watchlist' | 'chat';
   actor: string;
   actorUcid: string;
   target: string;
@@ -666,6 +666,8 @@ export interface UdpBasePacket {
   coalition?: Coalition;
   all?: boolean;
   isCommand?: boolean;
+  /** chat: the hook's chat filter starred out (censor) or hid (block) this message */
+  filtered?: 'censor' | 'block';
   message?: string;
 }
 

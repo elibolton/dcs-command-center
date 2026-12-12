@@ -245,7 +245,7 @@ export function AdminModerationTab({
         <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-400">
             <ShieldAlert className="h-3.5 w-3.5" />
-            TK / 911 / Watchlist Incidents ({infractions.length})
+            TK / 911 / Watchlist / Chat Incidents ({infractions.length})
           </div>
           <div className="space-y-1.5 max-h-56 overflow-y-auto">
             {infractions.map((inf) => (
@@ -261,7 +261,9 @@ export function AdminModerationTab({
                           ? 'bg-red-500/20 text-red-300'
                           : inf.kind === 'tk'
                             ? 'bg-orange-500/20 text-orange-300'
-                            : 'bg-sky-500/20 text-sky-300'
+                            : inf.kind === 'chat'
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : 'bg-sky-500/20 text-sky-300'
                       }`}
                     >
                       {inf.kind}
@@ -282,7 +284,7 @@ export function AdminModerationTab({
             ))}
             {infractions.length === 0 && (
               <div className="text-xs text-slate-500">
-                No TK, 911 or watchlist alerts logged yet.
+                No TK, 911, watchlist or chat-filter alerts logged yet.
               </div>
             )}
           </div>

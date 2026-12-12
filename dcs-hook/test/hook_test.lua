@@ -409,6 +409,34 @@ local ready = packets("player_ready", readyMark)
 check(#ready == 1 and ready[1]:find('"ucid":"ucid-maverick"', 1, true) and ready[1]:find('"name":"Maverick"', 1, true),
     "a player who finished loading is reported once, the server host never")
 
+-- Chat filter: off until synced; censors or hides, and never forwards the original words
+check(CALLBACKS.onPlayerTrySendChat(2, "what the heck", true) == nil, "chat is untouched before the filter syncs")
+sendCommand({ action = "sync_chat_filter", syncId = "f1", parts = 2, part = 1, token = "s3cret",
+    enabled = true, mode = "censor", warn = "[Chat] Keep it clean.", words = { "heck", "darn*" } })
+frames(1)
+check(CALLBACKS.onPlayerTrySendChat(2, "what the heck", true) == nil, "half a filter sync changes nothing")
+sendCommand({ action = "sync_chat_filter", syncId = "f1", parts = 2, part = 2, token = "s3cret",
+    enabled = true, mode = "censor", warn = "[Chat] Keep it clean.", words = { "a b", "x", "bad;word" } })
+frames(1)
+check(logged("Chat filter on, 3 word(s)"), "the filter sync is logged with the words it kept")
+local filterMark = #SENT + 1
+local warnsBefore = #CHATS_TO
+check(CALLBACKS.onPlayerTrySendChat(2, "What the HECK, h3ck!", true) == "What the ****, ****!", "matches are starred out, look-alikes too")
+check(#CHATS_TO == warnsBefore + 1 and CHATS_TO[#CHATS_TO].msg == "[Chat] Keep it clean.", "the player is warned privately")
+local fp = packets("chat", filterMark)
+check(#fp == 1 and fp[1]:find('"filtered":"censor"', 1, true) and not fp[1]:find("HECK", 1, true),
+    "the Command Center gets the starred text, marked as filtered")
+check(CALLBACKS.onPlayerTrySendChat(2, "checkered flag", true) == nil, "words inside other words are left alone")
+check(CALLBACKS.onPlayerTrySendChat(2, "darnedest thing", true) == "********* thing", "a trailing * matches longer words")
+check(CALLBACKS.onPlayerTrySendChat(2, "a b c", true) == "*** c", "phrases match")
+sendCommand({ action = "sync_chat_filter", syncId = "f2", parts = 1, part = 1, token = "s3cret",
+    enabled = true, mode = "block", warn = "", words = { "heck" } })
+frames(1)
+check(CALLBACKS.onPlayerTrySendChat(2, "heck", true) == "", "block mode hides the whole message")
+sendCommand({ action = "sync_chat_filter", syncId = "f3", parts = 1, part = 1, token = "s3cret", enabled = false, words = {} })
+frames(1)
+check(CALLBACKS.onPlayerTrySendChat(2, "heck", true) == nil, "turning the filter off lets everything through")
+
 -- Chat commands: "-" until the Command Center says otherwise; only our own link command is hidden
 local chatMark = #SENT + 1
 check(CALLBACKS.onPlayerTrySendChat(2, "-linkme ABC123", true) == "", "our -linkme is hidden from public chat")

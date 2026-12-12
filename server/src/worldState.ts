@@ -158,7 +158,9 @@ const STALL_CONVOY_MS = 90_000; // 90s stationary for a named convoy/supply grou
 
 
 export interface WorldStateHooks {
-  onChat?: (msg: Omit<ChatMessage, 'id'> & { ucid?: string; isCommand?: boolean }) => void;
+  onChat?: (
+    msg: Omit<ChatMessage, 'id'> & { ucid?: string; isCommand?: boolean; filtered?: 'censor' | 'block' }
+  ) => void;
   onMissionEvent?: (
     serverId: string,
     serverName: string,
@@ -392,6 +394,7 @@ export class WorldStateManager {
             author: pkt.author || 'Pilot',
             ucid: pkt.ucid ? String(pkt.ucid) : undefined,
             isCommand: Boolean(pkt.isCommand),
+            filtered: pkt.filtered === 'block' || pkt.filtered === 'censor' ? pkt.filtered : undefined,
             coalition: normalizeCoalition(pkt.coalition),
             message: String(pkt.message),
           });

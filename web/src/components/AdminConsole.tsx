@@ -45,6 +45,7 @@ import { AdminMissionsTab } from './AdminMissionsTab';
 import { AdminModerationTab } from './AdminModerationTab';
 import { AdminSlotsTab } from './AdminSlotsTab';
 import { AdminMessagesTab } from './AdminMessagesTab';
+import { AdminChatFilterPanel } from './AdminChatFilterPanel';
 import { AppUpdateControl } from './AppUpdateControl';
 
 /** The hook protocol this build expects (`PROTOCOL_VERSION` in dcs-moving-map-hook.lua) */
@@ -1340,6 +1341,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
             onRemoveWatch={removeWatch}
           />
         )}
+        {tab === 'moderation' && <AdminChatFilterPanel authHeaders={authHeaders} onFlash={flash} />}
 
         {/* ==================== RESERVED SLOTS ==================== */}
         {tab === 'slots' && (
