@@ -206,9 +206,11 @@ export async function extractZipEntry(file: string, entry: ZipEntry, dest: strin
  */
 export function safeEntryPath(name: string): string | null {
   const n = name.replace(/\\/g, '/');
-  if (n.startsWith('/') || /^[a-zA-Z]:/.test(n) || n.includes('\0')) return null;
+  // ':' would be a drive letter or an NTFS alternate stream on Windows
+  if (n.startsWith('/') || n.includes(':') || n.includes('\0')) return null;
   const parts = n.split('/').filter((s) => s !== '' && s !== '.');
-  if (parts.length === 0 || parts.some((s) => s === '..')) return null;
+  // Windows drops trailing dots and spaces, which could make two names the same file
+  if (parts.length === 0 || parts.some((s) => s === '..' || /[. ]$/.test(s))) return null;
   return parts.join('/');
 }
 

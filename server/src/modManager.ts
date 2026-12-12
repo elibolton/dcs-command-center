@@ -243,18 +243,29 @@ export class ModManager {
     await fs.promises.rename(tmp, dest);
   }
 
-  private async prepareLocal(def: ModDef): Promise<void> {
+  /** Readies a local mod; returns its version */
+  private async prepareLocal(def: ModDef): Promise<string> {
     const src = path.join(this.deps.modsDir, def.localPath!);
     if (!fs.existsSync(src)) throw new ModError(`${def.localPath} is no longer in the mods folder.`);
+    const stamp = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace(/[-:T]/g, '');
     if (def.localPath!.toLowerCase().endsWith('.zip')) {
-      const st = fs.statSync(src);
-      const version = `local-${new Date(st.mtimeMs).toISOString().slice(0, 19).replace(/[-:T]/g, '')}`;
+      const version = `local-${stamp(fs.statSync(src).mtimeMs)}`;
       const dir = this.versionDir(def.id, version);
       if (!fs.existsSync(dir)) await this.extractZip(src, dir);
-      def.version = version;
-    } else {
-      def.version = 'folder';
+      return version;
     }
+    // A folder is used in place; a new stamp makes "Reinstall" copy it again
+    return `folder-${stamp(Date.now())}${String(Date.now() % 1000).padStart(3, '0')}`;
+  }
+
+  /** Saves job results onto the current settings, so changes made meanwhile aren't lost */
+  private patchDef(id: string, patch: Partial<Pick<ModDef, 'version' | 'latestVersion' | 'checkedAt'>>): boolean {
+    const defs = this.deps.getDefs();
+    const def = defs.find((d) => d.id === id);
+    if (!def) return false;
+    Object.assign(def, patch);
+    this.deps.saveDefs(defs);
+    return true;
   }
 
   private async githubLatest(repo: string): Promise<{ tag: string; assets: Array<{ name: string; url: string; size: number }> }> {
@@ -273,6 +284,7 @@ export class ModManager {
     };
   }
 
+  /** Downloads and unpacks a release into the library */
   private async downloadGithub(def: ModDef, tag: string, assets: Array<{ name: string; url: string; size: number }>): Promise<void> {
     const pattern = def.assetPattern ? globToRegex(def.assetPattern) : /\.zip$/i;
     const asset = assets.find((a) => pattern.test(a.name));
@@ -299,9 +311,6 @@ export class ModManager {
     } finally {
       await fs.promises.rm(file, { force: true });
     }
-    def.version = tag;
-    def.latestVersion = tag;
-    def.checkedAt = Date.now();
   }
 
   // ------------------------------------------------------------ defs and jobs
@@ -337,14 +346,17 @@ export class ModManager {
     const def = validateModInput(input, defs, this.libraryEntries());
     this.saveDef(def);
     this.runJob(def.id, def.source === 'github' ? 'download' : 'prepare', async () => {
+      let version: string;
       if (def.source === 'github') {
         const latest = await this.githubLatest(def.repo!);
         await this.downloadGithub(def, latest.tag, latest.assets);
+        version = latest.tag;
+        this.patchDef(def.id, { version, latestVersion: version, checkedAt: Date.now() });
       } else {
-        await this.prepareLocal(def);
+        version = await this.prepareLocal(def);
+        this.patchDef(def.id, { version });
       }
-      this.saveDef(def);
-      this.log(`Added ${def.name} ${def.version}.`);
+      this.log(`Added ${def.name} ${version}.`);
     });
     return def;
   }
@@ -369,11 +381,7 @@ export class ModManager {
       if (def.source !== 'github' || !def.repo) continue;
       try {
         const latest = await this.githubLatest(def.repo);
-        const fresh = this.deps.getDefs().find((d) => d.id === def.id);
-        if (!fresh) continue;
-        fresh.latestVersion = latest.tag;
-        fresh.checkedAt = Date.now();
-        this.saveDef(fresh);
+        this.patchDef(def.id, { latestVersion: latest.tag, checkedAt: Date.now() });
       } catch (err) {
         this.log(`Update check failed for ${def.name}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -388,10 +396,10 @@ export class ModManager {
       if (def.source === 'github') {
         const latest = await this.githubLatest(def.repo!);
         if (latest.tag !== def.version) await this.downloadGithub(def, latest.tag, latest.assets);
+        this.patchDef(id, { version: latest.tag, latestVersion: latest.tag, checkedAt: Date.now() });
       } else {
-        await this.prepareLocal(def);
+        this.patchDef(id, { version: await this.prepareLocal(def) });
       }
-      this.saveDef(def);
     });
   }
 
@@ -399,6 +407,7 @@ export class ModManager {
   public async remove(id: string): Promise<{ removed: boolean; detail: string }> {
     const def = this.deps.getDefs().find((d) => d.id === id);
     if (!def) throw new ModError('Unknown mod.');
+    if (this.jobs.get(id) && !this.jobs.get(id)!.error) throw new ModError('Wait for the download to finish first.');
     def.servers = [];
     def.enabled = false;
     this.saveDef(def);
@@ -482,14 +491,21 @@ export class ModManager {
     for (const t of this.targets()) {
       if (only?.keys && !only.keys.includes(t.key)) continue;
       if (!only?.ignoreRunning && t.serverIds.some((id) => this.deps.isRunning(id))) continue;
-      await this.withLock(t.key, async () => {
+      await this.withLock('install-state', async () => {
         const state = this.readState();
         const installed = state[t.key] ?? {};
         // Remove first (also old versions), then install
         for (const [modId, rec] of Object.entries(installed)) {
           const def = defs.find((d) => d.id === modId);
           if (!def || !this.wanted(def, t) || rec.version !== def.version) {
-            await this.uninstallFrom(t, modId, rec, state);
+            try {
+              await this.uninstallFrom(t, modId, rec, state);
+              this.errors.delete(`${t.key}|${modId}`);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.errors.set(`${t.key}|${modId}`, msg);
+              this.log(msg);
+            }
           }
         }
         for (const def of defs) {
@@ -556,7 +572,7 @@ export class ModManager {
       }
     } catch (err) {
       // Put everything back the way it was
-      await this.uninstallFrom(t, def.id, rec, state);
+      await this.uninstallFrom(t, def.id, rec, state).catch((e) => this.log(String(e)));
       throw err;
     }
     this.writeState(state);
@@ -571,13 +587,23 @@ export class ModManager {
   ): Promise<void> {
     const backupRoot = path.join(this.ccDir, 'backups', crypto.createHash('sha1').update(t.key).digest('hex').slice(0, 12), modId);
     const backups = new Set(rec.backups);
+    const failed: string[] = [];
     for (const rel of rec.files) {
       const dest = path.join(t.root, ...rel.split('/'));
-      if (backups.has(rel)) {
-        await fs.promises.copyFile(path.join(backupRoot, ...rel.split('/')), dest);
-      } else {
-        await fs.promises.rm(dest, { force: true });
+      const bak = path.join(backupRoot, ...rel.split('/'));
+      try {
+        if (backups.has(rel) && fs.existsSync(bak)) await fs.promises.copyFile(bak, dest);
+        else await fs.promises.rm(dest, { force: true });
+      } catch (err) {
+        // Carry on with the rest: one locked file shouldn't leave the others behind
+        failed.push(`${rel} (${err instanceof Error ? err.message : String(err)})`);
       }
+    }
+    if (failed.length > 0) {
+      // Keep only what's left, so the next attempt finishes the job
+      rec.files = rec.files.filter((f) => failed.some((x) => x.startsWith(`${f} (`)));
+      this.writeState(state);
+      throw new ModError(`Couldn't remove ${failed.length} file(s) of ${modId} from ${t.label}: ${failed.slice(0, 3).join('; ')}`);
     }
     for (const d of [...rec.dirs].reverse()) {
       try {
@@ -610,9 +636,11 @@ export class ModManager {
   /** Before a DCS update (all servers stopped): take mods out of the install */
   public async beforeDcsUpdate(): Promise<void> {
     for (const t of this.targets().filter((x) => x.kind === 'install')) {
-      await this.withLock(t.key, async () => {
+      await this.withLock('install-state', async () => {
         const state = this.readState();
-        for (const [modId, rec] of Object.entries(state[t.key] ?? {})) await this.uninstallFrom(t, modId, rec, state);
+        for (const [modId, rec] of Object.entries(state[t.key] ?? {})) {
+          await this.uninstallFrom(t, modId, rec, state).catch((e) => this.log(`Before the DCS update: ${String(e)}`));
+        }
       });
     }
   }

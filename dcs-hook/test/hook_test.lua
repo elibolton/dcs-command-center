@@ -433,6 +433,13 @@ sendCommand({ action = "sync_chat_filter", syncId = "f2", parts = 1, part = 1, t
     enabled = true, mode = "block", warn = "", words = { "heck" } })
 frames(1)
 check(CALLBACKS.onPlayerTrySendChat(2, "heck", true) == "", "block mode hides the whole message")
+sendCommand({ action = "sync_chat_filter", syncId = "f2b", parts = 1, part = 1, token = "s3cret",
+    enabled = true, mode = "censor", warn = "", words = { "badass" } })
+frames(1)
+local linkMark = #SENT + 1
+check(CALLBACKS.onPlayerTrySendChat(2, "-linkme BADA55", true) == "", "a link code that reads as a filtered word is still hidden")
+local lp = packets("chat", linkMark)
+check(#lp == 1 and lp[1]:find("BADA55", 1, true) and not lp[1]:find('"filtered"', 1, true), "and reaches the Command Center unfiltered")
 sendCommand({ action = "sync_chat_filter", syncId = "f3", parts = 1, part = 1, token = "s3cret", enabled = false, words = {} })
 frames(1)
 check(CALLBACKS.onPlayerTrySendChat(2, "heck", true) == nil, "turning the filter off lets everything through")

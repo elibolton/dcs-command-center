@@ -2139,7 +2139,8 @@ local function findPlayerId(target)
     for _, pid in ipairs(ids) do
         local okP, info = pcall(net.get_player_info, pid)
         if okP and info then
-            if tostring(pid) == tStr or tostring(info.ucid or "") == tStr or tostring(info.name or ""):lower() == tLower then
+            -- UCIDs compare without case: the Command Center keeps them lower case
+            if tostring(pid) == tStr or tostring(info.ucid or ""):lower() == tLower or tostring(info.name or ""):lower() == tLower then
                 return pid
             end
         end
@@ -2477,9 +2478,14 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
         if info.side == 1 then side = "red"
         elseif info.side == 2 then side = "blue" end
         local isCmd = trimmed:sub(1, #chatPrefix) == chatPrefix
+        -- Our own link command: hidden from public chat, and never filtered (a hex code like
+        -- BADA55 reads as a word once look-alikes are applied). With another prefix, "-linkme"
+        -- belongs to DCSServerBot and is left for it.
+        local linkCmd = chatPrefix .. "linkme"
+        local isLink = trimmed:lower():sub(1, #linkCmd) == linkCmd
         -- The filter never decides on an error: the message then goes through as typed
         local starred = nil
-        if chatFilter.enabled and #chatFilter.words > 0 then
+        if not isLink and chatFilter.enabled and #chatFilter.words > 0 then
             local okF, res = pcall(filterChat, trimmed)
             if okF then starred = res end
         end
@@ -2499,12 +2505,7 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
             if chatFilter.mode == "block" then return "" end
             return starred
         end
-        -- Keep private link codes out of public DCS chat. Only our own command: with another prefix,
-        -- "-linkme" belongs to DCSServerBot and is left for it.
-        local linkCmd = chatPrefix .. "linkme"
-        if trimmed:lower():sub(1, #linkCmd) == linkCmd then
-            return ""
-        end
+        if isLink then return "" end
     end
 end
 

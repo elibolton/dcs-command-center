@@ -89,6 +89,17 @@ const COVER_WORD: Record<number, string> = { 1: 'few clouds', 2: 'scattered clou
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
+/** "10+", "6", "1/2", "1 1/2", "P6SM" → statute miles */
+function parseStatuteMiles(v: string): number {
+  const t = v.trim().toUpperCase().replace(/SM$/, '').replace(/^[PM]/, '').replace(/\+$/, '');
+  const mixed = /^(\d+)\s+(\d+)\/(\d+)$/.exec(t);
+  if (mixed) return Number(mixed[1]) + Number(mixed[2]) / Number(mixed[3]);
+  const frac = /^(\d+)\/(\d+)$/.exec(t);
+  if (frac) return Number(frac[1]) / Number(frac[2]);
+  const n = Number.parseFloat(t);
+  return Number.isFinite(n) ? n : 10;
+}
+
 /**
  * Turns a METAR into DCS weather. DCS can't take a METAR as is, so some of this is an approximation:
  * the most significant cloud layer becomes one of DCS's cloud presets, rain picks a rainy preset, and
@@ -96,7 +107,7 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
  */
 export function metarToWeather(m: MetarReport): WeatherSettings {
   const wx = (m.wxString ?? '').toUpperCase();
-  const visSm = typeof m.visib === 'number' ? m.visib : m.visib === '10+' || m.visib == null ? 10 : Number.parseFloat(String(m.visib));
+  const visSm = typeof m.visib === 'number' ? m.visib : m.visib == null ? 10 : parseStatuteMiles(String(m.visib));
   const visM = Number.isFinite(visSm) ? (visSm >= 10 ? 80_000 : clamp(Math.round(visSm * 1609), 200, 80_000)) : 80_000;
 
   // The worst layer decides the preset; its base is the cloud base
@@ -271,7 +282,16 @@ function valueEnd(text: string, start: number): number {
     for (let i = start; i < text.length; i++) {
       const c = text[i];
       if (c === '"' || c === "'") i = skipString(text, i);
-      else if (c === '{') depth++;
+      else if (c === '-' && text[i + 1] === '-') {
+        const nl = text.indexOf('\n', i);
+        i = nl < 0 ? text.length : nl;
+      } else if (c === '[' && (text[i + 1] === '[' || text[i + 1] === '=')) {
+        const m = /^\[(=*)\[/.exec(text.slice(i, i + 64));
+        if (m) {
+          const close = text.indexOf(`]${m[1]}]`, i);
+          i = close < 0 ? text.length : close + m[1].length + 1;
+        }
+      } else if (c === '{') depth++;
       else if (c === '}' && --depth === 0) return i + 1;
     }
     throw new MissionEditError('Mission table is not closed');
@@ -355,7 +375,8 @@ export function applyWeather(w: LuaTable, s: WeatherSettings): void {
     set('at2000', s.wind.at2000);
     set('at8000', s.wind.at8000);
   }
-  w.name = s.summary.slice(0, 120);
+  // ASCII only: the mission is edited byte for byte, whatever its text encoding
+  w.name = s.summary.replace(/°/g, '').replace(/[^\x20-\x7e]/g, '').slice(0, 120);
 }
 
 export interface MissionInfo {
@@ -432,7 +453,16 @@ export function readMissionInfo(text: string): MissionInfo {
 
 // ---------------------------------------------------------------- the .miz file
 
-const sha256 = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const shaCache = new Map<string, { size: number; mtimeMs: number; sha: string }>();
+/** File hash, cached until the file's size or modified time changes (the console asks every few seconds) */
+function sha256(file: string): string {
+  const st = fs.statSync(file);
+  const hit = shaCache.get(file);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.sha;
+  const sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  shaCache.set(file, { size: st.size, mtimeMs: st.mtimeMs, sha });
+  return sha;
+}
 
 interface EditState {
   missionPath: string;
@@ -492,11 +522,22 @@ export class MissionEditor {
     };
   }
 
+  private infoCache = new Map<string, { size: number; mtimeMs: number; info: MissionInfo }>();
+
   public readInfo(missionPath: string): MissionInfo {
     const file = checkEditablePath(missionPath);
+    const st = fs.statSync(file);
+    const hit = this.infoCache.get(file);
+    if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.info;
+    const info = this.readInfoUncached(file);
+    this.infoCache.set(file, { size: st.size, mtimeMs: st.mtimeMs, info });
+    return info;
+  }
+
+  private readInfoUncached(file: string): MissionInfo {
     const entry = listZipEntries(file).find((e) => e.name === 'mission');
     if (!entry) throw new MissionEditError(`${path.basename(file)} has no mission table`);
-    return readMissionInfo(readZipEntry(file, entry).toString('utf8'));
+    return readMissionInfo(readZipEntry(file, entry).toString('latin1'));
   }
 
   /** Changes the mission file. Returns a short description of what changed. */
@@ -507,7 +548,9 @@ export class MissionEditor {
     const entries = listZipEntries(file);
     const entry = entries.find((e) => e.name === 'mission');
     if (!entry) throw new MissionEditError(`${path.basename(file)} has no mission table`);
-    const text = readZipEntry(file, entry).toString('utf8');
+    // latin1 maps each byte to one character and back, so text we don't change stays byte-identical
+    // (missions saved by older DCS versions aren't always valid UTF-8)
+    const text = readZipEntry(file, entry).toString('latin1');
     const edited = editMissionText(text, change);
 
     fs.mkdirSync(this.backupDir, { recursive: true });
@@ -524,12 +567,15 @@ export class MissionEditor {
     this.pruneBackups(key);
 
     const staged = `${file}.cc-new`;
-    rewriteZip(file, staged, new Map([['mission', Buffer.from(edited.text, 'utf8')]]));
     try {
-      fs.renameSync(staged, file);
-    } catch {
-      // Windows refuses to replace a file another program has open; copying over it still works
-      fs.copyFileSync(staged, file);
+      rewriteZip(file, staged, new Map([['mission', Buffer.from(edited.text, 'latin1')]]));
+      try {
+        fs.renameSync(staged, file);
+      } catch {
+        // Windows refuses to replace a file another program has open; copying over it still works
+        fs.copyFileSync(staged, file);
+      }
+    } finally {
       fs.rmSync(staged, { force: true });
     }
     const state: EditState = {

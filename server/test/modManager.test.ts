@@ -42,7 +42,9 @@ function write(rel: string, text: string): void {
 }
 
 async function settle(m: ModManager): Promise<void> {
-  for (let i = 0; i < 100 && m.list().some((x) => x.job && !x.job.error); i++) await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < 1000 && m.list().some((x) => x.job && !x.job.error); i++) await new Promise((r) => setTimeout(r, 10));
+  // The job's follow-up copy runs after the job is cleared: let it finish too
+  await m.reconcile();
 }
 
 describe('mod manager', () => {
@@ -132,6 +134,68 @@ describe('mod manager', () => {
     expect(fs.existsSync(file)).toBe(false);
     await m.afterDcsUpdate();
     expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it('keeps server ticks made while a download runs, and stays removed', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    fetchImpl = (async (input: string | URL | Request) => {
+      if (String(input).includes('api.github.com')) {
+        return Response.json({ tag_name: 'v1', assets: [{ name: 'a.zip', browser_download_url: 'https://github.com/o/r/releases/download/v1/a.zip', size: 10 }] });
+      }
+      await gate;
+      return new Response(buildZip([{ name: 'Scripts/a.lua', data: 'a' }]));
+    }) as typeof fetch;
+    const m = manager();
+    const def = m.add({ name: 'Slow', source: 'github', repo: 'o/r', target: 'saved_games', subPath: '' });
+    await new Promise((r) => setTimeout(r, 10));
+    await m.setTargets(def.id, { servers: ['s1'] });
+    await expect(m.remove(def.id)).rejects.toThrow(/Wait for the download/);
+    release();
+    await settle(m);
+    expect(defs[0].servers).toEqual(['s1']);
+    expect(defs[0].version).toBe('v1');
+    expect(fs.readFileSync(path.join(dir, 'sg1/Scripts/a.lua'), 'utf8')).toBe('a');
+  });
+
+  it('records every install when two happen at once', async () => {
+    write('mods/A/Scripts/a.lua', 'a');
+    write('mods/B/Scripts/b.lua', 'b');
+    const m = manager();
+    const a = m.add({ name: 'A', source: 'local', localPath: 'A', target: 'saved_games', subPath: '' });
+    const b = m.add({ name: 'B', source: 'local', localPath: 'B', target: 'saved_games', subPath: '' });
+    await settle(m);
+    await Promise.all([m.setTargets(a.id, { servers: ['s1'] }), m.setTargets(b.id, { servers: ['s2'] })]);
+    await Promise.all([m.setTargets(a.id, { servers: [] }), m.setTargets(b.id, { servers: [] })]);
+    expect(fs.existsSync(path.join(dir, 'sg1/Scripts/a.lua'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'sg2/Scripts/b.lua'))).toBe(false);
+  });
+
+  it('finishes removing a mod even if a backup went missing', async () => {
+    write('mods/A/Scripts/a.lua', 'new');
+    write('mods/A/Scripts/b.lua', 'b');
+    write('sg1/Scripts/a.lua', 'old');
+    const m = manager();
+    const a = m.add({ name: 'A', source: 'local', localPath: 'A', target: 'saved_games', subPath: '' });
+    await settle(m);
+    await m.setTargets(a.id, { servers: ['s1'] });
+    fs.rmSync(path.join(dir, 'mods/.cc/backups'), { recursive: true, force: true });
+    await m.setTargets(a.id, { servers: [] });
+    expect(fs.existsSync(path.join(dir, 'sg1/Scripts/b.lua'))).toBe(false);
+    expect(m.list()[0].targets.every((t) => t.state === 'not_installed')).toBe(true);
+  });
+
+  it('reinstalls a folder mod after its files change', async () => {
+    write('mods/F/Scripts/f.lua', 'one');
+    const m = manager();
+    const f = m.add({ name: 'F', source: 'local', localPath: 'F', target: 'saved_games', subPath: '' });
+    await settle(m);
+    await m.setTargets(f.id, { servers: ['s1'] });
+    write('mods/F/Scripts/f.lua', 'two');
+    await new Promise((r) => setTimeout(r, 5));
+    m.update(f.id);
+    await settle(m);
+    expect(fs.readFileSync(path.join(dir, 'sg1/Scripts/f.lua'), 'utf8')).toBe('two');
   });
 
   it('downloads the latest GitHub release and updates when a new one is out', async () => {

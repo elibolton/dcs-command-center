@@ -173,7 +173,10 @@ export class ServerMessenger {
       Boolean(ucid) &&
       !this.welcomedFirstVisit.has(ucid) &&
       (first === null || now - first < 60 * 60_000);
-    if (isFirstVisit) this.welcomedFirstVisit.add(ucid);
+    if (isFirstVisit) {
+      if (this.welcomedFirstVisit.size > 5000) this.welcomedFirstVisit.clear();
+      this.welcomedFirstVisit.add(ucid);
+    }
     const template = isFirstVisit ? welcome.firstVisitText : welcome.text || welcome.firstVisitText;
     if (!template) return [];
 

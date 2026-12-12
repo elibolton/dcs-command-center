@@ -127,6 +127,46 @@ describe('mission text', () => {
   });
 });
 
+describe('debug pass', () => {
+  it('keeps bytes that are not valid UTF-8 exactly as they were', () => {
+    const file = path.join(dir, 'Missions', 'latin.miz');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // "Café" saved as Windows-1252 by an old editor: 0xE9 alone is invalid UTF-8
+    const at = MISSION.indexOf('\t["theatre"]');
+    const fixed = Buffer.concat([
+      Buffer.from(MISSION.slice(0, at) + '\t["descriptionText"] = "Caf', 'latin1'),
+      Buffer.from([0xe9]),
+      Buffer.from('",\n' + MISSION.slice(at), 'latin1'),
+    ]);
+    fs.writeFileSync(file, buildZip([{ name: 'mission', data: fixed }]));
+    new MissionEditor(path.join(dir, 'backups')).apply(file, { weather: presetSettings('fog'), time: 'day' });
+    const out = readZipEntry(file, listZipEntries(file)[0]);
+    expect(out.includes(Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x22]))).toBe(true);
+    // The weather name we write is plain ASCII
+    expect(/\["name"\] = "[\x20-\x7e]*"/.test(out.toString('latin1'))).toBe(true);
+  });
+
+  it('is not fooled by braces in comments inside the weather table', () => {
+    const tricky = MISSION.replace('["enable_fog"] = false,', '["enable_fog"] = false, -- } { it\'s "odd"');
+    const t = parseLuaData(editMissionText(tricky, { weather: presetSettings('broken') }).text).mission as Record<string, any>;
+    expect(t.weather.clouds.preset).toBe('Preset16');
+    expect(t.theatre).toBe('Caucasus');
+  });
+
+  it('reads fractional visibility', () => {
+    expect(metarToWeather({ icaoId: 'X', visib: '1/2', clouds: [] }).visibility).toBe(805);
+    expect(metarToWeather({ icaoId: 'X', visib: '1 1/2', clouds: [] }).visibility).toBe(2414);
+    expect(metarToWeather({ icaoId: 'X', visib: '6+', clouds: [] }).visibility).toBe(9654);
+    expect(metarToWeather({ icaoId: 'X', wdir: 'VRB', wspd: 3, clouds: [] }).summary).toContain('wind variable 3 kt');
+  });
+
+  it('refuses archive names Windows would treat specially', () => {
+    expect(safeEntryPath('Mods/x.lua:hidden')).toBeNull();
+    expect(safeEntryPath('Mods/trailing./x.lua')).toBeNull();
+    expect(safeEntryPath('Mods/x.lua ')).toBeNull();
+  });
+});
+
 describe('METAR', () => {
   it('turns a report into DCS weather', () => {
     const w = metarToWeather({

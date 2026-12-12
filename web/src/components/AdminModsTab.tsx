@@ -232,14 +232,14 @@ export function AdminModsTab({ authHeaders, onFlash }: Props) {
                     Update to {m.latestVersion}
                   </button>
                 )}
-                {m.source === 'local' && m.localPath?.toLowerCase().endsWith('.zip') && (
+                {m.source === 'local' && (
                   <button
                     onClick={() => void call(`/api/admin/mods/${m.id}/update`, 'POST')}
                     disabled={busy || Boolean(working)}
                     className={`${button} border-slate-700 bg-slate-800 text-slate-200`}
-                    title="Use the current copy of the .zip in the mods folder"
+                    title={`Copy the current ${m.localPath?.toLowerCase().endsWith('.zip') ? '.zip' : 'folder'} from the mods folder again`}
                   >
-                    Reload zip
+                    Reinstall
                   </button>
                 )}
                 <button

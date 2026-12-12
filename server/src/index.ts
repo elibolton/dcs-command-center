@@ -490,7 +490,10 @@ const modManager: ModManager = new ModManager({
   },
   isRunning: (serverId) => {
     const st = serverManager.listStatuses().find((s) => s.serverId === serverId)?.state;
-    return st === 'running' || st === 'starting' || st === 'stopping';
+    if (st === 'running' || st === 'starting' || st === 'stopping') return true;
+    // A server started by something else (DCSServerBot, by hand) may not be tracked as a process,
+    // but its hook still reports in
+    return Boolean(state.getSummary(serverId)?.online);
   },
 });
 const modUpdateTimer = setInterval(() => void modManager.checkUpdates(), 12 * 3600_000);
