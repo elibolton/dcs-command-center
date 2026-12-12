@@ -31,6 +31,11 @@ import { SlotAccessManager } from './slotAccess.js';
 import { DEFAULT_MESSAGES, ServerMessagesConfig, ServerMessenger } from './serverMessages.js';
 import { ChatFilterConfig, ChatFilterEnforcer, DEFAULT_CHAT_FILTER, buildFilterParts } from './chatFilter.js';
 import { DcsServerManager } from './serverManager.js';
+import { MissionEditor } from './missionEdit.js';
+import { DEFAULT_VOTES, MissionVoteManager, VoteConfig } from './missionVotes.js';
+import { DEFAULT_REAL_WEATHER, RealWeatherConfig, RealWeatherService } from './realWeather.js';
+import { installRoot, MissionTools, savedGamesRoot } from './missionTools.js';
+import { ModDef, ModManager } from './modManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
 import { ManagedServerConfig } from './types.js';
 import { applyToFiles, missionScriptingFiles } from './footholdPersistence.js';
@@ -74,6 +79,9 @@ const CHAT_PREFIX = resolveChatPrefix(process.env.CHAT_COMMAND_PREFIX, ALONGSIDE
 const DB_PATH = process.env.DB_PATH ?? path.resolve(__dirname, '../../data/dcs-command.db');
 const BACKUPS_DIR = process.env.BACKUPS_DIR ?? path.resolve(__dirname, '../../data/backups');
 const MISSIONS_FALLBACK_DIR = path.resolve(__dirname, '../../data/missions');
+const DATA_DIR = path.dirname(DB_PATH);
+const MODS_DIR = process.env.MODS_DIR ?? path.join(DATA_DIR, 'mods');
+const MISSION_BACKUPS_DIR = path.join(DATA_DIR, 'mission-backups');
 const SERVERS_CONFIG_PATH =
   process.env.SERVERS_CONFIG ?? path.resolve(__dirname, '../../servers.json');
 const PUBLIC_MAP_URL = process.env.PUBLIC_MAP_URL ?? `http://localhost:${HTTP_PORT}`;
@@ -150,11 +158,20 @@ const state = new WorldStateManager();
 const recorder = new ReplayRecorder();
 const db = new CommandDatabase(DB_PATH);
 const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
-const serverManager = new DcsServerManager(state, {
+const serverManager: DcsServerManager = new DcsServerManager(state, {
   configFilePath: ENABLE_MOCK ? undefined : SERVERS_CONFIG_PATH,
   externalControl: ALONGSIDE_DCSSERVERBOT,
   // DCS updates overwrite MissionScripting.lua; put Foothold saving back before servers relaunch
-  afterDcsUpdate: () => ensureFootholdPersistence('after DCS update'),
+  afterDcsUpdate: async () => {
+    ensureFootholdPersistence('after DCS update');
+    await modManager.afterDcsUpdate();
+  },
+  // DCS's updater would flag or overwrite mods in the install: take them out first
+  beforeDcsUpdate: (): Promise<void> => modManager.beforeDcsUpdate(),
+  beforeStart: async (serverId) => {
+    await modManager.beforeStart(serverId);
+    await missionTools.beforeStart(serverId);
+  },
 });
 
 const footholdStats = new FootholdStatsReader(
@@ -213,6 +230,7 @@ const moderation = new ModerationEngine(db, commandBridge, {
   onAlert: (title, detail, color) => {
     void discordBot?.sendAlert(title, detail, color);
   },
+  helpExtra: (serverId) => missionVotes.helpText(serverId),
   onLinked: (_ucid, discordId) => {
     slotAccess.forgetRoles(discordId);
     void slotAccess.sync();
@@ -355,6 +373,7 @@ state.setHooks({
         chat.ucid,
         chat.message
       );
+      if (!handled) missionVotes.handleCommand(chat.serverId, chat.author, chat.ucid, chat.message);
       // Do not persist or echo private -linkme tokens to public chat logs
       if (handled && chat.message.trim().toLowerCase().startsWith(`${CHAT_PREFIX}linkme`)) {
         return;
@@ -410,11 +429,79 @@ state.setHooks({
   },
 });
 
+// Mission weather and time: votes in game, real-world weather, and the admin console
+const missionEditor = new MissionEditor(MISSION_BACKUPS_DIR);
+const realWeather = new RealWeatherService();
+const missionTools = new MissionTools({
+  editor: missionEditor,
+  realWeather,
+  getRealWeatherConfig: () => db.getSetting<RealWeatherConfig>('realWeather') ?? DEFAULT_REAL_WEATHER,
+  configs: () => serverManager.getConfigs(),
+  loadedFile: (serverId) => state.getMissionFile(serverId),
+  missionName: (serverId) => state.getSummary(serverId)?.missionName,
+  online: (serverId) => Boolean(state.getSummary(serverId)?.online),
+  listMissions: (serverId) => missionManager.listMissions(serverId),
+  restartMission: async (serverId) => {
+    const r = await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' });
+    return { ok: r.ok, detail: r.detail };
+  },
+  say: (serverId, message) => void commandBridge.sendCommand(serverId, { action: 'send_chat', message }),
+  log: (msg) => console.log(msg),
+});
+const missionVotes = new MissionVoteManager({
+  getConfig: () => db.getSetting<VoteConfig>('missionVotes') ?? DEFAULT_VOTES,
+  send: (serverId, cmd) => void commandBridge.sendCommand(serverId, cmd),
+  playerCount: (serverId) => (state.getSnapshot(serverId)?.players ?? []).filter((p) => String(p.id) !== '1').length,
+  blockedReason: (serverId) => missionTools.blockedReason(serverId),
+  apply: async (serverId, change, label) => {
+    const res = await missionTools.changeAndRestart(serverId, change);
+    const name = state.getSummary(serverId)?.serverName ?? serverId;
+    void discordBot?.sendAlert(
+      res.ok ? `🗳️ Vote passed — ${name}` : `🗳️ Vote passed but failed to apply — ${name}`,
+      `${label}: ${res.detail}`,
+      res.ok ? 0x38bdf8 : 0xef4444
+    );
+    return res;
+  },
+  chatPrefix: CHAT_PREFIX,
+});
+const voteTimer = setInterval(() => missionVotes.tick(), 2000);
+
+// Mods: from the mods folder or GitHub releases, into Saved Games or the DCS install
+const MOCK_DCS_DIR = path.join(DATA_DIR, 'mock-dcs');
+const modManager: ModManager = new ModManager({
+  modsDir: MODS_DIR,
+  getDefs: () => db.getSetting<ModDef[]>('mods') ?? [],
+  saveDefs: (defs) => db.setSetting('mods', defs),
+  servers: (): Array<{ serverId: string; serverName: string }> =>
+    serverManager.getConfigs().map((c) => ({ serverId: c.serverId, serverName: c.serverName })),
+  roots: (serverId) => {
+    const cfg = serverManager.getConfigs().find((c) => c.serverId === serverId);
+    if (!cfg) return {};
+    if (cfg.simulated) {
+      // Simulated servers get stand-in folders, so the mod manager can be tried out
+      const sg = path.join(MOCK_DCS_DIR, 'saved-games', serverId);
+      const inst = path.join(MOCK_DCS_DIR, 'install');
+      fs.mkdirSync(sg, { recursive: true });
+      fs.mkdirSync(inst, { recursive: true });
+      return { savedGames: sg, install: inst };
+    }
+    return { savedGames: savedGamesRoot(cfg), install: installRoot(cfg) };
+  },
+  isRunning: (serverId) => {
+    const st = serverManager.listStatuses().find((s) => s.serverId === serverId)?.state;
+    return st === 'running' || st === 'starting' || st === 'stopping';
+  },
+});
+const modUpdateTimer = setInterval(() => void modManager.checkUpdates(), 12 * 3600_000);
+
 scheduler.setNotifier((title, detail) => {
   void discordBot.sendAlert(title, detail, 0x38bdf8);
 });
 
 serverManager.onLifecycleEvent((ev) => {
+  // A server just stopped: mods waiting for it can be copied now
+  if (ev.action === 'stopped' || ev.action === 'crashed') void modManager.reconcile().catch((err) => console.error('[Mods]', err));
   const color =
     ev.action === 'crashed'
       ? 0xef4444
@@ -471,6 +558,11 @@ const routeContext: RouteContext = {
   appUpdater,
   slotAccess,
   serverMessenger,
+  missionEditor,
+  missionTools,
+  missionVotes,
+  realWeather,
+  modManager,
   syncChatFilter: () => syncChatFilter(),
   enableMock: ENABLE_MOCK,
   udpPort: UDP_PORT,
@@ -708,6 +800,8 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(banSyncTimer);
   clearInterval(slotSyncTimer);
   clearInterval(announcementTimer);
+  clearInterval(voteTimer);
+  clearInterval(modUpdateTimer);
   clearInterval(maintenanceTimer);
   mockSim?.stop();
   hookUpdater.stop();

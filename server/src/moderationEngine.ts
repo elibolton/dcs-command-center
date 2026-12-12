@@ -23,6 +23,8 @@ export interface ModerationCallbacks {
   onAlert: (title: string, detail: string, color?: number) => void;
   /** A pilot just linked their DCS profile to Discord (reserved slots re-check their roles) */
   onLinked?: (ucid: string, discordId: string) => void;
+  /** More commands for -help on this server (e.g. votes) */
+  helpExtra?: (serverId: string) => string;
 }
 
 export class ModerationEngine {
@@ -74,7 +76,7 @@ export class ModerationEngine {
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
         target: author,
-        message: `Commands: ${p}911 <msg> (page admins), ${p}linkme <CODE> (link Discord), ${p}forgive (forgive teamkill)`,
+        message: `Commands: ${p}911 <msg> (page admins), ${p}linkme <CODE> (link Discord), ${p}forgive (forgive teamkill)${this.callbacks.helpExtra?.(serverId) ?? ''}`,
       });
       return true;
     }

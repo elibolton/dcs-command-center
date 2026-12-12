@@ -36,7 +36,8 @@ The hook hides the Command Center's own `!linkme` messages from public chat, so 
 others. DCSServerBot's `-linkme` is left alone.
 
 **Everything else works as usual:** the live map, fog of war, Foothold, stats, replay, bans and the
-watchlist, the chat bridge, and mission tools (load or restart a mission, pause, kick, broadcast). These
+watchlist, the chat bridge, mission tools (load or restart a mission, pause, kick, broadcast), mission
+weather and votes, and mods. These
 act through the Command Center's own hook, and don't involve DCSServerBot's processes at all.
 
 ## Why they don't conflict
@@ -76,6 +77,13 @@ updater only write its own two hook files.
 - **CPU cores**: if DCSServerBot sets `affinity` for a server, leave the Command Center's CPU cores for
   that server empty. Otherwise whichever tool sets it last wins.
 - **Chat filter**: if DCSServerBot's profanity filter is on too, both apply. Keep the word list in one.
+- **Mission weather**: DCSServerBot's MizEdit and RealWeather change missions too. Don't set up the same
+  server's weather in both: whichever writes last wins.
+- **Votes**: with DCSServerBot running, the Command Center's votes are `!vote`, `!yes` and `!no`, so they
+  don't clash with DCSServerBot's own `-` commands. Mission restarts after a vote go through the hook, not
+  DCSServerBot.
+- **Mods**: DCSServerBot's mod manager and the Command Center's each keep their own records. Install any
+  one mod with only one of them, or each will think the other's files are someone else's.
 - **Bans**: the two ban lists are separate. A player banned in one isn't banned in the other. Pick one
   to ban with, or ban in both.
 - **CPU**: each hook does its own reading of the mission. The Command Center spreads its work out (see

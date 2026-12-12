@@ -14,6 +14,8 @@ import {
   Lock,
   Map as MapIcon,
   MessageSquare,
+  CloudSun,
+  Package,
   Pause,
   Play,
   LogOut,
@@ -45,6 +47,8 @@ import { AdminMissionsTab } from './AdminMissionsTab';
 import { AdminModerationTab } from './AdminModerationTab';
 import { AdminSlotsTab } from './AdminSlotsTab';
 import { AdminMessagesTab } from './AdminMessagesTab';
+import { AdminWeatherTab } from './AdminWeatherTab';
+import { AdminModsTab } from './AdminModsTab';
 import { AdminChatFilterPanel } from './AdminChatFilterPanel';
 import { CpuAffinityControl } from './CpuAffinityControl';
 import { AppUpdateControl } from './AppUpdateControl';
@@ -52,7 +56,7 @@ import { AppUpdateControl } from './AppUpdateControl';
 /** The hook protocol this build expects (`PROTOCOL_VERSION` in dcs-moving-map-hook.lua) */
 const CURRENT_HOOK_PROTOCOL = 2;
 
-type AdminTab = 'servers' | 'missions' | 'moderation' | 'slots' | 'messages' | 'logs';
+type AdminTab = 'servers' | 'missions' | 'moderation' | 'slots' | 'messages' | 'weather' | 'mods' | 'logs';
 
 interface AdminConsoleProps {
   activeServerId: string | null;
@@ -672,6 +676,8 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
               ['moderation', 'Moderation & Watchlist', ShieldBan, counts ? counts.bans + counts.watchlist : bans.length + watchlist.length],
               ['slots', 'Reserved Slots', Lock, 0],
               ['messages', 'Messages', MessageSquare, 0],
+              ['weather', 'Weather & Votes', CloudSun, 0],
+              ['mods', 'Mods', Package, 0],
               ['logs', 'Live dcs.log', Terminal, 0],
             ] as const
           ).map(([id, label, Icon, count]) => (
@@ -1370,6 +1376,10 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
         )}
 
         {/* ==================== TAB 4: LIVE DCS.LOG VIEWER ==================== */}
+        {tab === 'weather' && <AdminWeatherTab servers={managedServers} authHeaders={authHeaders} onFlash={flash} />}
+
+        {tab === 'mods' && <AdminModsTab authHeaders={authHeaders} onFlash={flash} />}
+
         {tab === 'logs' && (
           <AdminLogsTab
             serverId={effectiveServerId}

@@ -2054,11 +2054,15 @@ local function pushMeta()
         local mn = DCS.getMissionName()
         if mn and mn ~= "" then missionName = mn end
     end)
+    -- Full path of the loaded .miz: weather votes and real weather change this file
+    local okMf, missionFile = pcall(DCS.getMissionFilename)
+    if not okMf or type(missionFile) ~= "string" then missionFile = nil end
 
     sendJsonPacket({
         type = "meta",
         serverName = cfg.serverName,
         missionName = missionName,
+        missionFile = missionFile,
         theatre = missionMeta.theatre or "Caucasus",
         missionTime = missionMeta.missionTime or 0,
         startTime = missionMeta.startTime or 0,
@@ -2546,10 +2550,12 @@ function callbacks.onMissionLoadEnd()
     lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent, lastPausedFull = 0, 0, 0, 0, 0, 0, 0, 0
     lastDetect, lastDrawing = 0, 0
 
+    local okMf, missionFile = pcall(DCS.getMissionFilename)
     sendJsonPacket({
         type = "mission_reset",
         serverName = cfg.serverName,
         missionName = DCS.getMissionName() or "Loading...",
+        missionFile = (okMf and type(missionFile) == "string") and missionFile or "",
     })
 
     if ensureMissionInjected() then

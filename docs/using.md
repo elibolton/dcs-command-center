@@ -63,6 +63,8 @@ update hour and the Command Center's version, with **Update now**.
 | **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist, friendly-fire points and the chat filter. |
 | **Reserved Slots** | Rules that keep some aircraft slots for Discord roles or named pilots. See below. |
 | **Messages** | A welcome message for joining players, and announcements repeated on a timer. See below. |
+| **Weather & Votes** | Each server's mission: change its weather or time of day, restore the original, player votes and real-world weather. See below. |
+| **Mods** | Mods from the mods folder or GitHub, and which servers have them. See below. |
 | **Live dcs.log** | Each server's `dcs.log`, live, with search and filters. |
 
 With `ALONGSIDE_DCSSERVERBOT=true`, the start, stop, restart, update and recovery controls are hidden.
@@ -146,6 +148,51 @@ can be limited to some servers.
 The welcome needs each server's hook from this version, like reserved slots. Announcements work on any
 version.
 
+### Mission weather and time
+
+The **Weather & Votes** tab shows each server's mission file, map, start time and clouds. Pick a weather
+or a time of day, then:
+
+- **Save to mission** changes the file; it shows up at the next mission restart.
+- **Save and restart mission** changes it and restarts the mission now. Players go back to slot
+  selection.
+- **Restore original** puts back the mission as it was before the Command Center first changed it.
+
+These change the `.miz` file itself. The original is kept in `data\mission-backups`. Foothold missions
+pick up their saved campaign as usual after the restart.
+
+**Player votes**: tick **On**, choose whether players may vote on weather, time of day or both, and how a
+vote passes. Players then type `-vote weather rain` or `-vote time night`, and the others answer `-yes`
+or `-no`. A passed vote restarts the mission 30 seconds later. A vote in progress shows on the server's
+card, with **Cancel**.
+
+**Real-world weather**: type an airport's ICAO code for a server (like `UGTB` for Tbilisi) and press
+**Check** to see its current weather. **Apply and restart** loads it now. Tick **Refresh each time the
+Command Center starts this server** to load the latest report before every start, including scheduled
+restarts. Pick an airport on or near your map. Not every airport publishes reports; **Check** tells you.
+
+The server needs this version's hook for the Command Center to know exactly which mission file is
+loaded. Until then it uses the mission list in `serverSettings.lua`.
+
+### Mods
+
+Put a mod's folder or `.zip` in the mods folder (shown at the top of the **Mods** tab; `data\mods` by
+default), or have its GitHub repository handy. Then **Add mod**:
+
+1. **From the mods folder** (pick it) or **From GitHub releases** (`owner/name`; optionally which release
+   file, such as `*.zip`).
+2. **Install into** each server's Saved Games folder (most mods: aircraft, liveries, scripts) or the DCS
+   install (a few mods need this).
+3. **Folder inside it**: where the mod's files go, for example `Mods/aircraft` for an aircraft whose zip
+   holds an `A-4E-C` folder.
+
+Adding a mod copies nothing. Tick the servers that should have it (or **DCS install**). Stopped servers get
+it straight away; a running one shows "Installs when stopped or next started". Untick to remove it; the
+files it replaced come back. **Update to …** appears when a GitHub mod has a newer release.
+
+The mod manager won't write into `Missions\Saves`, `Config`, `Logs`, `MissionScripting.lua` or DCS's
+`bin` folders; a mod that tries isn't installed, and the card says why.
+
 ## Discord
 
 When the bot is set up, it keeps a status message for each server in your status channel, posts alerts
@@ -188,6 +235,9 @@ whatever `CHAT_COMMAND_PREFIX` says).
 | `-911 <message>` | Pages the admins in Discord with your server, name and message |
 | `-linkme <code>` | Links your DCS pilot to Discord, with the code from `/linkme`. Hidden from public chat. |
 | `-forgive` | Forgives a teamkill against you, within 60 seconds. The other player gets their points back. |
+| `-vote weather <choice>` | Starts a vote on the weather: `clear`, `few`, `scattered`, `broken`, `overcast`, `rain`, `storm` or `fog`. Only if votes are on. |
+| `-vote time <choice>` | Starts a vote on the time of day: `dawn`, `morning`, `day`, `afternoon`, `dusk` or `night` |
+| `-yes`, `-no` | Answers the vote that's running |
 
 ### Friendly fire
 

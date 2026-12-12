@@ -11,6 +11,8 @@ you run on the same Windows machine as DCS.
 - **Admin console**: start, stop and restart servers, load missions, schedule restarts, run the DCS
   updater, pin servers to CPU cores, back up Foothold saves, kick and ban, reserve slots for Discord
   roles or named pilots, welcome players and post announcements, filter chat, read `dcs.log` live.
+- **Missions and mods**: change a mission's weather or time of day, let players vote on it, load
+  real-world weather from an airport, and install mods from a folder or GitHub on chosen servers.
 - **Discord bot** (optional): server status, alerts, a two-way chat bridge and slash commands.
 
 It talks to DCS through one Lua hook file per server. It does not edit missions, campaign saves or

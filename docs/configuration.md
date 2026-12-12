@@ -47,6 +47,7 @@ Values with `#`, spaces or quotes need quoting: `ADMIN_PASSWORD='my#pass'`.
 | `BACKUP_KEEP` | `14` | How many backups to keep |
 | `CHAT_RETENTION_DAYS` | `90` | Chat history kept (`0` = forever) |
 | `COMBAT_RETENTION_DAYS` | `90` | Combat log kept (`0` = forever). Career stats are always kept. |
+| `MODS_DIR` | `./data/mods` | The mods folder: put mod folders and `.zip` files here |
 
 ### Friendly fire
 

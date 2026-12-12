@@ -2,6 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ManagedServerConfig, MissionFileInfo } from './types.js';
+import { buildZip } from './zipArchive.js';
+
+/** A small but real mission file, for the mock server */
+function mockMiz(theatre: string): Buffer {
+  const mission = `mission = \n{\n\t["date"] = \n\t{\n\t\t["Day"] = 15,\n\t\t["Year"] = 2024,\n\t\t["Month"] = 6,\n\t},\n\t["weather"] = \n\t{\n\t\t["clouds"] = \n\t\t{\n\t\t\t["thickness"] = 200,\n\t\t\t["density"] = 0,\n\t\t\t["base"] = 2500,\n\t\t\t["iprecptns"] = 0,\n\t\t},\n\t\t["visibility"] = \n\t\t{\n\t\t\t["distance"] = 80000,\n\t\t},\n\t\t["name"] = "Summer, clean sky",\n\t},\n\t["theatre"] = "${theatre}",\n\t["start_time"] = 28800,\n} -- end of mission\n`;
+  return buildZip([
+    { name: 'mission', data: mission },
+    { name: 'options', data: 'options = {}\n' },
+  ]);
+}
 
 export class MissionManager {
   constructor(
@@ -43,12 +53,19 @@ export class MissionManager {
       'caucasus-training': ['Squadron_Training_BFM_v3.miz', 'Carrier_Quals_Caucasus.miz'],
     };
 
+    const theatres: Record<string, string> = {
+      'foothold-afghanistan': 'Afghanistan',
+      'syria-ops': 'Syria',
+      'caucasus-training': 'Caucasus',
+    };
     for (const [serverId, files] of Object.entries(seeds)) {
       const dir = this.resolveMissionsDir(serverId);
       const existing = fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.miz'));
-      if (existing.length > 0) continue;
-      for (const name of files) {
-        fs.writeFileSync(path.join(dir, name), `MOCK_MIZ_PLACEHOLDER:${name}\n`);
+      // Older mock runs wrote text placeholders: replace those with small real missions
+      const placeholders = existing.filter((f) => fs.readFileSync(path.join(dir, f)).subarray(0, 20).toString().startsWith('MOCK_MIZ'));
+      if (existing.length > 0 && placeholders.length === 0) continue;
+      for (const name of existing.length > 0 ? placeholders : files) {
+        fs.writeFileSync(path.join(dir, name), mockMiz(theatres[serverId] ?? 'Caucasus'));
       }
     }
   }

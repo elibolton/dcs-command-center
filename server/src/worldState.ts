@@ -104,6 +104,8 @@ interface InternalServerState {
   simulated: boolean;
   theatre: string;
   missionName: string;
+  /** Full path of the loaded .miz, from hooks that report it */
+  missionFile?: string;
   missionTime: number;
   startTime: number;
   lastSeen: number;
@@ -329,6 +331,7 @@ export class WorldStateManager {
 
       case 'mission_reset': {
         if (pkt.missionName) s.missionName = pkt.missionName;
+        if (typeof pkt.missionFile === 'string') s.missionFile = pkt.missionFile || undefined;
         for (const id of s.units.keys()) s.removedUnits.add(id);
         s.units.clear();
         s.weapons.clear();
@@ -357,6 +360,7 @@ export class WorldStateManager {
       case 'meta': {
         if (pkt.serverName) s.serverName = pkt.serverName;
         if (pkt.missionName) s.missionName = pkt.missionName;
+        if (typeof pkt.missionFile === 'string' && pkt.missionFile) s.missionFile = pkt.missionFile;
         if (pkt.theatre) s.theatre = pkt.theatre;
         if (typeof pkt.missionTime === 'number') s.missionTime = pkt.missionTime;
         if (typeof pkt.startTime === 'number') s.startTime = pkt.startTime;
@@ -1066,6 +1070,11 @@ export class WorldStateManager {
         }
       }
     }
+  }
+
+  /** Full path of the .miz the server has loaded, when its hook reports it */
+  public getMissionFile(serverId: string): string | undefined {
+    return this.servers.get(serverId)?.missionFile;
   }
 
   public getSummary(serverId: string): ServerSummary | undefined {

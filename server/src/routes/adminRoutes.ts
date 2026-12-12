@@ -18,6 +18,7 @@ import {
   validateServerMessages,
 } from '../serverMessages.js';
 import { NOT_HANDLED, RouteContext, RouteResult } from './context.js';
+import { handleMissionModRoutes } from './missionModRoutes.js';
 
 /** Backup count for the admin badge: listing the folder every 4 s poll isn't needed */
 let backupCountCache = { at: 0, n: 0 };
@@ -546,6 +547,8 @@ export async function handleAdminRoutes(
       const ucid = decodeParam(watchDelMatch[1]);
       return sendJson(res, 200, { ok: db.removeWatch(ucid) });
     }
+
+    if ((await handleMissionModRoutes(ctx, req, res, url)) !== NOT_HANDLED) return;
 
     return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' });
   }

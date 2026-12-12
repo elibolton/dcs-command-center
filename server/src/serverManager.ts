@@ -48,7 +48,14 @@ export interface DcsServerManagerOptions {
   /** Sets CPU affinity and priority on a process (PowerShell by default; stubbed in tests). */
   affinityApplier?: AffinityApplier;
   /** Runs after DCS_updater.exe finishes and before servers relaunch (e.g. re-apply file patches the update overwrote). */
-  afterDcsUpdate?: () => void;
+  afterDcsUpdate?: () => void | Promise<void>;
+  /** Runs before DCS_updater.exe, once the servers are stopped (e.g. take mods out of the install). */
+  beforeDcsUpdate?: () => Promise<void>;
+  /**
+   * Runs just before the Command Center launches a server (mods waiting to be installed, real-world
+   * weather). Errors are logged and the server starts anyway.
+   */
+  beforeStart?: (serverId: string) => Promise<void>;
 }
 
 interface ManagedRuntime {
@@ -172,6 +179,8 @@ export class DcsServerManager {
     this.stopTimeouts = options?.stopTimeoutsMs ?? { graceful: 20_000, force: 15_000 };
     this.restartDelayMs = options?.restartDelayMs;
     this.afterDcsUpdate = options?.afterDcsUpdate;
+    this.beforeDcsUpdate = options?.beforeDcsUpdate;
+    this.beforeStart = options?.beforeStart;
     this.affinityApplier = options?.affinityApplier ?? applyAffinityWithPowerShell;
     this.sampleCpu();
     this.cpuSampleTimer = setInterval(() => this.sampleCpu(), 3000);
@@ -729,6 +738,7 @@ export class DcsServerManager {
     rt.freezeAlerted = false;
 
     if (rt.config.simulated) {
+      await this.runBeforeStart(rt);
       rt.state = 'running';
       rt.startedAt = Date.now();
       rt.pid = 14000 + Math.floor(Math.random() * 5000);
@@ -772,6 +782,7 @@ export class DcsServerManager {
     }
 
     rt.state = 'starting';
+    await this.runBeforeStart(rt);
     let child: ChildProcess;
     try {
       child = spawn(exe, args, {
@@ -891,7 +902,26 @@ export class DcsServerManager {
     return { ok: true, detail: `Stopped ${rt.config.serverName}${forced ? ' (forced)' : ''}` };
   }
 
-  private afterDcsUpdate?: () => void;
+  private afterDcsUpdate?: () => void | Promise<void>;
+  private beforeDcsUpdate?: () => Promise<void>;
+  private beforeStart?: (serverId: string) => Promise<void>;
+
+  private async runBeforeStart(rt: ManagedRuntime): Promise<void> {
+    if (!this.beforeStart) return;
+    try {
+      // Never let a slow download or weather service hold a server back for long
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        this.beforeStart(rt.config.serverId),
+        new Promise<void>((r) => {
+          timer = setTimeout(r, 10 * 60_000);
+          timer.unref();
+        }),
+      ]).finally(() => clearTimeout(timer));
+    } catch (err) {
+      console.error(`[ServerManager] Pre-start step failed for ${rt.config.serverId}:`, err);
+    }
+  }
 
   public async runDcsUpdater(): Promise<ActionResult> {
     if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
@@ -946,9 +976,14 @@ export class DcsServerManager {
       return { ok: false, detail: `DCS_updater.exe not found (${updaterPath || 'not configured'})` };
     }
 
+    try {
+      await this.beforeDcsUpdate?.();
+    } catch (err) {
+      console.error('[ServerManager] Pre-update step failed:', err);
+    }
     const result = await runCommand(updaterPath, ['--quiet', 'update']);
     try {
-      this.afterDcsUpdate?.();
+      await this.afterDcsUpdate?.();
     } catch (err) {
       console.error('[ServerManager] Post-update hook failed:', err);
     }

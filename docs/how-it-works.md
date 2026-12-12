@@ -209,6 +209,63 @@ cores and normal priority. If Windows refuses, the card says why and it tries ag
 This changes only the running process, not DCS's files. It also works with `ALONGSIDE_DCSSERVERBOT=true`,
 because it doesn't start or stop anything.
 
+## Mission weather and time
+
+A `.miz` is a zip archive. Its `mission` file is one large Lua table, and two parts of it hold the
+weather (`weather`) and the start time (`start_time`, seconds after midnight). The Command Center finds
+those two values without running any Lua, replaces just them, and writes a new archive that copies every
+other file across unchanged. It checks the new archive, then swaps it in.
+
+Weather choices map to DCS's own cloud presets: few, scattered, broken and overcast, two rain presets,
+and fog. Times of day follow the mission's date and map: dawn is just after sunrise there, dusk just
+before sunset.
+
+**Which file?** The hook reports the full path of the loaded mission. If it can't (an older hook), the
+Command Center uses the current entry of the server's mission list in `serverSettings.lua`. After a
+change it reloads the mission, the same as **Restart mission**.
+
+### Votes
+
+A player types `-vote weather rain` or `-vote time night`. The vote is open for 90 seconds (a setting)
+and ends early once everyone on the server has voted. It passes when enough of those who voted said yes
+(60% by default) and there are at least 2 yes votes, or every player when fewer are on. Then the mission
+file is changed and the mission restarts 30 seconds later. Votes wait 30 minutes between each other on a
+server (a setting), and an admin can cancel one.
+
+### Real-world weather
+
+Give a server an airport code (ICAO, like `UGTB`). The Command Center asks aviationweather.gov for that
+airport's latest report (METAR) and turns it into DCS weather:
+
+- the worst cloud layer picks the cloud preset, and its height the cloud base;
+- rain or thunderstorms pick a rain preset, and fog or mist turn on fog;
+- visibility, temperature, pressure and surface wind come straight from the report;
+- winds at 2,000 and 8,000 m are estimated from the surface wind, because METARs don't report them.
+
+Reports are cached for 10 minutes, and one older than 6 hours isn't used. Apply it once with **Apply and
+restart**, or tick **Refresh each time the Command Center starts this server** to have every start
+(including scheduled restarts) use the latest weather.
+
+## Mods
+
+A mod is a folder of files to copy into either each server's Saved Games folder or the DCS install. You
+add one from the mods folder (`data\mods` by default; a folder or a `.zip`) or from a GitHub repository's
+latest release, then tick where it goes.
+
+- **Into which folder**: a mod is copied into a folder you choose, such as `Mods\aircraft`. For a zip
+  whose files sit inside one top folder, like `MyMod-1.2\Mods\...`, tick "use what's inside" to skip that
+  folder.
+- **When**: right away for stopped servers. For a running server, just before the Command Center next
+  starts it, or as soon as it stops. A mod in the DCS install waits until every server using that install
+  is stopped.
+- **How**: each file is copied after backing up whatever was there. The Command Center records every
+  file and folder it wrote (`data\mods\.cc\installs.json`), so removing a mod deletes exactly those
+  files and puts the backups back.
+- **Updates**: GitHub mods are checked for a newer release every 12 hours, and **Check for updates**
+  checks now. **Update to …** downloads it; servers get it the same way as a new install. For a `.zip` in
+  the mods folder, **Reload zip** picks up a new copy.
+- **DCS updates**: mods in the DCS install are removed before the updater runs, and put back after.
+
 ## Storage
 
 Everything the Command Center keeps is in its own folder:
@@ -220,6 +277,8 @@ Everything the Command Center keeps is in its own folder:
 | `data\dcs-command.db` | SQLite: pilot stats, combat log, chat, bans, watchlist, Discord links, admin sessions |
 | `data\backups\` | backup archives |
 | `data\logs\` | self-update log |
+| `data\mission-backups\` | the original of each mission whose weather or time was changed, plus its last 5 versions |
+| `data\mods\` | mods you've added; `.cc` inside it holds unpacked versions, backups of files mods replaced, and the install records |
 
 Chat and combat log entries older than 90 days are removed (both are settings). Career stats are kept.
 

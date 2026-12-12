@@ -7,7 +7,11 @@ something carries a real risk, it says so.
 ## The short version
 
 - **It adds two files per DCS server**, both in that server's `Scripts\Hooks` folder. It never edits
-  missions, campaign saves, DCS's server settings or anyone else's hooks.
+  campaign saves, DCS's server settings or anyone else's hooks.
+- **Missions and mods change only when you ask.** It changes a mission's weather or time of day when an
+  admin does it, when a player vote you switched on passes, or when you set up real-world weather. It
+  keeps a copy of the original first. Mods are copied only to the servers you tick, and every file a mod
+  replaces is backed up.
 - **Setup and the hook never stop or restart DCS.** A server picks up the map at its next normal
   restart.
 - **The hook can't crash or stall DCS.** All its network calls are non-blocking, and everything it does
@@ -24,7 +28,9 @@ something carries a real risk, it says so.
 | :--- | :--- |
 | `Saved Games\<server>\Scripts\Hooks\dcs-moving-map-hook.lua` | Creates it during setup. Afterwards, replaces it with a newer version when it changes (optional, see below). |
 | `Saved Games\<server>\Scripts\Hooks\dcs-moving-map-config.lua` | Creates it during setup, and writes it again each time you apply Setup with that server included. The hook updater never touches it. |
-| `Saved Games\<server>\Missions\` | Only when an admin uploads a `.miz` file in the console. Uploads never overwrite an existing file. |
+| `Saved Games\<server>\Missions\` | When an admin uploads a `.miz` file in the console (uploads never overwrite an existing file). And when you change a mission's weather or time of day: see [Mission weather and time](#mission-weather-and-time). |
+| `Saved Games\<server>\` (other folders) | Only the files of mods you tick for that server: see [Mods](#mods). |
+| `<DCS install>\` | Only the files of mods you install there: see [Mods](#mods). |
 | Its own folder (`.env`, `servers.json`, `data\`) | Settings, database, backups, logs. Setup keeps a `.bak` of the previous `.env` and `servers.json`. |
 | `<DCS install>\Scripts\MissionScripting.lua` | **Nothing**, unless you turn on Foothold saving (see below). |
 
@@ -32,7 +38,8 @@ something carries a real risk, it says so.
 
 - **Campaign saves** (`Missions\Saves\`, including Foothold's campaign and rank files). Backups copy
   them; nothing writes back. Restoring a backup is a manual step you do yourself.
-- **`.miz` mission files**: it loads and lists them, and never edits them.
+- **`.miz` mission files**, apart from the weather and time changes described below. Nothing else in a
+  mission is changed, and the original is kept.
 - **`Config\serverSettings.lua`**: read only, to show the mission list and port in the console.
 - **Other hooks**, including DCSServerBot's. Setup and the hook updater write only the two file names
   above.
@@ -115,6 +122,43 @@ Only load missions you trust. That includes `.miz` files uploaded through the ad
 
 If `MissionScripting.lua` was already changed some other way, leave this off.
 
+## Mission weather and time
+
+These change the `.miz` file itself, in place, so they're off until you use them: an admin changes a
+mission in the **Weather & Votes** tab, you switch on player votes, or you give a server an airport for
+real-world weather.
+
+- **Only two things change**: the mission's weather section and its start time. Everything else in the
+  file (triggers, units, scripts, sounds) is copied across byte for byte.
+- **The original is kept.** Before the first change to a mission, it's copied to
+  `data\mission-backups`, and each change also keeps the version before it (the last 5). **Restore
+  original** puts the first copy back. If the mission was replaced or re-saved since, it says so and
+  leaves your newer file alone.
+- **The new file is written next to the old one and checked** before it replaces it.
+- **Foothold saves are never touched**: files in `Missions\Saves` are refused. Foothold reads its own
+  save when the mission restarts, so the campaign carries on with the new weather.
+- **A vote that passes restarts the mission** 30 seconds later, with a warning on screen. Players go back
+  to slot selection.
+
+## Mods
+
+The mod manager copies files only where you tick it, and only while DCS isn't using them:
+
+- **Files are copied only while the server is stopped.** For a running server, the change waits until
+  the Command Center next starts it (or until it stops). A mod in the DCS install waits until every server
+  using that install is stopped.
+- **Nothing is lost.** A file a mod would replace is backed up first, and put back when you remove the
+  mod. Folders the mod created are removed if they're empty.
+- **Some places are refused outright**: `Missions\Saves`, `Config` (which holds `serverSettings.lua`),
+  `Logs`, the Command Center's own hook, `Scripts\MissionScripting.lua` and DCS's `bin` folders. A mod
+  with any file there isn't installed at all.
+- **Archives are checked** before anything is unpacked: a path that would land outside the mod's folder
+  stops the whole mod.
+- **Mods in the DCS install are taken out before a DCS update** and put back after, so the updater
+  doesn't see changed files.
+- **GitHub mods are downloaded only when you add or update one** (a daily check only looks for new
+  versions). They're code from someone else: add only mods you'd install by hand.
+
 ## Network and access
 
 | Port | Who listens | Who can reach it |
@@ -162,6 +206,8 @@ If you let the Command Center manage your servers:
 - Scheduled restarts warn players 5 minutes and 1 minute ahead, and can wait until the server is empty.
 - CPU cores and priority, if you set them, are applied to the running process only. A server with
   nothing set is never touched.
+- Just before it starts a server, it installs mods waiting for it and, if you asked for it, refreshes
+  the mission's real-world weather. If either fails, the server starts anyway.
 
 All of it is off by default. With DCSServerBot managing the servers, it's switched off entirely: see
 [Running alongside DCSServerBot](dcsserverbot.md).
@@ -180,6 +226,9 @@ All of it is off by default. With DCSServerBot managing the servers, it's switch
 
 - Stats, chat, bans and sessions stay in one SQLite file on your machine. Nothing is sent anywhere
   except to your own Discord server, if you set up the bot.
+- Two features fetch from the internet, only when you use them: real-world weather asks
+  aviationweather.gov for an airport code's report (nothing else is sent), and the mod manager asks
+  GitHub for the releases of repositories you add.
 - Live positions and the replay are kept in memory only.
 - Chat and combat logs are trimmed after 90 days by default.
 
@@ -188,5 +237,6 @@ All of it is off by default. With DCSServerBot managing the servers, it's switch
 - Use a real admin password and token, and HTTPS for access from outside.
 - Only open TCP 8080 as far as you need. Keep UDP 41234 closed to the internet.
 - If you turn on Foothold saving, only run missions you trust.
+- Only add mods you trust, and keep your own copy of important missions too.
 - Keep backups somewhere other than the server too. Backups made on the same disk won't survive that
   disk failing.

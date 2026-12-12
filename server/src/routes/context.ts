@@ -13,6 +13,11 @@ import type { ReplayRecorder } from '../replay.js';
 import type { ServerScheduler } from '../scheduler.js';
 import type { SlotAccessManager } from '../slotAccess.js';
 import type { ServerMessenger } from '../serverMessages.js';
+import type { MissionEditor } from '../missionEdit.js';
+import type { MissionTools } from '../missionTools.js';
+import type { MissionVoteManager } from '../missionVotes.js';
+import type { RealWeatherService } from '../realWeather.js';
+import type { ModManager } from '../modManager.js';
 import type { DcsServerManager } from '../serverManager.js';
 import type { UdpIngestServer } from '../udpIngest.js';
 import type { WorldStateManager } from '../worldState.js';
@@ -36,6 +41,11 @@ export interface RouteContext {
   appUpdater: AppUpdater;
   slotAccess: SlotAccessManager;
   serverMessenger: ServerMessenger;
+  missionEditor: MissionEditor;
+  missionTools: MissionTools;
+  missionVotes: MissionVoteManager;
+  realWeather: RealWeatherService;
+  modManager: ModManager;
   /** Pushes the saved chat filter to every server's hook */
   syncChatFilter(): void;
   readonly discordBot: DcsDiscordBot;

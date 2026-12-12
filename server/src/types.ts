@@ -650,6 +650,8 @@ export interface UdpBasePacket {
   scope?: 'air' | 'ground';
   serverName?: string;
   missionName?: string;
+  /** Full path of the loaded .miz (meta and mission_reset; older hooks don't send it) */
+  missionFile?: string;
   theatre?: string;
   missionTime?: number;
   startTime?: number;
