@@ -73,6 +73,8 @@ updater only write its own two hook files.
 - **Reserved slots**: if DCSServerBot's slot blocking is on too, a player needs to pass both to take a
   slot. Keep each slot's rules in one tool.
 - **Welcome messages**: if DCSServerBot's message of the day is on too, players get both. Use one.
+- **CPU cores**: if DCSServerBot sets `affinity` for a server, leave the Command Center's CPU cores for
+  that server empty. Otherwise whichever tool sets it last wins.
 - **Chat filter**: if DCSServerBot's profanity filter is on too, both apply. Keep the word list in one.
 - **Bans**: the two ban lists are separate. A player banned in one isn't banned in the other. Pick one
   to ban with, or ban in both.

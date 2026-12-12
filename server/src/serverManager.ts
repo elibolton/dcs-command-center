@@ -8,6 +8,13 @@ import {
   ManagedServerStatus,
 } from './types.js';
 import { WorldStateManager } from './worldState.js';
+import {
+  AffinityApplier,
+  CpuPriority,
+  affinityMask,
+  applyAffinityWithPowerShell,
+  formatCoreList,
+} from './cpuAffinity.js';
 
 export interface WindowsProcessEntry {
   ProcessId: number;
@@ -38,6 +45,8 @@ export interface DcsServerManagerOptions {
   stopTimeoutsMs?: { graceful: number; force: number };
   /** Delay between stop and start during a restart. */
   restartDelayMs?: number;
+  /** Sets CPU affinity and priority on a process (PowerShell by default; stubbed in tests). */
+  affinityApplier?: AffinityApplier;
   /** Runs after DCS_updater.exe finishes and before servers relaunch (e.g. re-apply file patches the update overwrote). */
   afterDcsUpdate?: () => void;
 }
@@ -58,6 +67,9 @@ interface ManagedRuntime {
   /** CPU-progress tracking used to tell a frozen DCS apart from a broken telemetry hook. */
   cpu?: { prevMs: number; prevAt: number; stalledSince: number | null; sampled: boolean };
   freezeAlerted: boolean;
+  /** CPU affinity: what was last applied (pid:mask:priority), and how it went */
+  affinityKey?: string;
+  affinity?: { state: 'applied' | 'pending' | 'failed'; detail?: string; at: number; key?: string };
 }
 
 export type ServerLifecycleListener = (event: {
@@ -144,6 +156,8 @@ export class DcsServerManager {
   private stopTimeouts: { graceful: number; force: number };
   private restartDelayMs?: number;
   private healthRunning = false;
+  private affinityRunning = false;
+  private readonly affinityApplier: AffinityApplier;
   private lastScan: { at: number; pids: Set<number> } | null = null;
 
   constructor(
@@ -158,6 +172,7 @@ export class DcsServerManager {
     this.stopTimeouts = options?.stopTimeoutsMs ?? { graceful: 20_000, force: 15_000 };
     this.restartDelayMs = options?.restartDelayMs;
     this.afterDcsUpdate = options?.afterDcsUpdate;
+    this.affinityApplier = options?.affinityApplier ?? applyAffinityWithPowerShell;
     this.sampleCpu();
     this.cpuSampleTimer = setInterval(() => this.sampleCpu(), 3000);
   }
@@ -381,6 +396,7 @@ export class DcsServerManager {
         );
       }
     }
+    if (adoptedCount > 0) void this.applyCpuSettings();
     return adoptedCount;
   }
 
@@ -474,6 +490,8 @@ export class DcsServerManager {
     } finally {
       this.healthRunning = false;
     }
+    // Catches a process a start or restart just launched (applying is skipped while a server is busy)
+    await this.applyCpuSettings();
   }
 
   /**
@@ -546,6 +564,9 @@ export class DcsServerManager {
       autoStart: r.config.autoStart === true,
       autoRestart: r.config.autoRestart === true,
       fogOfWar: r.config.fogOfWar ?? 'auto',
+      cpuCores: r.config.cpuCores?.length ? r.config.cpuCores : undefined,
+      cpuPriority: r.config.cpuPriority,
+      cpuAffinity: r.affinity && r.pid ? { state: r.affinity.state, detail: r.affinity.detail } : undefined,
       adopted: r.adopted || undefined,
       simulated: Boolean(r.config.simulated),
       commandPort: r.config.commandPort,
@@ -564,6 +585,7 @@ export class DcsServerManager {
       memTotalGb: Math.round((totalMem / 1024 ** 3) * 10) / 10,
       uptimeSec: Math.round(os.uptime()),
       dcsUpdating: this.dcsUpdating,
+      cpuCount: os.cpus().length,
     };
   }
 
@@ -581,6 +603,65 @@ export class DcsServerManager {
     rt.config.autoRestart = enabled;
     this.persistConfigs();
     return true;
+  }
+
+  /** Saves a server's CPU cores and priority, and applies them to its running process. */
+  public setCpuSettings(serverId: string, cores: number[], priority: CpuPriority): boolean {
+    const rt = this.servers.get(serverId);
+    if (!rt) return false;
+    if (cores.length) rt.config.cpuCores = cores;
+    else delete rt.config.cpuCores;
+    if (priority === 'normal') delete rt.config.cpuPriority;
+    else rt.config.cpuPriority = priority;
+    rt.affinity = undefined;
+    this.persistConfigs();
+    void this.applyCpuSettings();
+    return true;
+  }
+
+  /**
+   * Puts each running server's CPU settings on its process: after a start, an adoption or a change.
+   * A process nobody configured is never touched; clearing the setting puts back all cores and normal
+   * priority once. A failure is retried every 5 minutes.
+   */
+  public async applyCpuSettings(): Promise<void> {
+    if (this.affinityRunning) return;
+    this.affinityRunning = true;
+    try {
+      const cpuCount = os.cpus().length;
+      for (const rt of this.servers.values()) {
+        const pid = rt.pid;
+        if (!pid || rt.state !== 'running' || rt.busy) continue;
+        const cores = rt.config.cpuCores ?? [];
+        const priority: CpuPriority = rt.config.cpuPriority ?? 'normal';
+        const configured = cores.length > 0 || priority !== 'normal';
+        const key = `${pid}:${affinityMask(cores, cpuCount)}:${priority}`;
+        if (key === rt.affinityKey) continue;
+        // Nothing set, and nothing of ours on this process to undo
+        if (!configured && !rt.affinityKey?.startsWith(`${pid}:`)) continue;
+        if (rt.affinity?.state === 'failed' && rt.affinity.key === key && Date.now() - rt.affinity.at < 5 * 60_000) continue;
+        if (rt.config.simulated) {
+          rt.affinityKey = key;
+          rt.affinity = { state: 'applied', at: Date.now() };
+          continue;
+        }
+        rt.affinity = { state: 'pending', at: Date.now() };
+        const result = await this.affinityApplier(pid, affinityMask(cores, cpuCount), priority);
+        if (rt.pid !== pid) continue; // the process changed meanwhile; the next pass handles the new one
+        if (result.ok) {
+          rt.affinityKey = key;
+          rt.affinity = { state: 'applied', at: Date.now() };
+          console.log(
+            `[ServerManager] ${rt.config.serverName}: CPU ${cores.length ? `cores ${formatCoreList(cores)}` : 'all cores'}, ${priority} priority`
+          );
+        } else {
+          rt.affinity = { state: 'failed', detail: result.detail, at: Date.now(), key };
+          console.error(`[ServerManager] ${rt.config.serverName}: could not set CPU affinity: ${result.detail}`);
+        }
+      }
+    } finally {
+      this.affinityRunning = false;
+    }
   }
 
   public setFogOfWar(serverId: string, value: 'auto' | 'off' | 'hide_red' | 'hide_blue'): boolean {
@@ -743,6 +824,7 @@ export class DcsServerManager {
     });
 
     this.emit(serverId, rt.config.serverName, 'started', `Launched PID ${rt.pid}`);
+    void this.applyCpuSettings();
     return { ok: true, detail: `Started ${rt.config.serverName} (PID ${rt.pid})` };
   }
 

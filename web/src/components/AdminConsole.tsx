@@ -46,6 +46,7 @@ import { AdminModerationTab } from './AdminModerationTab';
 import { AdminSlotsTab } from './AdminSlotsTab';
 import { AdminMessagesTab } from './AdminMessagesTab';
 import { AdminChatFilterPanel } from './AdminChatFilterPanel';
+import { CpuAffinityControl } from './CpuAffinityControl';
 import { AppUpdateControl } from './AppUpdateControl';
 
 /** The hook protocol this build expects (`PROTOCOL_VERSION` in dcs-moving-map-hook.lua) */
@@ -1094,6 +1095,16 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                             <option value="off">Off (show everything)</option>
                           </select>
                         </label>
+                        <CpuAffinityControl
+                          server={s}
+                          cpuCount={host?.cpuCount}
+                          otherServers={managedServers.filter((o) => o.serverId !== s.serverId)}
+                          authHeaders={authHeaders}
+                          onSaved={(detail) => {
+                            flash(detail);
+                            void loadOverview();
+                          }}
+                        />
                       </div>
 
                       {/* Per-Server Scheduler Controls */}

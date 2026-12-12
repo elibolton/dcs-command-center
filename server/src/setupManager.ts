@@ -469,6 +469,10 @@ return {
         autoUpdateHourUtc: payload.alongsideDcsServerBot ? null : payload.autoUpdateHourUtc,
         discordStatusChannelId: prev?.discordStatusChannelId,
         discordChatChannelId: prev?.discordChatChannelId,
+        // Set in the admin console, not in Setup
+        fogOfWar: prev?.fogOfWar,
+        cpuCores: prev?.cpuCores,
+        cpuPriority: prev?.cpuPriority,
         simulated: this.isMockMode && !fs.existsSync(s.savedGamesPath),
       };
     });

@@ -119,6 +119,8 @@ A list of your DCS servers, in the Command Center's folder. Example:
 | `waitUntilEmpty` | Hold a scheduled restart until no one is flying |
 | `autoUpdateHourUtc` | Hour (UTC) of the daily DCS update check, or `null` for none. One update covers all servers. |
 | `fogOfWar` | `auto` (hide red on Foothold missions), `off`, `hide_red` or `hide_blue` |
+| `cpuCores` | Logical CPUs the server may use, for example `[2, 3, 4, 5]`. Unset: all of them |
+| `cpuPriority` | `normal` (when unset), `above_normal` or `high` |
 
 With `ALONGSIDE_DCSSERVERBOT=true`, `autoStart`, `autoRestart`, `restartIntervalHours` and
 `autoUpdateHourUtc` are ignored.

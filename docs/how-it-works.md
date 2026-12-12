@@ -196,6 +196,19 @@ with the path to `DCS_server.exe` and its Saved Games folder name.
 With `ALONGSIDE_DCSSERVERBOT=true`, none of this runs: see
 [Running alongside DCSServerBot](dcsserverbot.md).
 
+### CPU cores and priority
+
+Each server can be kept to some of the machine's logical CPUs, and given a higher Windows priority.
+With several servers on one machine, this stops one busy mission from slowing the others down. The
+Command Center sets both on the running `DCS_server.exe` with PowerShell (`ProcessorAffinity` and
+`PriorityClass`), reads them back to check, and shows the result on the server's card. It does this when
+it starts or adopts a server, within 15 seconds of a server started some other way, and when you change
+the setting. A server with nothing set is never touched; clearing the setting gives the process back all
+cores and normal priority. If Windows refuses, the card says why and it tries again every 5 minutes.
+
+This changes only the running process, not DCS's files. It also works with `ALONGSIDE_DCSSERVERBOT=true`,
+because it doesn't start or stop anything.
+
 ## Storage
 
 Everything the Command Center keeps is in its own folder:

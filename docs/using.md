@@ -58,7 +58,7 @@ update hour and the Command Center's version, with **Update now**.
 
 | Tab | What's there |
 | :--- | :--- |
-| **Servers & Scheduler** | One card per server: state, players, simulation frame rate, units, memory. Start, stop, restart, restart mission, pause. Per-server settings: Auto-Start on Boot, crash and freeze recovery, scheduled restarts (and whether to wait until empty), fog of war. A note when the server needs a restart to load a newer hook. The live chat bridge. |
+| **Servers & Scheduler** | One card per server: state, players, simulation frame rate, units, memory. Start, stop, restart, restart mission, pause. Per-server settings: Auto-Start on Boot, crash and freeze recovery, scheduled restarts (and whether to wait until empty), fog of war, CPU cores and priority. A note when the server needs a restart to load a newer hook. The live chat bridge. |
 | **Missions & Backups** | `.miz` files in each server's `Missions` folder: load one, or upload a new one. **Backup Now**, and the list of backups. |
 | **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist, friendly-fire points and the chat filter. |
 | **Reserved Slots** | Rules that keep some aircraft slots for Discord roles or named pilots. See below. |
@@ -70,6 +70,21 @@ See [Running alongside DCSServerBot](dcsserverbot.md).
 
 To change settings that Setup covers (password, Discord, servers), open **SETUP** at the top of the
 page, or run `Start-Guided-Setup.bat`.
+
+### CPU cores
+
+Running several DCS servers on one machine? Give each its own cores so they don't slow each other down.
+On each server's card, type the cores it may use, such as `2-5`, and save. Windows numbers logical CPUs
+from 0; hover the label to see this machine's range. Some tips:
+
+- Leave cores 0 and 1 to Windows and the Command Center.
+- DCS's work is mostly one busy main thread plus a few helpers, so a few cores each is usually
+  enough. Watch the frame rate on the card after changing it.
+- Keep servers apart. The card warns when two servers share cores.
+- **Above normal** priority helps a busy server; **High** can make Windows itself slow to respond.
+
+It takes effect on the running server straight away, and on every start after. Leave the box empty to use
+all cores.
 
 ### Reserved slots
 

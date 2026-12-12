@@ -1,6 +1,7 @@
 
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { readDcsServerSettings } from '../dcsSettingsReader.js';
 import { ServerLiveDetails, ServerSnapshot } from '../types.js';
@@ -8,6 +9,7 @@ import { isFogSetting } from '../fogOfWar.js';
 import { HttpError, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
 import { hookRestartNeeded } from '../hookUpdater.js';
 import { MAX_SLOT_RULES, validateSlotRule } from '../slotAccess.js';
+import { CPU_PRIORITIES, CpuPriority, formatCoreList, parseCoreList } from '../cpuAffinity.js';
 import { ChatFilterConfig, DEFAULT_CHAT_FILTER, MAX_FILTER_WORDS, validateChatFilter } from '../chatFilter.js';
 import {
   DEFAULT_MESSAGES,
@@ -210,6 +212,15 @@ export async function handleAdminRoutes(
         const ok = serverManager.setFogOfWar(serverId, value);
         const label = { auto: 'Auto (Foothold only)', off: 'Off', hide_red: 'Hide red', hide_blue: 'Hide blue' }[value];
         return sendJson(res, 200, { ok, detail: `Fog of war set to ${label} (saved to servers.json)` });
+      }
+      if (action === 'set_cpu') {
+        const parsed = parseCoreList(String(body.cores ?? ''), os.cpus().length);
+        if (!parsed.ok) throw new HttpError(400, parsed.error);
+        const priority = String(body.priority ?? 'normal') as CpuPriority;
+        if (!CPU_PRIORITIES.includes(priority)) throw new HttpError(400, 'priority must be normal, above_normal or high');
+        const ok = serverManager.setCpuSettings(serverId, parsed.cores, priority);
+        const where = parsed.cores.length ? `cores ${formatCoreList(parsed.cores)}` : 'all cores';
+        return sendJson(res, 200, { ok, detail: `CPU set to ${where}, ${priority.replace('_', ' ')} priority (saved to servers.json)` });
       }
       if (action === 'restart_mission') {
         return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' }));

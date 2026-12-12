@@ -160,6 +160,8 @@ If you let the Command Center manage your servers:
   when telemetry has stopped **and** CPU use has stayed flat for 60 seconds. Anything else just raises
   an alert.
 - Scheduled restarts warn players 5 minutes and 1 minute ahead, and can wait until the server is empty.
+- CPU cores and priority, if you set them, are applied to the running process only. A server with
+  nothing set is never touched.
 
 All of it is off by default. With DCSServerBot managing the servers, it's switched off entirely: see
 [Running alongside DCSServerBot](dcsserverbot.md).

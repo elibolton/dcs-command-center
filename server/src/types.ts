@@ -381,6 +381,10 @@ export interface ManagedServerConfig {
   simulated?: boolean;
   /** Public-map fog of war; unset = hide red on Foothold missions only */
   fogOfWar?: 'auto' | 'off' | 'hide_red' | 'hide_blue';
+  /** Logical CPUs (0-based) the DCS process may run on; unset or empty = all of them */
+  cpuCores?: number[];
+  /** Windows priority for the DCS process; unset = normal */
+  cpuPriority?: 'normal' | 'above_normal' | 'high';
 }
 
 export interface DcsServerSettingsSummary {
@@ -447,6 +451,10 @@ export interface ManagedServerStatus {
   hookFile?: HookFileStatus;
   /** The hook file changed after this DCS process started: a restart loads the new one */
   hookRestartNeeded?: boolean;
+  cpuCores?: number[];
+  cpuPriority?: 'normal' | 'above_normal' | 'high';
+  /** Whether Windows has the CPU settings on the running process */
+  cpuAffinity?: { state: 'applied' | 'pending' | 'failed'; detail?: string };
 }
 
 export interface HostTelemetry {
@@ -457,6 +465,8 @@ export interface HostTelemetry {
   memTotalGb: number;
   uptimeSec: number;
   dcsUpdating: boolean;
+  /** Logical CPUs, for CPU affinity */
+  cpuCount: number;
 }
 
 export interface SupportAsset {

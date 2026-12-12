@@ -426,6 +426,9 @@ export interface ManagedServerStatus {
   hookFile?: HookFileStatus;
   /** The hook file changed after this DCS process started: a restart loads the new one */
   hookRestartNeeded?: boolean;
+  cpuCores?: number[];
+  cpuPriority?: 'normal' | 'above_normal' | 'high';
+  cpuAffinity?: { state: 'applied' | 'pending' | 'failed'; detail?: string };
 }
 
 export interface HostTelemetry {
@@ -436,6 +439,8 @@ export interface HostTelemetry {
   memTotalGb: number;
   uptimeSec: number;
   dcsUpdating: boolean;
+  /** Logical CPUs, for CPU affinity */
+  cpuCount?: number;
 }
 
 export type AppView = 'map' | 'stats' | 'admin' | 'setup';
