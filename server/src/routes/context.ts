@@ -11,6 +11,7 @@ import type { MissionManager } from '../missionManager.js';
 import type { ModerationEngine } from '../moderationEngine.js';
 import type { ReplayRecorder } from '../replay.js';
 import type { ServerScheduler } from '../scheduler.js';
+import type { SlotAccessManager } from '../slotAccess.js';
 import type { DcsServerManager } from '../serverManager.js';
 import type { UdpIngestServer } from '../udpIngest.js';
 import type { WorldStateManager } from '../worldState.js';
@@ -32,6 +33,7 @@ export interface RouteContext {
   udpIngest: UdpIngestServer;
   hookUpdater: HookUpdater;
   appUpdater: AppUpdater;
+  slotAccess: SlotAccessManager;
   readonly discordBot: DcsDiscordBot;
   readonly wsHub: WsBroadcastHub;
   enableMock: boolean;

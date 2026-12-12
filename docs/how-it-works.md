@@ -42,7 +42,7 @@ use the same folder. The map hook:
 - opens two UDP sockets through the LuaSocket library that ships with DCS: one to send telemetry to the
   Command Center, one to listen for commands from it,
 - registers callbacks with DCS: one that runs every simulation frame, and others for players joining,
-  chatting and leaving, and missions loading and ending.
+  picking a slot, chatting and leaving, and missions loading and ending.
 
 The per-frame work is small and spread out. The hook keeps a clock for each kind of data and only does
 the work that is due:
@@ -135,6 +135,7 @@ The hook carries out commands with DCS's own server functions. These are the onl
 | On-screen broadcast | `trigger.action.outText` (through the collector) |
 | Kick, move to spectators | `net.kick`, `net.force_player_slot` |
 | Ban list | stored in the hook, checked in `onPlayerTryConnect` |
+| Reserved slots | stored in the hook, checked in `onPlayerTryChangeSlot` |
 | Load or restart a mission | `net.load_mission` |
 | Pause or unpause | `DCS.setPause` |
 | Set the chat command prefix | stored in the hook |
@@ -144,6 +145,24 @@ rather than guessing.
 
 Bans live in the Command Center's database and are sent to every server's hook. A banned player is
 turned away when they try to connect, on every server.
+
+### Reserved slots
+
+A reserved-slot rule names some slots by text in their group name, unit name or aircraft type, and who
+may fly them: Discord roles, UCIDs, or both. The Command Center works out who that is. Pilots listed by
+UCID always count. Pilots who linked their DCS profile with `/linkme` count when they hold one of the
+roles; their roles are read from Discord and kept for 10 minutes, and read again when they join a
+server.
+
+Each server's hook gets the rules that apply to it and the list of allowed UCIDs, once a minute and
+right after any change. When a player picks a slot, the hook looks up the slot's group, unit and type
+(`DCS.getUnitProperty`) and checks the rules. It never waits on the Command Center or Discord at that
+moment, so picking a slot is never slow. A slot one rule lets the player into is allowed, even if
+another rule also matches it. A refused player stays in the slot screen and gets the rule's message in
+chat. If the check itself fails, the player is let in.
+
+If Discord can't be reached, pilots keep the roles last read. A hook that has just started has no rules
+until the Command Center sends them, which happens as soon as the server reports in.
 
 ## Managing the DCS processes
 

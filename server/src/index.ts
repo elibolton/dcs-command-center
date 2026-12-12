@@ -27,6 +27,7 @@ import { MissionManager } from './missionManager.js';
 import { MockDcsSimulator } from './mockSimulator.js';
 import { ModerationEngine } from './moderationEngine.js';
 import { ServerScheduler } from './scheduler.js';
+import { SlotAccessManager } from './slotAccess.js';
 import { DcsServerManager } from './serverManager.js';
 import { SetupApplyPayload, SetupManager } from './setupManager.js';
 import { ManagedServerConfig } from './types.js';
@@ -210,6 +211,10 @@ const moderation = new ModerationEngine(db, commandBridge, {
   onAlert: (title, detail, color) => {
     void discordBot?.sendAlert(title, detail, color);
   },
+  onLinked: (_ucid, discordId) => {
+    slotAccess.forgetRoles(discordId);
+    void slotAccess.sync();
+  },
 }, CHAT_PREFIX);
 
 discordBot = new DcsDiscordBot(
@@ -231,6 +236,16 @@ discordBot = new DcsDiscordBot(
   missionManager,
   backupManager
 );
+
+// Reserved slots: rules from the admin console, roles from Discord, enforced by each hook
+const slotAccess = new SlotAccessManager({
+  listRules: () => db.listSlotRules(),
+  listLinked: () => db.listLinkedPilots(),
+  fetchRoles: (discordId) => discordBot.fetchMemberRoleIds(discordId),
+  serverIds: () => serverManager.getConfigs().map((c) => c.serverId),
+  send: (serverId, parts) => commandBridge.syncSlotRules(serverId, parts),
+  chatPrefix: CHAT_PREFIX,
+});
 
 // Load managed servers config (or mock servers in dev mode)
 let managedConfigs: ManagedServerConfig[] = DcsServerManager.readConfigFile(SERVERS_CONFIG_PATH);
@@ -313,6 +328,13 @@ state.setHooks({
     db.recordEvent(serverId, serverName, ev, ucidLookup);
     if (ev.kind === 'player_join') {
       moderation.handlePlayerJoin(serverId, serverName, ev.actor, ev.actorType || ucidLookup(ev.actor));
+      // A linked pilot's roles may have changed since we last asked Discord: check before they pick a slot
+      const joinUcid = (ev.actorType || ucidLookup(ev.actor) || '').toLowerCase();
+      const linked = joinUcid ? db.listLinkedPilots().find((p) => p.ucid.toLowerCase() === joinUcid) : undefined;
+      if (linked) {
+        slotAccess.forgetRoles(linked.discordId);
+        void slotAccess.sync(serverId);
+      }
     } else if (ev.kind === 'kill') {
       moderation.handlePotentialTeamkill(serverId, serverName, ev, ucidLookup);
     }
@@ -339,6 +361,7 @@ state.setHooks({
   onServerOnline: (serverId) => {
     commandBridge.sendCommand(serverId, { action: 'set_chat_prefix', prefix: CHAT_PREFIX });
     commandBridge.syncBans(db.getBanMap(), serverId);
+    void slotAccess.sync(serverId);
   },
   onCommandAck: (serverId, ack) => commandBridge.handleAck(serverId, ack),
 });
@@ -362,6 +385,8 @@ const banSyncTimer = setInterval(() => {
   commandBridge.broadcastToAll({ action: 'set_chat_prefix', prefix: CHAT_PREFIX });
   commandBridge.syncBans(db.getBanMap());
 }, 30_000);
+// Reserved slots: re-sent every minute (the hook forgets them when DCS restarts); roles are cached 10 min
+const slotSyncTimer = setInterval(() => void slotAccess.sync(), 60_000);
 
 // Keep the database from growing forever: chat/combat logs are trimmed daily, career stats are kept.
 const CHAT_RETENTION_DAYS = Number(process.env.CHAT_RETENTION_DAYS ?? 90);
@@ -396,6 +421,7 @@ const routeContext: RouteContext = {
   udpIngest,
   hookUpdater,
   appUpdater,
+  slotAccess,
   enableMock: ENABLE_MOCK,
   udpPort: UDP_PORT,
   get discordBot() {
@@ -630,6 +656,7 @@ async function shutdown(signal: string): Promise<void> {
   // Never hang on a stuck connection or timer: exit regardless after 8s
   setTimeout(() => process.exit(0), 8000).unref();
   clearInterval(banSyncTimer);
+  clearInterval(slotSyncTimer);
   clearInterval(maintenanceTimer);
   mockSim?.stop();
   hookUpdater.stop();

@@ -61,6 +61,7 @@ update hour and the Command Center's version, with **Update now**.
 | **Servers & Scheduler** | One card per server: state, players, simulation frame rate, units, memory. Start, stop, restart, restart mission, pause. Per-server settings: Auto-Start on Boot, crash and freeze recovery, scheduled restarts (and whether to wait until empty), fog of war. A note when the server needs a restart to load a newer hook. The live chat bridge. |
 | **Missions & Backups** | `.miz` files in each server's `Missions` folder: load one, or upload a new one. **Backup Now**, and the list of backups. |
 | **Moderation & Watchlist** | Players online (kick, move to spectators, ban), the ban list, the watchlist and friendly-fire points. |
+| **Reserved Slots** | Rules that keep some aircraft slots for Discord roles or named pilots. See below. |
 | **Live dcs.log** | Each server's `dcs.log`, live, with search and filters. |
 
 With `ALONGSIDE_DCSSERVERBOT=true`, the start, stop, restart, update and recovery controls are hidden.
@@ -68,6 +69,28 @@ See [Running alongside DCSServerBot](dcsserverbot.md).
 
 To change settings that Setup covers (password, Discord, servers), open **SETUP** at the top of the
 page, or run `Start-Guided-Setup.bat`.
+
+### Reserved slots
+
+Use this to keep slots for a squadron, for VIPs, or for qualified pilots. Each rule has:
+
+- **Which slots**: text that the group name, unit name or aircraft type contains, not case-sensitive.
+  For example, group name `[VIP]`, or type `AH-64D`. Names are the ones set in the mission editor, so a
+  naming convention like `[VIP] Hornet 1` makes this easy.
+- **Servers**: all of them, or the ones you tick.
+- **Who may fly them**: Discord roles, pilots by UCID, or both. A role only counts for pilots who linked
+  their DCS profile with `/linkme`, so tell your members to link. Add a pilot by UCID if they don't use
+  Discord. A rule with neither closes the slots to everyone.
+- **Message**: what a refused player reads in chat. When the rule uses roles, how to link Discord is
+  added to it.
+
+Rules reach running servers within seconds; turn a rule off to open its slots without deleting it.
+Players already sitting in a slot aren't moved out when a rule is added. To pick roles from a list, the
+Discord bot must be connected and `DISCORD_GUILD_ID` set (or the bot be in only one Discord server);
+otherwise paste role ids.
+
+Servers check slots once they run the hook from this version. The admin console shows when a server
+needs a restart to load it.
 
 ## Discord
 

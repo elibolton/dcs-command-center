@@ -102,6 +102,11 @@ local bannedUcids = {} -- [ucid] = reason
 -- What starts a Command Center chat command; the Command Center sends it ("!" alongside DCSServerBot)
 local chatPrefix = "-"
 local pendingBanSync = nil -- staging area for multi-part sync_bans
+-- Reserved slots, pushed by the Command Center (sync_slot_rules). Empty until the first sync, so no
+-- slot is ever refused unless an admin made a rule.
+local slotRules = {}        -- { id, field ("group" | "unit" | "type"), pattern (lower case), message }
+local slotAllowed = {}      -- [ucid] = { [ruleId] = true }
+local pendingSlotSync = nil -- staging area for multi-part sync_slot_rules
 
 local function initUdp()
     if udp then
@@ -2229,6 +2234,46 @@ local function pollIncomingCommands()
                             logDebug("Synced UCID ban list (" .. tostring(parts) .. " parts).")
                         end
                     end
+                elseif action == "sync_slot_rules" then
+                    -- Stage every part, then swap rules and allow list together. If a part is lost,
+                    -- the previous complete set stays active until the next sync (every minute).
+                    local sid = tostring(cmd.syncId)
+                    if not pendingSlotSync or pendingSlotSync.id ~= sid then
+                        pendingSlotSync = { id = sid, parts = tonumber(cmd.parts) or 1, got = {}, count = 0, rules = {}, allow = {} }
+                    end
+                    local part = tonumber(cmd.part) or 1
+                    if not pendingSlotSync.got[part] then
+                        pendingSlotSync.got[part] = true
+                        pendingSlotSync.count = pendingSlotSync.count + 1
+                        if type(cmd.rules) == "table" then
+                            for _, r in ipairs(cmd.rules) do
+                                if type(r) == "table" and type(r.pattern) == "string" and r.pattern ~= "" then
+                                    local rules = pendingSlotSync.rules
+                                    rules[#rules + 1] = {
+                                        id = tostring(r.id),
+                                        field = tostring(r.field or "group"),
+                                        pattern = r.pattern:lower(),
+                                        message = tostring(r.message or "[Slots] This slot is reserved."),
+                                    }
+                                end
+                            end
+                        end
+                        if type(cmd.allow) == "table" then
+                            for ucid, ids in pairs(cmd.allow) do
+                                local set = {}
+                                for rid in tostring(ids):gmatch("[^,]+") do set[rid] = true end
+                                pendingSlotSync.allow[tostring(ucid)] = set
+                            end
+                        end
+                    end
+                    if pendingSlotSync.count >= pendingSlotSync.parts then
+                        if #pendingSlotSync.rules ~= #slotRules then
+                            logInfo("Reserved slots: " .. tostring(#pendingSlotSync.rules) .. " rule(s) active.")
+                        end
+                        slotRules = pendingSlotSync.rules
+                        slotAllowed = pendingSlotSync.allow
+                        pendingSlotSync = nil
+                    end
                 elseif action == "load_mission" and cmd.missionPath then
                     logInfo("Loading mission: " .. tostring(cmd.missionPath))
                     local okL, resL = pcall(net.load_mission, tostring(cmd.missionPath))
@@ -2286,6 +2331,58 @@ function callbacks.onPlayerTryConnect(addr, name, ucid, playerID)
     if ucid and bannedUcids[tostring(ucid)] then
         logInfo("Blocked banned player " .. tostring(name) .. " (" .. tostring(ucid) .. ")")
         return false, "Banned: " .. tostring(bannedUcids[tostring(ucid)])
+    end
+end
+
+-- A slot's unit name, group name and aircraft type, lower case. slotID is the unit id, with "_2" etc.
+-- for a multi-crew seat; Combined Arms and other non-aircraft slots have no unit and match nothing.
+local function slotDetails(slotID)
+    local unitId = tostring(slotID or ""):match("^(%d+)")
+    local function prop(key)
+        if not unitId or not key or not DCS.getUnitProperty then return "" end
+        local ok, v = pcall(DCS.getUnitProperty, unitId, key)
+        if ok and v ~= nil then return tostring(v):lower() end
+        return ""
+    end
+    local slot = { unit = prop(DCS.UNIT_NAME), group = prop(DCS.UNIT_GROUPNAME), type = prop(DCS.UNIT_TYPE) }
+    if slot.type == "" and unitId and DCS.getUnitType then
+        local ok, t = pcall(DCS.getUnitType, unitId)
+        if ok and t ~= nil then slot.type = tostring(t):lower() end
+    end
+    return slot
+end
+
+-- Returns the rule that keeps this player out of this slot, or nil to let them in
+local function reservedSlotRefusal(playerID, side, slotID)
+    if #slotRules == 0 or playerID == 1 then return nil end
+    if side == 0 or slotID == nil or slotID == "" then return nil end -- going to spectators
+    local okI, info = pcall(net.get_player_info, playerID)
+    local ucid = (okI and info and tostring(info.ucid or "") or ""):lower()
+    local mine = slotAllowed[ucid]
+    local slot = slotDetails(slotID)
+    local refusal = nil
+    for _, rule in ipairs(slotRules) do
+        local value = slot[rule.field] or ""
+        if value ~= "" and value:find(rule.pattern, 1, true) then
+            if mine and mine[rule.id] then return nil end -- one matching rule that lets them in is enough
+            refusal = refusal or rule
+        end
+    end
+    if refusal then
+        local name = okI and info and info.name or ("player " .. tostring(playerID))
+        logInfo("Reserved slot: kept " .. tostring(name) .. " out of " .. (slot.group ~= "" and slot.group or tostring(slotID)))
+    end
+    return refusal
+end
+
+function callbacks.onPlayerTryChangeSlot(playerID, side, slotID)
+    if not DCS.isServer() then return end
+    -- Return nothing to allow: an explicit true would stop other hooks (DCSServerBot's) from deciding.
+    -- An error here must never decide either, so it lets the player in.
+    local ok, refusal = pcall(reservedSlotRefusal, playerID, side, slotID)
+    if ok and refusal then
+        pcall(net.send_chat_to, refusal.message, playerID)
+        return false
     end
 end
 

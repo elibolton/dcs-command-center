@@ -21,6 +21,8 @@ interface PendingTkEntry {
 
 export interface ModerationCallbacks {
   onAlert: (title: string, detail: string, color?: number) => void;
+  /** A pilot just linked their DCS profile to Discord (reserved slots re-check their roles) */
+  onLinked?: (ucid: string, discordId: string) => void;
 }
 
 export class ModerationEngine {
@@ -135,6 +137,7 @@ export class ModerationEngine {
       }
       this.linkCodes.delete(code);
       this.db.linkDiscordAccount(ucid, author, entry.discordId);
+      this.callbacks.onLinked?.(ucid, entry.discordId);
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
         target: author,

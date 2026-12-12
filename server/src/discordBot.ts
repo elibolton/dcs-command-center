@@ -6,6 +6,7 @@ import {
   Client,
   EmbedBuilder,
   GatewayIntentBits,
+  Guild,
   GuildMember,
   InteractionContextType,
   Message,
@@ -373,6 +374,48 @@ export class DcsDiscordBot {
       console.log(`[Discord] Registered ${commandsJson.length} slash commands.`);
     } catch (err) {
       console.error('[Discord] Slash command registration failed:', err);
+    }
+  }
+
+  /** The guild reserved slots read roles from: DISCORD_GUILD_ID, or the only guild the bot is in. */
+  private async slotGuild(): Promise<Guild | null> {
+    if (!this.ready || !this.client) return null;
+    try {
+      if (this.cfg.guildId) return await this.client.guilds.fetch(this.cfg.guildId);
+      return this.client.guilds.cache.size === 1 ? (this.client.guilds.cache.first() ?? null) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A member's role ids, for reserved slots. Fetching one member by id needs no privileged intent.
+   * Someone who left the server has no roles; null means Discord couldn't be asked.
+   */
+  public async fetchMemberRoleIds(discordId: string): Promise<Set<string> | null> {
+    const guild = await this.slotGuild();
+    if (!guild) return null;
+    try {
+      const member = await guild.members.fetch({ user: discordId, force: true });
+      return new Set(member.roles.cache.keys());
+    } catch (err) {
+      if ((err as { code?: unknown }).code === 10007) return new Set(); // Unknown Member
+      return null;
+    }
+  }
+
+  /** The guild's roles (not @everyone or bot-managed ones), for picking in the admin console. */
+  public async listGuildRoles(): Promise<Array<{ id: string; name: string; color: string }> | null> {
+    const guild = await this.slotGuild();
+    if (!guild) return null;
+    try {
+      const roles = await guild.roles.fetch();
+      return Array.from(roles.values())
+        .filter((r) => r.id !== guild.id && !r.managed)
+        .sort((a, b) => b.position - a.position)
+        .map((r) => ({ id: r.id, name: r.name, color: r.hexColor }));
+    } catch {
+      return null;
     }
   }
 

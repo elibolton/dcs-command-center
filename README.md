@@ -9,7 +9,8 @@ you run on the same Windows machine as DCS.
   CTLD crates, detected automatically. Missions without Foothold work as a plain map.
 - **Pilot stats** that last across sessions and servers: flight time, kills by type, deaths, landings.
 - **Admin console**: start, stop and restart servers, load missions, schedule restarts, run the DCS
-  updater, back up Foothold saves, kick and ban, read `dcs.log` live.
+  updater, back up Foothold saves, kick and ban, reserve slots for Discord roles or named pilots,
+  read `dcs.log` live.
 - **Discord bot** (optional): server status, alerts, a two-way chat bridge and slash commands.
 
 It talks to DCS through one Lua hook file per server. It does not edit missions, campaign saves or

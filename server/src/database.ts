@@ -12,6 +12,7 @@ import {
   WatchlistRecord,
 } from './types.js';
 import { AIR_PATTERN, SAM_PATTERN, SHIP_PATTERN } from './unitClasses.js';
+import type { LinkedPilot, SlotRule, SlotRuleInput } from './slotAccess.js';
 
 
 export type LeaderboardMetric =
@@ -116,6 +117,19 @@ export class CommandDatabase {
       CREATE INDEX IF NOT EXISTS idx_infractions_ts ON infractions(ts DESC);
       CREATE INDEX IF NOT EXISTS idx_combat_server_ts ON combat_log(server_id, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_chat_server_ts ON chat_log(server_id, ts DESC);
+
+      CREATE TABLE IF NOT EXISTS slot_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        field TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        server_ids TEXT NOT NULL DEFAULT '[]',
+        role_ids TEXT NOT NULL DEFAULT '[]',
+        ucids TEXT NOT NULL DEFAULT '[]',
+        message TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS admin_sessions (
         token_hash TEXT PRIMARY KEY,
@@ -287,6 +301,92 @@ export class CommandDatabase {
   public linkDiscordAccount(ucid: string, playerName: string, discordId: string): void {
     this.upsertPlayerSeen(ucid, playerName, 0);
     this.db.prepare(`UPDATE players SET discord_id = ? WHERE ucid = ?`).run(discordId, ucid);
+  }
+
+  /** Every pilot linked to a Discord account (for reserved slots by role) */
+  public listLinkedPilots(): LinkedPilot[] {
+    const rows = this.db
+      .prepare(`SELECT ucid, discord_id FROM players WHERE discord_id != ''`)
+      .all() as Array<{ ucid: string; discord_id: string }>;
+    return rows.map((r) => ({ ucid: String(r.ucid), discordId: String(r.discord_id) }));
+  }
+
+  // ---- Reserved slots ----
+  private mapSlotRule(r: Record<string, unknown>): SlotRule {
+    const list = (v: unknown): string[] => {
+      try {
+        const parsed = JSON.parse(String(v ?? '[]'));
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: Number(r.id),
+      name: String(r.name),
+      field: String(r.field) as SlotRule['field'],
+      pattern: String(r.pattern),
+      serverIds: list(r.server_ids),
+      roleIds: list(r.role_ids),
+      ucids: list(r.ucids),
+      message: String(r.message ?? ''),
+      enabled: Number(r.enabled) === 1,
+      createdAt: Number(r.created_at),
+    };
+  }
+
+  public listSlotRules(): SlotRule[] {
+    const rows = this.db.prepare(`SELECT * FROM slot_rules ORDER BY id`).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSlotRule(r));
+  }
+
+  public addSlotRule(rule: SlotRuleInput, now = Date.now()): SlotRule {
+    const res = this.db
+      .prepare(
+        `INSERT INTO slot_rules (name, field, pattern, server_ids, role_ids, ucids, message, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rule.name,
+        rule.field,
+        rule.pattern,
+        JSON.stringify(rule.serverIds),
+        JSON.stringify(rule.roleIds),
+        JSON.stringify(rule.ucids),
+        rule.message,
+        rule.enabled ? 1 : 0,
+        now
+      );
+    return this.getSlotRule(Number(res.lastInsertRowid))!;
+  }
+
+  public getSlotRule(id: number): SlotRule | null {
+    const row = this.db.prepare(`SELECT * FROM slot_rules WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSlotRule(row) : null;
+  }
+
+  public updateSlotRule(id: number, rule: SlotRuleInput): SlotRule | null {
+    const res = this.db
+      .prepare(
+        `UPDATE slot_rules SET name = ?, field = ?, pattern = ?, server_ids = ?, role_ids = ?, ucids = ?,
+         message = ?, enabled = ? WHERE id = ?`
+      )
+      .run(
+        rule.name,
+        rule.field,
+        rule.pattern,
+        JSON.stringify(rule.serverIds),
+        JSON.stringify(rule.roleIds),
+        JSON.stringify(rule.ucids),
+        rule.message,
+        rule.enabled ? 1 : 0,
+        id
+      );
+    return Number(res.changes) > 0 ? this.getSlotRule(id) : null;
+  }
+
+  public deleteSlotRule(id: number): boolean {
+    return Number(this.db.prepare(`DELETE FROM slot_rules WHERE id = ?`).run(id).changes) > 0;
   }
 
   public findPilotByDiscordId(discordId: string): PilotRecord | null {

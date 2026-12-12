@@ -11,6 +11,7 @@ export interface DcsCommandPayload {
     | 'ban_ucid'
     | 'unban_ucid'
     | 'sync_bans'
+    | 'sync_slot_rules'
     | 'load_mission'
     | 'restart_mission'
     | 'set_pause'
@@ -32,6 +33,9 @@ export interface DcsCommandPayload {
   syncId?: number;
   part?: number;
   parts?: number;
+  /** sync_slot_rules: reserved-slot rules and, per UCID, the comma-separated rule ids that let them in */
+  rules?: Array<{ id: string; field: string; pattern: string; message: string }>;
+  allow?: Record<string, string>;
 }
 
 /**
@@ -163,6 +167,24 @@ export class DcsCommandBridge {
         this.sendCommand(id, { action: 'sync_bans', bans: chunk, syncId, part: i + 1, parts: chunks.length });
       });
     }
+  }
+
+  /** Sends one server's reserved-slot rules and allow list, in parts the hook swaps in together. */
+  public syncSlotRules(
+    serverId: string,
+    parts: Array<{ rules: DcsCommandPayload['rules']; allow: Record<string, string> }>
+  ): void {
+    const syncId = ++this.syncCounter;
+    parts.forEach((p, i) => {
+      this.sendCommand(serverId, {
+        action: 'sync_slot_rules',
+        rules: p.rules,
+        allow: p.allow,
+        syncId,
+        part: i + 1,
+        parts: parts.length,
+      });
+    });
   }
 
   public broadcastToAll(cmd: DcsCommandPayload): void {

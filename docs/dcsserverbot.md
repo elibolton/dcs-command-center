@@ -52,8 +52,10 @@ act through the Command Center's own hook, and don't involve DCSServerBot's proc
 
 DCS loads every hook in `Scripts\Hooks` side by side, and each gets the same callbacks. The Command
 Center's hook doesn't replace, block or change any of DCS's events, so DCSServerBot sees everything it saw
-before. The one callback where hooks can say "no" is a player connecting. The Command Center only uses it
-to turn away players on its own ban list.
+before. Hooks can say "no" in two places: a player connecting and a player picking a slot. The
+Command Center uses the first only to turn away players on its own ban list, and the second only for
+slots covered by a reserved-slot rule you created. With no rules, it refuses no slots. When it lets a
+player in, it says nothing, so DCSServerBot still gets to decide.
 
 Neither tool's installer or updater writes the other's files. The Command Center's Setup and hook
 updater only write its own two hook files.
@@ -67,6 +69,8 @@ updater only write its own two hook files.
 - **`MissionScripting.lua`**: if DCSServerBot (or you) already changed it so Foothold can save, leave the
   Command Center's `FOOTHOLD_PERSISTENCE` off. You don't need both. See
   [Why it's safe](safety.md#missionscriptinglua-and-foothold-saving).
+- **Reserved slots**: if DCSServerBot's slot blocking is on too, a player needs to pass both to take a
+  slot. Keep each slot's rules in one tool.
 - **Bans**: the two ban lists are separate. A player banned in one isn't banned in the other. Pick one
   to ban with, or ban in both.
 - **CPU**: each hook does its own reading of the mission. The Command Center spreads its work out (see

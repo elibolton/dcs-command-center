@@ -71,6 +71,14 @@ local CMD_TABLES = {}    -- datagram text -> decoded table (net.json2lua)
 local KICKED = {}
 local PAUSE_ERROR = false
 
+-- Aircraft slots by unit id, for reserved-slot checks (DCS.getUnitProperty)
+SLOTS = {
+    ["601"] = { unit = "Viper 1-1", group = "Viper 1", type = "F-16C_50" },
+    ["602"] = { unit = "VIP Hornet 1-1", group = "[VIP] Hornet", type = "FA-18C_hornet" },
+    ["603"] = { unit = "Apache 1-1", group = "Apache", type = "AH-64D_BLK_II" },
+}
+CHATS_TO = {}
+
 local PLAYERS = {
     [1] = { id = 1, name = "Server", ucid = "host" },
     [2] = { id = 2, name = "Maverick", ucid = "ucid-maverick", side = 2, slot = "601" },
@@ -89,6 +97,12 @@ DCS = {
     getCurrentMission = function() return { mission = { theatre = "Caucasus" } } end,
     setPause = function() end,
     setUserCallbacks = function(cb) CALLBACKS = cb end,
+    UNIT_NAME = 3, UNIT_TYPE = 4, UNIT_GROUPNAME = 8,
+    getUnitProperty = function(id, key)
+        local u = SLOTS[tostring(id)]
+        if not u then return nil end
+        return ({ [3] = u.unit, [4] = u.type, [8] = u.group })[key]
+    end,
 }
 
 net = {
@@ -103,7 +117,7 @@ net = {
     get_player_info = function(id) return PLAYERS[id] end,
     kick = function(id, reason) KICKED[#KICKED + 1] = { id = id, reason = reason } end,
     send_chat = function() end,
-    send_chat_to = function() end,
+    send_chat_to = function(msg, id) CHATS_TO[#CHATS_TO + 1] = { msg = msg, id = id } end,
     force_player_slot = function() end,
     load_mission = function() return true end,
 }
@@ -357,6 +371,35 @@ sendCommand({ action = "sync_bans", syncId = "s1", parts = 2, part = 2, bans = {
 frames(1)
 local allowed, why = CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5)
 check(allowed == false and tostring(why):find("griefing", 1, true), "a banned UCID is refused once the sync completes")
+
+-- Reserved slots: nothing is refused until rules arrive; a rule refuses everyone it doesn't list
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "no slot is reserved before the first sync")
+sendCommand({ action = "sync_slot_rules", syncId = "r1", parts = 2, part = 1, token = "s3cret", allow = {},
+    rules = { { id = "1", field = "group", pattern = "[vip]", message = "[Slots] VIP only." },
+              { id = "2", field = "type", pattern = "ah-64d", message = "[Slots] Apache crews only." } } })
+frames(1)
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "half a slot sync changes nothing")
+sendCommand({ action = "sync_slot_rules", syncId = "r1", parts = 2, part = 2, token = "s3cret", rules = {},
+    allow = { ["ucid-maverick"] = "2" } })
+frames(1)
+check(logged("Reserved slots: 2 rule(s) active"), "the completed slot sync is logged")
+local chatsBefore = #CHATS_TO
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == false, "a reserved group is refused to a pilot it doesn't list")
+check(#CHATS_TO == chatsBefore + 1 and CHATS_TO[#CHATS_TO].msg == "[Slots] VIP only." and CHATS_TO[#CHATS_TO].id == 2,
+    "the refused pilot is told why")
+check(logged("Reserved slot: kept Maverick out of [vip] hornet"), "the refusal is logged")
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "603") == nil, "a listed pilot may take a reserved type")
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "603_2") == nil, "a multi-crew seat matches its aircraft")
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "601") == nil, "slots no rule matches stay open")
+check(CALLBACKS.onPlayerTryChangeSlot(2, 0, "") == nil, "going to spectators is never refused")
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "artillery_commander_blue_1") == nil, "non-aircraft slots match nothing")
+local realProp = DCS.getUnitProperty
+DCS.getUnitProperty = function() error("boom from getUnitProperty") end
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "an error while checking a slot lets the player in")
+DCS.getUnitProperty = realProp
+sendCommand({ action = "sync_slot_rules", syncId = "r2", parts = 1, part = 1, token = "s3cret", rules = {}, allow = {} })
+frames(1)
+check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "an empty sync removes every reservation")
 
 -- Chat commands: "-" until the Command Center says otherwise; only our own link command is hidden
 local chatMark = #SENT + 1

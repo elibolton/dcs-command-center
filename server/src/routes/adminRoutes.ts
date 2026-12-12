@@ -7,6 +7,7 @@ import { ServerLiveDetails, ServerSnapshot } from '../types.js';
 import { isFogSetting } from '../fogOfWar.js';
 import { HttpError, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
 import { hookRestartNeeded } from '../hookUpdater.js';
+import { MAX_SLOT_RULES, validateSlotRule } from '../slotAccess.js';
 import { NOT_HANDLED, RouteContext, RouteResult } from './context.js';
 
 /** Backup count for the admin badge: listing the folder every 4 s poll isn't needed */
@@ -70,6 +71,7 @@ export async function handleAdminRoutes(
     discordBot,
     hookUpdater,
     appUpdater,
+    slotAccess,
     isAdminAuthorized,
     hashToken,
   } = ctx;
@@ -424,6 +426,45 @@ export async function handleAdminRoutes(
       const ucid = decodeParam(unbanMatch[1]);
       const removed = db.removeBan(ucid);
       commandBridge.broadcastToAll({ action: 'unban_ucid', ucid });
+      return sendJson(res, 200, { ok: removed });
+    }
+
+    // Reserved slots
+    if (p === '/api/admin/slot-rules' && method === 'GET') {
+      return sendJson(res, 200, {
+        rules: db.listSlotRules(),
+        allowedCounts: slotAccess.allowedCounts(),
+        // null when the bot is off or not in exactly one server (then role ids are typed by hand)
+        roles: await discordBot.listGuildRoles(),
+        discord: discordBot.getStatus(),
+        maxRules: MAX_SLOT_RULES,
+        ...slotAccess.status(),
+      });
+    }
+
+    if (p === '/api/admin/slot-rules' && method === 'POST') {
+      const checked = validateSlotRule(await readJsonBody(req));
+      if (!checked.ok) return sendJson(res, 400, { ok: false, error: checked.error });
+      if (db.listSlotRules().length >= MAX_SLOT_RULES) {
+        return sendJson(res, 400, { ok: false, error: `At most ${MAX_SLOT_RULES} reserved-slot rules.` });
+      }
+      const rule = db.addSlotRule(checked.value);
+      void slotAccess.sync();
+      return sendJson(res, 200, { ok: true, rule });
+    }
+
+    const slotRuleMatch = /^\/api\/admin\/slot-rules\/(\d+)$/.exec(p);
+    if (slotRuleMatch && method === 'PUT') {
+      const checked = validateSlotRule(await readJsonBody(req));
+      if (!checked.ok) return sendJson(res, 400, { ok: false, error: checked.error });
+      const rule = db.updateSlotRule(Number(slotRuleMatch[1]), checked.value);
+      if (!rule) return sendJson(res, 404, { ok: false, error: 'No such rule' });
+      void slotAccess.sync();
+      return sendJson(res, 200, { ok: true, rule });
+    }
+    if (slotRuleMatch && method === 'DELETE') {
+      const removed = db.deleteSlotRule(Number(slotRuleMatch[1]));
+      void slotAccess.sync();
       return sendJson(res, 200, { ok: removed });
     }
 

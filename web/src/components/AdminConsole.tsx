@@ -43,12 +43,13 @@ import {
 import { AdminLogsTab } from './AdminLogsTab';
 import { AdminMissionsTab } from './AdminMissionsTab';
 import { AdminModerationTab } from './AdminModerationTab';
+import { AdminSlotsTab } from './AdminSlotsTab';
 import { AppUpdateControl } from './AppUpdateControl';
 
 /** The hook protocol this build expects (`PROTOCOL_VERSION` in dcs-moving-map-hook.lua) */
 const CURRENT_HOOK_PROTOCOL = 2;
 
-type AdminTab = 'servers' | 'missions' | 'moderation' | 'logs';
+type AdminTab = 'servers' | 'missions' | 'moderation' | 'slots' | 'logs';
 
 interface AdminConsoleProps {
   activeServerId: string | null;
@@ -666,6 +667,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
               ['servers', 'Servers & Scheduler', Server, managedServers.length],
               ['missions', 'Missions & Backups', FolderOpen, counts?.backups ?? backups.length],
               ['moderation', 'Moderation & Watchlist', ShieldBan, counts ? counts.bans + counts.watchlist : bans.length + watchlist.length],
+              ['slots', 'Reserved Slots', Lock, 0],
               ['logs', 'Live dcs.log', Terminal, 0],
             ] as const
           ).map(([id, label, Icon, count]) => (
@@ -1334,6 +1336,16 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
             onRemoveBan={removeBan}
             onAddWatch={addWatch}
             onRemoveWatch={removeWatch}
+          />
+        )}
+
+        {/* ==================== RESERVED SLOTS ==================== */}
+        {tab === 'slots' && (
+          <AdminSlotsTab
+            servers={managedServers}
+            onlinePlayers={onlinePlayers}
+            authHeaders={authHeaders}
+            onFlash={flash}
           />
         )}
 
