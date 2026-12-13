@@ -362,16 +362,17 @@ export function TacticalMap(props: TacticalMapProps) {
   }, [props.flyToTarget]);
 
   // Helper to push a GeoJSON FeatureCollection to a MapLibre source. Each push makes MapLibre re-index the
-  // source and repaint, so an empty source that is still empty is left alone (most overlays, most frames).
-  const emptySourcesRef = useRef(new Set<string>());
+  // source in a worker and repaint when that finishes, so a source whose features are the same as last
+  // time is left alone (targeting lines, sensor rings, the selection ring, empty overlays: most frames).
+  const lastSentRef = useRef(new Map<string, { src: maplibregl.GeoJSONSource; json: string }>());
   const setGeoSource = (map: maplibregl.Map, id: string, features: GeoJSON.Feature[]) => {
-    const empty = emptySourcesRef.current;
-    if (features.length === 0 && empty.has(id)) return;
     const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
     if (!src) return;
+    const json = JSON.stringify(features);
+    const last = lastSentRef.current.get(id);
+    if (last && last.src === src && last.json === json) return;
     src.setData({ type: 'FeatureCollection', features });
-    if (features.length === 0) empty.add(id);
-    else empty.delete(id);
+    lastSentRef.current.set(id, { src, json });
   };
 
   // Mission drawings, trigger zones and the wind layer (change rarely)
