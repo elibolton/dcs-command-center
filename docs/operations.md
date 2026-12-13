@@ -130,6 +130,12 @@ the mission name, clock and players. This is rare; please open an issue with the
 own. A `Could not bind command port` line in `dcs.log` means another program, or another server, has
 the port.
 
+**It doesn't start when Windows starts.** Installs from before this fix registered the task to run only
+while someone is logged in, so it was skipped at boot. Run `Stop-ScheduledTask DCSCommandCenter`, then
+`.\deploy\install-windows.ps1 -SkipHooks` and `Start-ScheduledTask DCSCommandCenter`. If you use automatic
+updates, run `.\deploy\install-auto-update.ps1` again too, with the same `-At` or `-ManualOnly` as before.
+In Task Scheduler, both tasks should now say "Run whether user is logged on or not".
+
 **Port 8080 is already in use.**
 Set `PORT` in `.env` (for example `PORT=8484`), or start Setup with `.\Start-Guided-Setup.bat -Port 8484`.
 Run `.\deploy\install-windows.ps1 -SkipHooks -WebPort 8484` to update the firewall rule.

@@ -71,8 +71,10 @@ Back in the PowerShell window, press **Ctrl+C** to stop the copy Setup was runni
 Start-ScheduledTask -TaskName DCSCommandCenter
 ```
 
-This registers a scheduled task, `DCSCommandCenter`, that starts the Command Center when Windows starts
-and restarts it if it stops. It also opens TCP 8080 in Windows Firewall so other devices on your
+This registers a scheduled task, `DCSCommandCenter`, that starts the Command Center when Windows starts,
+whether or not anyone is logged in, and restarts it if it stops. It runs as your Windows user, without
+storing your password. Because it runs without a desktop, DCS servers it starts don't show a window: manage
+them from the admin console. It also opens TCP 8080 in Windows Firewall so other devices on your
 network can open the map.
 
 `-SkipHooks` matters. Without it, the script also copies the hook into every `Saved Games\DCS*` folder,

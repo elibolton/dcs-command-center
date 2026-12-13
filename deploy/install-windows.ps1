@@ -95,7 +95,11 @@ if (-not $SkipService) {
     $action = New-ScheduledTaskAction -Execute $nodePath -Argument "`"$RepoRoot\server\dist\index.js`"" -WorkingDirectory $RepoRoot
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
-    Register-ScheduledTask -TaskName "DCSCommandCenter" -Action $action -Trigger $trigger -Settings $settings -User $env:USERNAME -RunLevel Highest -Force | Out-Null
+    # S4U = "Run whether user is logged on or not", as this user (so Saved Games paths stay the same), with no
+    # stored password. A plain -User registers "only when user is logged on", and an at-startup trigger fires
+    # before anyone logs on, so the task was silently skipped at every boot.
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
+    Register-ScheduledTask -TaskName "DCSCommandCenter" -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
     Write-Host "  Registered Scheduled Task 'DCSCommandCenter'." -ForegroundColor Green
     Write-Host "  Start now with: Start-ScheduledTask -TaskName DCSCommandCenter" -ForegroundColor Cyan
 }

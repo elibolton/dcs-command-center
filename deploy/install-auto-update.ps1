@@ -27,17 +27,20 @@ if ($Remove) {
 $script = Join-Path $RepoRoot "deploy\self-update.ps1"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
     -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$script`"" -WorkingDirectory $RepoRoot
+# Runs whether or not anyone is logged on (S4U, no stored password), like DCSCommandCenter. Otherwise the daily
+# run is skipped on a server nobody is logged in to.
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
 
 if ($ManualOnly) {
     Register-ScheduledTask -TaskName $TaskName -Action $action -Settings $settings `
-        -User $env:USERNAME -RunLevel Highest -Force | Out-Null
+        -Principal $principal -Force | Out-Null
     Write-Host "Registered '$TaskName' for 'Update now' in the admin console (no daily run)." -ForegroundColor Green
 } else {
     $trigger = New-ScheduledTaskTrigger -Daily -At $At
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
-        -User $env:USERNAME -RunLevel Highest -Force | Out-Null
+        -Principal $principal -Force | Out-Null
     Write-Host "Automatic updates are on: every day at $At, and 'Update now' in the admin console." -ForegroundColor Green
 }
 Write-Host "Log: $RepoRoot\data\logs\self-update.log" -ForegroundColor Cyan
