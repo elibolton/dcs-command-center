@@ -207,9 +207,9 @@ its card in Admin → Servers. A message typed there goes to that server only, a
 chat is posted there. A server without one uses the shared chat channel from Setup, where messages go
 to every such server that's up and game chat is tagged with the server's name.
 
-Each server's mission log (shots, kills, takeoffs, landings, joins and the rest, as on the map) can go
+Each server's mission log (kills, losses, takeoffs, landings, ejections, base captures, joins and leaves) can go
 to a channel of its own: pick one under **Discord mission log** on the server's card in Admin →
-Servers. It's posted every 10 seconds, with repeats folded into one line.
+Servers. It's posted every 10 seconds, with repeats folded into one line. Shots, hits and damage to buildings and other map objects are left out (the map's Mission Log still shows them).
 
 Alerts include: server crashes and restarts, Foothold zone captures, downed pilots, players calling
 `-911`, and watchlisted players joining.

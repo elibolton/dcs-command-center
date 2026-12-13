@@ -23,6 +23,15 @@ describe('missionEventLine', () => {
     expect(missionEventLine(ev('base_captured', { actorCoalition: 'red', target: 'Hama' }))?.text).toBe('Hama captured by RED');
   });
 
+  it('leaves out shots, hits and map-object damage', () => {
+    expect(missionEventLine(ev('shot', { weapon: 'M61' }))).toBeNull();
+    expect(missionEventLine(ev('hit', { target: 'T-72' }))).toBeNull();
+    expect(missionEventLine(ev('kill', { actor: '', target: '' }))).toBeNull();
+    expect(missionEventLine(ev('kill', { target: 'WALL_02_5M', targetMapObject: true }))).toBeNull();
+    expect(missionEventLine(ev('dead', { actor: 'WATERTANK_01', actorMapObject: true }))).toBeNull();
+    expect(missionEventLine(ev('dead', { actor: 'Tigr_233036' }))?.text).toBe('Tigr\\_233036 lost');
+  });
+
   it("leaves out the DCS host's own connects", () => {
     expect(missionEventLine(ev('player_join', { actor: 'Server' }))).toBeNull();
   });
@@ -36,14 +45,14 @@ describe('formatMissionLog', () => {
   it('adds the mission clock and folds repeats into one line', () => {
     const out = formatMissionLog(
       [
-        ev('shot', { weapon: 'M61', t: 3600 }),
-        ev('shot', { weapon: 'M61', t: 3601 }),
-        ev('shot', { weapon: 'M61', t: 3602 }),
-        ev('kill', { target: 'T-72', t: 3660 }),
+        ev('kill', { target: 'T-72', weapon: 'M61', t: 3600 }),
+        ev('kill', { target: 'T-72', weapon: 'M61', t: 3601 }),
+        ev('kill', { target: 'T-72', weapon: 'M61', t: 3602 }),
+        ev('takeoff', { target: 'Bost', t: 3660 }),
       ],
       8 * 3600
     );
-    expect(out).toEqual(['`09:00` **FOX** Ghost fired M61 ×3\n`09:01` **💥 KILL** Ghost destroyed T-72']);
+    expect(out).toEqual(['`09:00` **💥 KILL** Ghost destroyed T-72 (M61) ×3\n`09:01` **🛫 T/O** Ghost departed Bost']);
   });
 
   it("splits a long batch to stay under Discord's message limit", () => {

@@ -556,6 +556,9 @@ export interface MissionEvent {
   weapon?: string;
   lat?: number;
   lon?: number;
+  /** The actor or target is a map object (building, wall, tree): DCS gave it a number, not a name */
+  actorMapObject?: boolean;
+  targetMapObject?: boolean;
 }
 
 export interface ServerSummary {

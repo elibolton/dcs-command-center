@@ -32,7 +32,7 @@ import {
 } from './types.js';
 
 import type { FogInputs } from './fogOfWar.js';
-import { readableUnitName } from './missionLog.js';
+import { isMapObjectName, readableUnitName } from './missionLog.js';
 import {
   AWACS_PATTERN,
   CARRIER_PATTERN,
@@ -804,6 +804,8 @@ export class WorldStateManager {
         weapon: r.weapon ? String(r.weapon) : undefined,
         lat: typeof r.lat === 'number' && Number.isFinite(r.lat) ? r.lat : undefined,
         lon: typeof r.lon === 'number' && Number.isFinite(r.lon) ? r.lon : undefined,
+        actorMapObject: isMapObjectName(String(r.actor ?? '')) || undefined,
+        targetMapObject: isMapObjectName(r.target ? String(r.target) : undefined) || undefined,
       };
 
       s.events.push(ev);

@@ -8,8 +8,12 @@ import { MissionEvent } from './types.js';
  * DCS names map objects (buildings, water towers, bridges) by their numeric ID, which means nothing to a
  * reader: show what they are instead, e.g. "WATERTANK_01" for "335823541".
  */
+export function isMapObjectName(name: string | undefined): boolean {
+  return !!name && /^\d+$/.test(name.trim());
+}
+
 export function readableUnitName(name: string | undefined, type: string | undefined): string | undefined {
-  if (!name || !/^\d+$/.test(name.trim())) return name;
+  if (!isMapObjectName(name)) return name;
   return type?.trim() || 'Map object';
 }
 
@@ -26,9 +30,22 @@ function isHostEvent(ev: MissionEvent): boolean {
   return (ev.kind === 'player_join' || ev.kind === 'player_leave') && ev.actor?.trim().toLowerCase() === 'server';
 }
 
+/**
+ * What Discord's mission log leaves out, though the map shows it: shots and hits (a gun run is dozens),
+ * kills with no known shooter or target, and anything done to or by a map object (a bomb flattening a
+ * village sends a hit and a kill for every wall and house).
+ */
+function isNoise(ev: MissionEvent): boolean {
+  if (ev.kind === 'shot' || ev.kind === 'hit') return true;
+  if (ev.actorMapObject || ev.targetMapObject) return true;
+  if (ev.kind === 'kill' && (!ev.actor || !ev.target)) return true;
+  if ((ev.kind === 'dead' || ev.kind === 'crash' || ev.kind === 'pilot_dead') && !ev.actor) return true;
+  return false;
+}
+
 /** Badge and text for one event, worded like the map's Mission Log; null to leave it out */
 export function missionEventLine(ev: MissionEvent): { badge: string; text: string } | null {
-  if (isHostEvent(ev)) return null;
+  if (isHostEvent(ev) || isNoise(ev)) return null;
   const actor = (fallback: string) => plain(ev.actor || fallback);
   const target = (fallback: string) => plain(ev.target || fallback);
   const weapon = ev.weapon ? ` (${plain(ev.weapon)})` : '';
