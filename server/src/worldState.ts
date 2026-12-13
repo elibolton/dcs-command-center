@@ -32,6 +32,7 @@ import {
 } from './types.js';
 
 import type { FogInputs } from './fogOfWar.js';
+import { readableUnitName } from './missionLog.js';
 import {
   AWACS_PATTERN,
   CARRIER_PATTERN,
@@ -794,10 +795,10 @@ export class WorldStateManager {
         t: Number(r.t) || s.missionTime,
         receivedAt: now,
         kind,
-        actor: String(r.actor ?? ''),
+        actor: readableUnitName(String(r.actor ?? ''), r.actorType ? String(r.actorType) : undefined) ?? '',
         actorType: r.actorType ? String(r.actorType) : undefined,
         actorCoalition: normalizeCoalition(r.actorCoalition),
-        target: r.target ? String(r.target) : undefined,
+        target: r.target ? readableUnitName(String(r.target), r.targetType ? String(r.targetType) : undefined) : undefined,
         targetType: r.targetType ? String(r.targetType) : undefined,
         targetCoalition: r.targetCoalition ? normalizeCoalition(r.targetCoalition) : undefined,
         weapon: r.weapon ? String(r.weapon) : undefined,

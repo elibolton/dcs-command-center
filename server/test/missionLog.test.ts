@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatMissionLog, missionEventLine } from '../src/missionLog.js';
+import { formatMissionLog, missionEventLine, readableUnitName } from '../src/missionLog.js';
 import type { MissionEvent } from '../src/types.js';
 
 let n = 0;
@@ -56,5 +56,19 @@ describe('formatMissionLog', () => {
 
   it('posts nothing for a batch of only left-out events', () => {
     expect(formatMissionLog([ev('player_leave', { actor: 'server' })], 0)).toEqual([]);
+  });
+});
+
+describe('readableUnitName', () => {
+  it('shows a map object by its type, not its numeric ID', () => {
+    expect(readableUnitName('335823541', 'WATERTANK_01')).toBe('WATERTANK_01');
+    expect(readableUnitName('335823541', '')).toBe('Map object');
+    expect(readableUnitName('335823541', undefined)).toBe('Map object');
+  });
+  it('keeps real unit and player names', () => {
+    expect(readableUnitName('bost-attack-Dwyer-cap-01', 'Su-25T')).toBe('bost-attack-Dwyer-cap-01');
+    expect(readableUnitName('Awesome Sauce', 'A-10C_2')).toBe('Awesome Sauce');
+    expect(readableUnitName('Viper 1-1', 'F-16C_50')).toBe('Viper 1-1');
+    expect(readableUnitName('', 'A-10C_2')).toBe('');
   });
 });

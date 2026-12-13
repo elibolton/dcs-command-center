@@ -4,6 +4,15 @@
  */
 import { MissionEvent } from './types.js';
 
+/**
+ * DCS names map objects (buildings, water towers, bridges) by their numeric ID, which means nothing to a
+ * reader: show what they are instead, e.g. "WATERTANK_01" for "335823541".
+ */
+export function readableUnitName(name: string | undefined, type: string | undefined): string | undefined {
+  if (!name || !/^\d+$/.test(name.trim())) return name;
+  return type?.trim() || 'Map object';
+}
+
 /** Discord's limit is 2000 characters; keep a margin */
 const MAX_MESSAGE_CHARS = 1900;
 
