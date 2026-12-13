@@ -100,6 +100,10 @@ export async function handleAdminRoutes(
     }
 
     // Online players WITH UCIDs (the public map feed omits them)
+    if (p === '/api/admin/discord/channels' && method === 'GET') {
+      const channels = await discordBot.listTextChannels().catch(() => []);
+      return sendJson(res, 200, { ready: discordBot.getStatus().ready, channels });
+    }
     if (p === '/api/admin/players' && method === 'GET') {
       const serverId = url.searchParams.get('serverId') || '';
       return sendJson(res, 200, { players: state.getSnapshot(serverId)?.players ?? [] });
@@ -213,6 +217,15 @@ export async function handleAdminRoutes(
         const ok = serverManager.setFogOfWar(serverId, value);
         const label = { auto: 'Auto (Foothold only)', off: 'Off', hide_red: 'Hide red', hide_blue: 'Hide blue' }[value];
         return sendJson(res, 200, { ok, detail: `Fog of war set to ${label} (saved to servers.json)` });
+      }
+      if (action === 'set_discord_log') {
+        const value = body.value === null || body.value === undefined ? '' : String(body.value);
+        if (value && !/^\d{17,20}$/.test(value)) throw new HttpError(400, 'value must be a Discord channel ID, or empty to stop');
+        const ok = serverManager.setDiscordLogChannel(serverId, value || null);
+        return sendJson(res, 200, {
+          ok,
+          detail: value ? 'Mission log will be posted to Discord (saved to servers.json)' : 'Mission log no longer posted to Discord',
+        });
       }
       if (action === 'set_cpu') {
         const parsed = parseCoreList(String(body.cores ?? ''), os.cpus().length);

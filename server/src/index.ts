@@ -385,6 +385,7 @@ state.setHooks({
   },
   onMissionEvent: (serverId, serverName, ev, ucidLookup) => {
     db.recordEvent(serverId, serverName, ev, ucidLookup);
+    discordBot.queueMissionEvent(serverId, ev);
     if (ev.kind === 'player_join') {
       moderation.handlePlayerJoin(serverId, serverName, ev.actor, ev.actorType || ucidLookup(ev.actor));
       // A linked pilot's roles may have changed since we last asked Discord: check before they pick a slot

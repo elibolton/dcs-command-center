@@ -573,6 +573,7 @@ export class DcsServerManager {
       autoStart: r.config.autoStart === true,
       autoRestart: r.config.autoRestart === true,
       fogOfWar: r.config.fogOfWar ?? 'auto',
+      discordLogChannelId: r.config.discordLogChannelId,
       cpuCores: r.config.cpuCores?.length ? r.config.cpuCores : undefined,
       cpuPriority: r.config.cpuPriority,
       cpuAffinity: r.affinity && r.pid ? { state: r.affinity.state, detail: r.affinity.detail } : undefined,
@@ -671,6 +672,16 @@ export class DcsServerManager {
     } finally {
       this.affinityRunning = false;
     }
+  }
+
+  /** Where this server's mission log goes in Discord; null stops posting it */
+  public setDiscordLogChannel(serverId: string, channelId: string | null): boolean {
+    const rt = this.servers.get(serverId);
+    if (!rt) return false;
+    if (channelId) rt.config.discordLogChannelId = channelId;
+    else delete rt.config.discordLogChannelId;
+    this.persistConfigs();
+    return true;
   }
 
   public setFogOfWar(serverId: string, value: 'auto' | 'off' | 'hide_red' | 'hide_blue'): boolean {

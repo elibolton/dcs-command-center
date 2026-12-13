@@ -2,6 +2,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
   ChatInputCommandInteraction,
   Client,
   EmbedBuilder,
@@ -22,7 +23,8 @@ import { CommandDatabase, LeaderboardMetric } from './database.js';
 import { MissionManager } from './missionManager.js';
 import { ModerationEngine } from './moderationEngine.js';
 import { DcsServerManager } from './serverManager.js';
-import { ChatMessage, Coalition, FootholdZone, ServerSnapshot } from './types.js';
+import { ChatMessage, Coalition, FootholdZone, MissionEvent, ServerSnapshot } from './types.js';
+import { formatMissionLog } from './missionLog.js';
 import { WorldStateManager } from './worldState.js';
 
 export interface DiscordBotConfig {
@@ -163,12 +165,62 @@ export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string): Emb
     .setTimestamp(new Date());
 }
 
+/** A message in the status channel: as much as finding the bot's own status cards needs */
+export interface StatusChannelMessage {
+  id: string;
+  authorId: string;
+  createdAt: number;
+  /** Link-button URLs on the message */
+  urls: string[];
+}
+
+/**
+ * The bot's status cards already in the channel: the newest one for each server (each card's map button
+ * links to `?server=<id>`), and older copies of the bot's own to delete. So a restart edits the same cards
+ * instead of posting a new set.
+ */
+export function findStatusCards(
+  messages: StatusChannelMessage[],
+  botId: string
+): { cards: Map<string, string>; duplicates: string[] } {
+  const cards = new Map<string, string>();
+  const duplicates: string[] = [];
+  const newestFirst = [...messages].sort((a, b) => b.createdAt - a.createdAt);
+  for (const m of newestFirst) {
+    if (m.authorId !== botId) continue;
+    let serverId: string | null = null;
+    for (const url of m.urls) {
+      try {
+        serverId = new URL(url).searchParams.get('server');
+      } catch {
+        serverId = null;
+      }
+      if (serverId) break;
+    }
+    if (!serverId) continue;
+    if (cards.has(serverId)) duplicates.push(m.id);
+    else cards.set(serverId, m.id);
+  }
+  return { cards, duplicates };
+}
+
+/** How often queued mission events are posted (Discord allows ~5 messages per 5 s per channel) */
+const MISSION_LOG_FLUSH_MS = 10_000;
+/** Events kept per server while waiting to post */
+const MISSION_LOG_MAX_QUEUED = 500;
+
 export class DcsDiscordBot {
   private client: Client | null = null;
   private ready = false;
   private botTag: string | null = null;
   private statusTimer?: NodeJS.Timeout;
   private statusMessageIds = new Map<string, string>();
+  /** Whether the cards already in the status channel were looked up since the bot connected */
+  private statusCardsFound = false;
+  /** Mission events waiting to be posted, per server (sent every MISSION_LOG_FLUSH_MS) */
+  private missionLogQueues = new Map<string, MissionEvent[]>();
+  private missionLogTimer?: NodeJS.Timeout;
+  private missionLogFlushing = false;
 
   constructor(
     private readonly cfg: DiscordBotConfig,
@@ -212,6 +264,7 @@ export class DcsDiscordBot {
       this.botTag = client.user?.tag ?? 'DCS Bot';
       console.log(`[Discord] Logged in as ${this.botTag}`);
       this.statusTimer = setInterval(() => void this.updateStatusBoard(), 30_000);
+      this.missionLogTimer = setInterval(() => void this.flushMissionLogs(), MISSION_LOG_FLUSH_MS);
       void this.updateStatusBoard();
     });
 
@@ -352,7 +405,7 @@ export class DcsDiscordBot {
         .setName('say')
         .setDescription('[Admin] Broadcast a message into DCS in-game chat')
         .addStringOption((o) => o.setName('message').setDescription('Message text').setRequired(true))
-        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID (optional)')),
+        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID (leave blank for every server that is up)')),
     ];
 
     // Admin commands can only be used inside a guild (never in DMs); isAdmin() enforces the role at runtime.
@@ -788,40 +841,48 @@ export class DcsDiscordBot {
 
     if (name === 'say') {
       const message = interaction.options.getString('message', true);
-      const serverId =
-        interaction.options.getString('server_id') || this.worldState.getAllSummaries()[0]?.serverId;
-      if (!serverId) {
+      // A named server, or else every server that's up
+      const named = interaction.options.getString('server_id');
+      const serverIds = named
+        ? [named]
+        : this.worldState.getAllSummaries().filter((s) => s.online).map((s) => s.serverId);
+      if (serverIds.length === 0) {
         await interaction.reply({ content: 'No active servers.', ephemeral: true });
         return;
       }
       const formatted = `[Discord] ${interaction.user.username}: ${message}`;
-      this.commandBridge.sendCommand(serverId, { action: 'broadcast', message: formatted, duration: 15 });
-      this.db.addChatMessage({
-        serverId,
-        source: 'discord',
-        author: interaction.user.username,
-        coalition: 'blue',
-        message,
-      });
-      await interaction.reply({ content: `📢 Sent to **${serverId}**: ${message}` });
+      for (const serverId of serverIds) {
+        this.commandBridge.sendCommand(serverId, { action: 'broadcast', message: formatted, duration: 15 });
+        this.db.addChatMessage({
+          serverId,
+          source: 'discord',
+          author: interaction.user.username,
+          coalition: 'blue',
+          message,
+        });
+      }
+      const where = named ? `**${named}**` : serverIds.length === 1 ? `**${serverIds[0]}**` : `all ${serverIds.length} servers`;
+      await interaction.reply({ content: `📢 Sent to ${where}: ${message}` });
     }
   }
 
   private async handleDiscordChatMessage(msg: Message): Promise<void> {
     if (msg.author.bot || !this.cfg.chatChannelId || msg.channelId !== this.cfg.chatChannelId) return;
     if (!msg.content.trim()) return;
-    const targetServer = this.worldState.getAllSummaries()[0]?.serverId;
-    if (!targetServer) return;
-
-    const text = `[Discord] ${msg.author.displayName || msg.author.username}: ${msg.content.trim()}`;
-    this.commandBridge.sendCommand(targetServer, { action: 'send_chat', message: text });
-    this.db.addChatMessage({
-      serverId: targetServer,
-      source: 'discord',
-      author: msg.author.displayName || msg.author.username,
-      coalition: 'blue',
-      message: msg.content.trim(),
-    });
+    // One chat channel for all servers: everyone in game hears it, on every server that's up
+    const targets = this.worldState.getAllSummaries().filter((s) => s.online);
+    const author = msg.author.displayName || msg.author.username;
+    const text = `[Discord] ${author}: ${msg.content.trim()}`;
+    for (const t of targets) {
+      this.commandBridge.sendCommand(t.serverId, { action: 'send_chat', message: text });
+      this.db.addChatMessage({
+        serverId: t.serverId,
+        source: 'discord',
+        author,
+        coalition: 'blue',
+        message: msg.content.trim(),
+      });
+    }
   }
 
   public async forwardDcsChatToDiscord(chat: ChatMessage): Promise<void> {
@@ -870,6 +931,10 @@ export class DcsDiscordBot {
       const ch = await this.client.channels.fetch(this.cfg.statusChannelId);
       if (!ch?.isTextBased()) return;
       const textCh = ch as TextChannel;
+      if (!this.statusCardsFound) {
+        await this.findExistingStatusCards(textCh);
+        this.statusCardsFound = true;
+      }
 
       for (const summary of this.worldState.getAllSummaries()) {
         const snap = this.worldState.getSnapshot(summary.serverId);
@@ -900,8 +965,86 @@ export class DcsDiscordBot {
     }
   }
 
+  /** Picks up the cards a previous run posted, and deletes older copies of them (the bot's own only) */
+  private async findExistingStatusCards(textCh: TextChannel): Promise<void> {
+    const botId = this.client?.user?.id;
+    if (!botId) return;
+    const recent = await textCh.messages.fetch({ limit: 50 });
+    const messages: StatusChannelMessage[] = [...recent.values()].map((m) => ({
+      id: m.id,
+      authorId: m.author.id,
+      createdAt: m.createdTimestamp,
+      urls: m.components.flatMap((row) =>
+        ((row as { components?: Array<{ url?: string | null }> }).components ?? [])
+          .map((c) => c.url)
+          .filter((u): u is string => Boolean(u))
+      ),
+    }));
+    const { cards, duplicates } = findStatusCards(messages, botId);
+    for (const [serverId, id] of cards) this.statusMessageIds.set(serverId, id);
+    for (const id of duplicates) {
+      await recent.get(id)?.delete().catch(() => undefined);
+    }
+    if (cards.size || duplicates.length) {
+      console.log(`[Discord] Reusing ${cards.size} status card(s); removed ${duplicates.length} old duplicate(s).`);
+    }
+  }
+
+  /** The Discord channel a server's mission log goes to, if one is set */
+  private missionLogChannelFor(serverId: string): string | undefined {
+    return this.serverManager.getConfigs().find((c) => c.serverId === serverId)?.discordLogChannelId;
+  }
+
+  /** Queues an event for its server's mission-log channel (posted in batches) */
+  public queueMissionEvent(serverId: string, ev: MissionEvent): void {
+    if (!this.ready || !this.missionLogChannelFor(serverId)) return;
+    const q = this.missionLogQueues.get(serverId) ?? [];
+    // A server spamming events while Discord is unreachable can't grow this without bound
+    if (q.length >= MISSION_LOG_MAX_QUEUED) q.shift();
+    q.push(ev);
+    this.missionLogQueues.set(serverId, q);
+  }
+
+  private async flushMissionLogs(): Promise<void> {
+    if (!this.ready || !this.client || this.missionLogFlushing) return;
+    this.missionLogFlushing = true;
+    try {
+      for (const [serverId, events] of [...this.missionLogQueues]) {
+        this.missionLogQueues.delete(serverId);
+        const channelId = this.missionLogChannelFor(serverId);
+        if (!channelId || events.length === 0) continue;
+        const startSec = this.worldState.getSummary(serverId)?.startTime ?? 0;
+        try {
+          const ch = await this.client.channels.fetch(channelId);
+          if (!ch?.isTextBased()) continue;
+          for (const content of formatMissionLog(events, startSec)) {
+            await (ch as TextChannel).send({ content, allowedMentions: { parse: [] } });
+          }
+        } catch {
+          // Missing channel or permission: drop this batch rather than retry forever
+        }
+      }
+    } finally {
+      this.missionLogFlushing = false;
+    }
+  }
+
+  /** Text channels the bot can post in, for picking a mission-log channel in the admin console */
+  public async listTextChannels(): Promise<Array<{ id: string; name: string; category?: string }>> {
+    const guild = await this.slotGuild();
+    if (!guild || !this.client?.user) return [];
+    const me = await guild.members.fetchMe().catch(() => null);
+    const channels = await guild.channels.fetch();
+    return [...channels.values()]
+      .filter((c): c is TextChannel => Boolean(c) && c!.type === ChannelType.GuildText)
+      .filter((c) => !me || c.permissionsFor(me).has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]))
+      .sort((a, b) => a.rawPosition - b.rawPosition)
+      .map((c) => ({ id: c.id, name: c.name, category: c.parent?.name }));
+  }
+
   public close(): void {
     if (this.statusTimer) clearInterval(this.statusTimer);
+    if (this.missionLogTimer) clearInterval(this.missionLogTimer);
     this.client?.destroy();
   }
 }

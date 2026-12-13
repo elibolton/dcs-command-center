@@ -418,6 +418,8 @@ export interface ManagedServerStatus {
   autoStart: boolean;
   autoRestart: boolean;
   fogOfWar?: FogSetting;
+  /** Discord channel this server's mission log is posted to */
+  discordLogChannelId?: string;
   adopted?: boolean;
   simulated: boolean;
   commandPort: number;

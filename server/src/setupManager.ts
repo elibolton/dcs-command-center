@@ -474,6 +474,7 @@ return {
         autoUpdateHourUtc: payload.alongsideDcsServerBot ? null : payload.autoUpdateHourUtc,
         discordStatusChannelId: prev?.discordStatusChannelId,
         discordChatChannelId: prev?.discordChatChannelId,
+        discordLogChannelId: prev?.discordLogChannelId,
         // Set in the admin console, not in Setup
         fogOfWar: prev?.fogOfWar,
         cpuCores: prev?.cpuCores,

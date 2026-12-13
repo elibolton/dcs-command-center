@@ -378,6 +378,8 @@ export interface ManagedServerConfig {
   autoUpdateHourUtc?: number | null;
   discordStatusChannelId?: string;
   discordChatChannelId?: string;
+  /** Discord channel this server's mission log is posted to; unset = not posted */
+  discordLogChannelId?: string;
   simulated?: boolean;
   /** Public-map fog of war; unset = hide red on Foothold missions only */
   fogOfWar?: 'auto' | 'off' | 'hide_red' | 'hide_blue';
@@ -443,6 +445,8 @@ export interface ManagedServerStatus {
   autoRestart: boolean;
   /** Public-map fog of war setting ('auto' = hide red on Foothold missions only) */
   fogOfWar: 'auto' | 'off' | 'hide_red' | 'hide_blue';
+  /** Discord channel this server's mission log is posted to */
+  discordLogChannelId?: string;
   adopted?: boolean;
   simulated: boolean;
   commandPort: number;

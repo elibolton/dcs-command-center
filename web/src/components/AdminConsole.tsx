@@ -289,6 +289,25 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     }
   };
 
+  // Discord text channels, for each server's mission-log channel
+  const [discordChannels, setDiscordChannels] = useState<{
+    ready: boolean;
+    channels: Array<{ id: string; name: string; category?: string }>;
+  } | null>(null);
+  useEffect(() => {
+    if (!authorized || tab !== 'servers' || discordChannels?.ready) return;
+    let cancelled = false;
+    void fetch('/api/admin/discord/channels', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!cancelled && d) setDiscordChannels(d);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [authorized, tab, authHeaders, discordChannels?.ready]);
+
   const runServerAction = async (serverId: string, action: string, extra?: Record<string, unknown>) => {
     const res = await fetch(`/api/admin/servers/${encodeURIComponent(serverId)}/action`, {
       method: 'POST',
@@ -1099,6 +1118,29 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                             <option value="hide_red">Hide red</option>
                             <option value="hide_blue">Hide blue</option>
                             <option value="off">Off (show everything)</option>
+                          </select>
+                        </label>
+                        <label
+                          className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-300"
+                          title="Posts this server's mission log (kills, takeoffs, landings, joins…) to a Discord channel, every 10 seconds."
+                        >
+                          <span>Discord mission log</span>
+                          <select
+                            value={s.discordLogChannelId ?? ''}
+                            disabled={!discordChannels?.ready && !s.discordLogChannelId}
+                            onChange={(e) => void runServerAction(s.serverId, 'set_discord_log', { value: e.target.value })}
+                            className="max-w-[60%] rounded-md bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-200 ring-1 ring-slate-700 disabled:opacity-50"
+                          >
+                            <option value="">{discordChannels?.ready === false ? 'Off (Discord bot not connected)' : 'Off'}</option>
+                            {s.discordLogChannelId && !discordChannels?.channels.some((c) => c.id === s.discordLogChannelId) && (
+                              <option value={s.discordLogChannelId}>Channel {s.discordLogChannelId}</option>
+                            )}
+                            {discordChannels?.channels.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                #{c.name}
+                                {c.category ? ` (${c.category})` : ''}
+                              </option>
+                            ))}
                           </select>
                         </label>
                         <CpuAffinityControl
