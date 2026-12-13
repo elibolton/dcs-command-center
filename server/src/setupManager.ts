@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseEnv } from 'node:util';
+import { readDcsServerSettings } from './dcsSettingsReader.js';
 import { ManagedServerConfig } from './types.js';
 
 export interface DiscoveredDcsServer {
@@ -283,11 +284,15 @@ export class SetupManager {
 
         const safeId = entry.name.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
         const prev = existingConfigs.find((c) => samePath(c.savedGamesPath, full) || c.savedGamesName === entry.name);
+        // The name players see in DCS's server list (serverSettings.lua), unless one was chosen here before.
+        // A saved name equal to the folder name is the old default, not a choice, so DCS's name replaces it.
+        const dcsName = readDcsServerSettings(full)?.dcsServerName?.trim();
+        const chosenName = prev && prev.serverName !== entry.name ? prev.serverName : undefined;
         discovered.push({
           folderName: entry.name,
           savedGamesPath: full,
           suggestedServerId: prev?.serverId ?? safeId,
-          suggestedServerName: prev?.serverName ?? entry.name,
+          suggestedServerName: chosenName ?? (dcsName || prev?.serverName || entry.name),
           suggestedCommandPort: prev?.commandPort ?? freePort(),
           existing: prev ? existingFields(prev) : undefined,
           footholdSaves,

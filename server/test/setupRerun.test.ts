@@ -96,6 +96,34 @@ describe('re-running Setup', () => {
     expect(JSON.stringify(d)).not.toContain('longenough');
   });
 
+  it("suggests the name DCS shows for each server, unless a name was chosen in Setup", () => {
+    const root = tmp();
+    const sg = path.join(root, 'Saved Games');
+    const settings = (name: string) => `cfg = {\n\t["name"] = "${name}",\n\t["port"] = 10308,\n}\n`;
+    for (const f of ['DCS.afg', 'DCS.server1', 'DCS.server2', 'DCS.noconfig']) {
+      fs.mkdirSync(path.join(sg, f, 'Config'), { recursive: true });
+    }
+    fs.writeFileSync(path.join(sg, 'DCS.afg', 'Config', 'serverSettings.lua'), settings('Afghan Ops'));
+    fs.writeFileSync(path.join(sg, 'DCS.server1', 'Config', 'serverSettings.lua'), settings('Digital Tism Simulator'));
+    fs.writeFileSync(path.join(sg, 'DCS.server2', 'Config', 'serverSettings.lua'), settings('Foothold Ops'));
+    const sm = new SetupManager(root, false, sg);
+    const base = payload(path.join(sg, 'DCS.afg'));
+    // DCS.afg was named "Afghanistan" in Setup; DCS.server2 was saved with the old folder-name default
+    sm.applySetup({
+      ...base,
+      servers: [
+        ...base.servers,
+        { ...base.servers[0], serverId: 'server2', serverName: 'DCS.server2', savedGamesName: 'DCS.server2', savedGamesPath: path.join(sg, 'DCS.server2'), commandPort: 41236 },
+      ],
+    });
+    const byFolder = (f: string) => sm.discover().discoveredServers.find((s) => s.folderName === f)!;
+    expect(byFolder('DCS.afg').suggestedServerName).toBe('Afghanistan');
+    expect(byFolder('DCS.server1').suggestedServerName).toBe('Digital Tism Simulator');
+    expect(byFolder('DCS.server2').suggestedServerName).toBe('Foothold Ops');
+    expect(byFolder('DCS.server2').suggestedServerId).toBe('server2');
+    expect(byFolder('DCS.noconfig').suggestedServerName).toBe('DCS.noconfig');
+  });
+
   it('with DCSServerBot running the servers, writes no restarts or DCS updates', () => {
     const root = tmp();
     const sg = path.join(root, 'Saved Games');
