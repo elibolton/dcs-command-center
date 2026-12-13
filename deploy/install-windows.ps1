@@ -93,15 +93,21 @@ if (-not (Get-NetFirewallRule -DisplayName "DCS Command Center UDP Ingest" -Erro
 if (-not $SkipService) {
     Write-Host "`n[5/5] Registering auto-start Windows Task 'DCSCommandCenter'..." -ForegroundColor Yellow
     $action = New-ScheduledTaskAction -Execute $nodePath -Argument "`"$RepoRoot\server\dist\index.js`"" -WorkingDirectory $RepoRoot
-    $trigger = New-ScheduledTaskTrigger -AtStartup
+    # Starts when this user logs on, in their desktop session. DCS_server.exe needs a desktop: started from a
+    # background (session 0) task it hangs at "Immediate load done" and never loads its mission or hooks.
+    # For a server that starts by itself after a reboot, have Windows log this user on automatically
+    # (Sysinternals Autologon, see docs/install.md).
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
-    # S4U = "Run whether user is logged on or not", as this user (so Saved Games paths stay the same), with no
-    # stored password. A plain -User registers "only when user is logged on", and an at-startup trigger fires
-    # before anyone logs on, so the task was silently skipped at every boot.
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
     Register-ScheduledTask -TaskName "DCSCommandCenter" -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
     Write-Host "  Registered Scheduled Task 'DCSCommandCenter'." -ForegroundColor Green
     Write-Host "  Start now with: Start-ScheduledTask -TaskName DCSCommandCenter" -ForegroundColor Cyan
+    $autoLogon = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" -ErrorAction SilentlyContinue).AutoAdminLogon
+    if ($autoLogon -ne "1") {
+        Write-Host "  It starts when $env:USERNAME logs on. To start after a reboot with nobody there, turn on automatic" -ForegroundColor Magenta
+        Write-Host "  logon with Sysinternals Autologon (https://learn.microsoft.com/sysinternals/downloads/autologon)." -ForegroundColor Magenta
+    }
 }
 
 Write-Host "`nDone! Edit .env and servers.json, then run: Start-ScheduledTask -TaskName DCSCommandCenter" -ForegroundColor Green

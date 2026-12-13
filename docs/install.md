@@ -71,11 +71,21 @@ Back in the PowerShell window, press **Ctrl+C** to stop the copy Setup was runni
 Start-ScheduledTask -TaskName DCSCommandCenter
 ```
 
-This registers a scheduled task, `DCSCommandCenter`, that starts the Command Center when Windows starts,
-whether or not anyone is logged in, and restarts it if it stops. It runs as your Windows user, without
-storing your password. Because it runs without a desktop, DCS servers it starts don't show a window: manage
-them from the admin console. It also opens TCP 8080 in Windows Firewall so other devices on your
-network can open the map.
+This registers a scheduled task, `DCSCommandCenter`, that starts the Command Center when you log on to
+Windows, on your desktop, and restarts it if it stops. It also opens TCP 8080 in Windows Firewall so other
+devices on your network can open the map.
+
+It starts at logon, not at boot, because DCS needs a desktop: a DCS server started by a background task
+hangs while loading. So that everything comes back by itself after a reboot, let Windows log you on
+automatically:
+
+1. Download [Autologon](https://learn.microsoft.com/sysinternals/downloads/autologon) from Microsoft
+   Sysinternals and run `Autologon64.exe`.
+2. Enter your Windows user name and password, and click **Enable**. The password is stored encrypted, not
+   as plain text.
+
+When you're done working over Remote Desktop, close the window (disconnect) instead of signing out.
+Signing out closes your desktop, and the Command Center and DCS with it.
 
 `-SkipHooks` matters. Without it, the script also copies the hook into every `Saved Games\DCS*` folder,
 including ones you chose not to connect in Setup.
