@@ -251,6 +251,10 @@ if not _G.__DCSMovingMap then
     -- retry then skipped setup and reported "OK" while all collector functions were missing.
 
     M.weapons = {}
+    -- Who fired each weapon, kept after it hits: DCS often leaves the shooter off a hit or kill
+    -- (a bomb lands after its aircraft is gone, a cluster bomblet has no launcher of its own)
+    M.shooters = {}
+    M.shooterCount = 0
     M.events = {}
     M.eventSeq = 0
     M.maxWeapons = 250
@@ -691,6 +695,40 @@ if not _G.__DCSMovingMap then
 
         if kind == "shot" and event.weapon then
             trackWeapon(event.weapon, actor, actorCoal)
+            if actor then
+                pcall(function()
+                    local wId = event.weapon.id_
+                    if wId == nil then return end
+                    if M.shooterCount >= 500 then
+                        -- Forget shots older than 5 minutes; a weapon still flying after that is rare
+                        local now = timer.getTime()
+                        local kept, n = {}, 0
+                        for k, v in pairs(M.shooters) do
+                            if now - v.t < 300 then kept[k] = v; n = n + 1 end
+                        end
+                        M.shooters, M.shooterCount = kept, n
+                    end
+                    if not M.shooters[wId] then M.shooterCount = M.shooterCount + 1 end
+                    M.shooters[wId] = { name = actor, type = actorType, coal = actorCoal, t = timer.getTime() }
+                end)
+            end
+        end
+
+        -- A hit or kill without a shooter: ask the weapon who launched it, else use who fired it
+        if not actor and event.weapon and (kind == "hit" or kind == "kill") then
+            pcall(function()
+                local launcher = event.weapon:getLauncher()
+                if launcher then
+                    local n, ty, c = safeUnitInfo(launcher)
+                    if n then actor, actorType, actorCoal = n, ty, c end
+                end
+            end)
+            if not actor then
+                pcall(function()
+                    local rec = M.shooters[event.weapon.id_]
+                    if rec then actor, actorType, actorCoal = rec.name, rec.type, rec.coal end
+                end)
+            end
         end
 
         -- Avoid spamming "dead" events for minor scenery; only keep named units or kills

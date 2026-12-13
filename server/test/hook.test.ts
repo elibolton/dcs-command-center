@@ -55,4 +55,11 @@ describe('DCS hook', () => {
   it('reports a protocol version the server knows', () => {
     expect(hook).toMatch(/local PROTOCOL_VERSION = 2\b/);
   });
+
+  it('names the shooter of a hit or kill that DCS sent without one', () => {
+    const code = codeOnly(collector);
+    expect(code).toMatch(/M\.shooters\[wId\]\s*=/);
+    expect(code).toMatch(/event\.weapon:getLauncher\(\)/);
+    expect(code).toMatch(/M\.shooters\[event\.weapon\.id_\]/);
+  });
 });
