@@ -420,6 +420,8 @@ export interface ManagedServerStatus {
   fogOfWar?: FogSetting;
   /** Discord channel this server's mission log is posted to */
   discordLogChannelId?: string;
+  /** This server's own two-way Discord chat channel */
+  discordChatChannelId?: string;
   adopted?: boolean;
   simulated: boolean;
   commandPort: number;

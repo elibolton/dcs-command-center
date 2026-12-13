@@ -200,8 +200,12 @@ The mod manager won't write into `Missions\Saves`, `Config`, `Logs`, `MissionScr
 
 When the bot is set up, it keeps a status message for each server in your status channel, posts alerts
 in the alerts channel, and mirrors in-game chat both ways in the chat channel. The status messages are
-edited in place, and kept across restarts. A message typed in the chat channel goes to every server
-that's up; chat from the game is tagged with its server's name.
+edited in place, and kept across restarts.
+
+Chat works like DCSServerBot's: give each server a chat channel of its own under **Discord chat** on
+its card in Admin → Servers. A message typed there goes to that server only, and that server's in-game
+chat is posted there. A server without one uses the shared chat channel from Setup, where messages go
+to every such server that's up and game chat is tagged with the server's name.
 
 Each server's mission log (shots, kills, takeoffs, landings, joins and the rest, as on the map) can go
 to a channel of its own: pick one under **Discord mission log** on the server's card in Admin →
@@ -229,7 +233,7 @@ Alerts include: server crashes and restarts, Foothold zone captures, downed pilo
 | `/ban <target> <reason> [duration_hours]` | Admin | Ban on every server, permanently or for a time |
 | `/unban <ucid>` | Admin | Lift a ban |
 | `/watch <add\|remove\|list>` | Admin | The watchlist: alerts when these players join |
-| `/say <message> [server_id]` | Admin | Show a message in game, on screen and in chat (every server that's up, unless you name one) |
+| `/say <message> [server_id]` | Admin | Show a message in game, on screen and in chat. Without `server_id`: in a server's own chat channel, that server; elsewhere, every server that's up |
 
 "Admin" means members with the Discord role set as `DISCORD_ADMIN_ROLE_ID`.
 

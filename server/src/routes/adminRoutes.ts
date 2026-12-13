@@ -218,6 +218,15 @@ export async function handleAdminRoutes(
         const label = { auto: 'Auto (Foothold only)', off: 'Off', hide_red: 'Hide red', hide_blue: 'Hide blue' }[value];
         return sendJson(res, 200, { ok, detail: `Fog of war set to ${label} (saved to servers.json)` });
       }
+      if (action === 'set_discord_chat') {
+        const value = body.value === null || body.value === undefined ? '' : String(body.value);
+        if (value && !/^\d{17,20}$/.test(value)) throw new HttpError(400, 'value must be a Discord channel ID, or empty for the shared chat channel');
+        const ok = serverManager.setDiscordChatChannel(serverId, value || null);
+        return sendJson(res, 200, {
+          ok,
+          detail: value ? 'Chat now has its own Discord channel (saved to servers.json)' : 'Chat back on the shared Discord chat channel',
+        });
+      }
       if (action === 'set_discord_log') {
         const value = body.value === null || body.value === undefined ? '' : String(body.value);
         if (value && !/^\d{17,20}$/.test(value)) throw new HttpError(400, 'value must be a Discord channel ID, or empty to stop');

@@ -574,6 +574,7 @@ export class DcsServerManager {
       autoRestart: r.config.autoRestart === true,
       fogOfWar: r.config.fogOfWar ?? 'auto',
       discordLogChannelId: r.config.discordLogChannelId,
+      discordChatChannelId: r.config.discordChatChannelId,
       cpuCores: r.config.cpuCores?.length ? r.config.cpuCores : undefined,
       cpuPriority: r.config.cpuPriority,
       cpuAffinity: r.affinity && r.pid ? { state: r.affinity.state, detail: r.affinity.detail } : undefined,
@@ -672,6 +673,16 @@ export class DcsServerManager {
     } finally {
       this.affinityRunning = false;
     }
+  }
+
+  /** This server's own Discord chat channel; null puts it back on the shared chat channel */
+  public setDiscordChatChannel(serverId: string, channelId: string | null): boolean {
+    const rt = this.servers.get(serverId);
+    if (!rt) return false;
+    if (channelId) rt.config.discordChatChannelId = channelId;
+    else delete rt.config.discordChatChannelId;
+    this.persistConfigs();
+    return true;
   }
 
   /** Where this server's mission log goes in Discord; null stops posting it */

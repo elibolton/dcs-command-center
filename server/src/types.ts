@@ -447,6 +447,8 @@ export interface ManagedServerStatus {
   fogOfWar: 'auto' | 'off' | 'hide_red' | 'hide_blue';
   /** Discord channel this server's mission log is posted to */
   discordLogChannelId?: string;
+  /** This server's own two-way Discord chat channel */
+  discordChatChannelId?: string;
   adopted?: boolean;
   simulated: boolean;
   commandPort: number;

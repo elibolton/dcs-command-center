@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { DcsDiscordBot, findStatusCards, type StatusChannelMessage } from '../src/discordBot.js';
+import {
+  chatChannelForServer,
+  chatTargetsForChannel,
+  DcsDiscordBot,
+  findStatusCards,
+  type StatusChannelMessage,
+} from '../src/discordBot.js';
 
 const BOT = 'bot-1';
 const card = (id: string, createdAt: number, serverId: string, authorId = BOT): StatusChannelMessage => ({
@@ -34,8 +40,33 @@ describe('findStatusCards', () => {
   });
 });
 
+describe('per-server chat channels', () => {
+  const servers = [
+    { serverId: 'a', online: true, chatChannelId: 'chat-a' },
+    { serverId: 'b', online: true, chatChannelId: 'chat-b' },
+    { serverId: 'c', online: true },
+    { serverId: 'd', online: false },
+  ];
+
+  it("sends a message in a server's own channel to that server only", () => {
+    expect(chatTargetsForChannel('chat-a', servers, 'shared')).toEqual(['a']);
+    expect(chatTargetsForChannel('chat-b', servers, 'shared')).toEqual(['b']);
+  });
+
+  it('sends the shared channel to servers that are up without a channel of their own', () => {
+    expect(chatTargetsForChannel('shared', servers, 'shared')).toEqual(['c']);
+    expect(chatTargetsForChannel('random', servers, 'shared')).toEqual([]);
+  });
+
+  it("posts game chat to the server's own channel untagged, else the shared one tagged", () => {
+    expect(chatChannelForServer('a', servers, 'shared')).toEqual({ channelId: 'chat-a', tagServer: false });
+    expect(chatChannelForServer('c', servers, 'shared')).toEqual({ channelId: 'shared', tagServer: true });
+    expect(chatChannelForServer('c', servers)).toBeNull();
+  });
+});
+
 describe('Discord chat relay', () => {
-  it('sends a #dcs-chat message to every server that is up, not just the first', async () => {
+  it('sends a shared-channel message to every server that is up, not just the first', async () => {
     const sent: Array<{ serverId: string; message: string }> = [];
     const logged: string[] = [];
     const worldState = {
@@ -57,7 +88,7 @@ describe('Discord chat relay', () => {
       worldState as never,
       db as never,
       bridge as never,
-      {} as never,
+      { getConfigs: () => [] } as never,
       {} as never,
       {} as never,
       {} as never

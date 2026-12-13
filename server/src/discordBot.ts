@@ -204,6 +204,39 @@ export function findStatusCards(
   return { cards, duplicates };
 }
 
+/** What chat routing needs to know about a server */
+export interface ChatRouteServer {
+  serverId: string;
+  online: boolean;
+  /** The server's own Discord chat channel, if it has one */
+  chatChannelId?: string;
+}
+
+/**
+ * Which servers a message typed in a Discord channel goes to. A server's own chat channel talks to that
+ * server alone (as in DCSServerBot). The shared chat channel talks to every server that's up and has no
+ * channel of its own.
+ */
+export function chatTargetsForChannel(channelId: string, servers: ChatRouteServer[], sharedChannelId?: string): string[] {
+  const own = servers.filter((s) => s.chatChannelId === channelId);
+  if (own.length) return own.map((s) => s.serverId);
+  if (sharedChannelId && channelId === sharedChannelId) {
+    return servers.filter((s) => s.online && !s.chatChannelId).map((s) => s.serverId);
+  }
+  return [];
+}
+
+/** Where a server's in-game chat goes in Discord: its own channel, or the shared one tagged with its name */
+export function chatChannelForServer(
+  serverId: string,
+  servers: ChatRouteServer[],
+  sharedChannelId?: string
+): { channelId: string; tagServer: boolean } | null {
+  const own = servers.find((s) => s.serverId === serverId)?.chatChannelId;
+  if (own) return { channelId: own, tagServer: false };
+  return sharedChannelId ? { channelId: sharedChannelId, tagServer: true } : null;
+}
+
 /** How often queued mission events are posted (Discord allows ~5 messages per 5 s per channel) */
 const MISSION_LOG_FLUSH_MS = 10_000;
 /** Events kept per server while waiting to post */
@@ -405,7 +438,7 @@ export class DcsDiscordBot {
         .setName('say')
         .setDescription('[Admin] Broadcast a message into DCS in-game chat')
         .addStringOption((o) => o.setName('message').setDescription('Message text').setRequired(true))
-        .addStringOption((o) => o.setName('server_id').setDescription('Target server ID (leave blank for every server that is up)')),
+        .addStringOption((o) => o.setName('server_id').setDescription("Target server ID (blank: this channel's server, or every server that's up)")),
     ];
 
     // Admin commands can only be used inside a guild (never in DMs); isAdmin() enforces the role at runtime.
@@ -843,9 +876,13 @@ export class DcsDiscordBot {
       const message = interaction.options.getString('message', true);
       // A named server, or else every server that's up
       const named = interaction.options.getString('server_id');
+      // Used in a server's own chat channel: that server. Elsewhere: every server that's up.
+      const ownChannel = chatTargetsForChannel(interaction.channelId, this.chatRouteServers());
       const serverIds = named
         ? [named]
-        : this.worldState.getAllSummaries().filter((s) => s.online).map((s) => s.serverId);
+        : ownChannel.length
+          ? ownChannel
+          : this.worldState.getAllSummaries().filter((s) => s.online).map((s) => s.serverId);
       if (serverIds.length === 0) {
         await interaction.reply({ content: 'No active servers.', ephemeral: true });
         return;
@@ -866,17 +903,28 @@ export class DcsDiscordBot {
     }
   }
 
+  /** Each server's chat-routing facts: online from telemetry, its own chat channel from servers.json */
+  private chatRouteServers(): ChatRouteServer[] {
+    const configs = this.serverManager.getConfigs();
+    const online = new Map(this.worldState.getAllSummaries().map((s) => [s.serverId, s.online]));
+    const ids = new Set([...configs.map((c) => c.serverId), ...online.keys()]);
+    return [...ids].map((serverId) => ({
+      serverId,
+      online: online.get(serverId) ?? false,
+      chatChannelId: configs.find((c) => c.serverId === serverId)?.discordChatChannelId,
+    }));
+  }
+
   private async handleDiscordChatMessage(msg: Message): Promise<void> {
-    if (msg.author.bot || !this.cfg.chatChannelId || msg.channelId !== this.cfg.chatChannelId) return;
-    if (!msg.content.trim()) return;
-    // One chat channel for all servers: everyone in game hears it, on every server that's up
-    const targets = this.worldState.getAllSummaries().filter((s) => s.online);
+    if (msg.author.bot || !msg.content.trim()) return;
+    const targets = chatTargetsForChannel(msg.channelId, this.chatRouteServers(), this.cfg.chatChannelId);
+    if (targets.length === 0) return;
     const author = msg.author.displayName || msg.author.username;
     const text = `[Discord] ${author}: ${msg.content.trim()}`;
-    for (const t of targets) {
-      this.commandBridge.sendCommand(t.serverId, { action: 'send_chat', message: text });
+    for (const serverId of targets) {
+      this.commandBridge.sendCommand(serverId, { action: 'send_chat', message: text });
       this.db.addChatMessage({
-        serverId: t.serverId,
+        serverId,
         source: 'discord',
         author,
         coalition: 'blue',
@@ -886,13 +934,19 @@ export class DcsDiscordBot {
   }
 
   public async forwardDcsChatToDiscord(chat: ChatMessage): Promise<void> {
-    if (!this.ready || !this.client || !this.cfg.chatChannelId) return;
-    if (chat.source !== 'dcs') return;
+    if (!this.ready || !this.client || chat.source !== 'dcs') return;
+    const dest = chatChannelForServer(chat.serverId, this.chatRouteServers(), this.cfg.chatChannelId);
+    if (!dest) return;
     try {
-      const ch = await this.client.channels.fetch(this.cfg.chatChannelId);
+      const ch = await this.client.channels.fetch(dest.channelId);
       if (ch?.isTextBased()) {
         const srv = this.worldState.getSummary(chat.serverId)?.serverName ?? chat.serverId;
-        await (ch as TextChannel).send(`**[${srv}]** \`${chat.author}\`: ${chat.message}`);
+        const prefix = dest.tagServer ? `**[${srv}]** ` : '';
+        // Never let in-game chat ping @everyone or roles
+        await (ch as TextChannel).send({
+          content: `${prefix}\`${chat.author}\`: ${chat.message}`,
+          allowedMentions: { parse: [] },
+        });
       }
     } catch {
       // ignore Discord channel send failures
