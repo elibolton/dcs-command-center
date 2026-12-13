@@ -5,15 +5,18 @@ Commands on this page run in PowerShell as Administrator, in the Command Center'
 
 ## Starting, stopping, restarting
 
-The Command Center runs as the scheduled task `DCSCommandCenter`:
+The Command Center runs as the scheduled task `DCSCommandCenter`. In PowerShell, in
+`C:\dcs-command-center`:
 
 ```powershell
-Start-ScheduledTask DCSCommandCenter
-Stop-ScheduledTask DCSCommandCenter
+.\deploy\restart-command-center.ps1             # restart it
+.\deploy\restart-command-center.ps1 -StopOnly   # stop it
+Start-ScheduledTask DCSCommandCenter             # start it
 ```
 
-To restart, stop then start. DCS servers keep running while it's stopped. When it starts again, it
-finds them and picks up where it left off.
+DCS servers keep running while it's stopped. When it starts again, it finds them and picks up where
+it left off. Don't stop it with `Stop-ScheduledTask` while a mission is running: that can also end
+the DCS servers the Command Center started. **Update now** uses the safe restart.
 
 To check it's up: `http://127.0.0.1:8080/api/health`.
 
@@ -61,7 +64,7 @@ Backups on the same disk won't survive that disk failing. Copy them somewhere el
 
 Restoring is always manual, so nothing can roll a campaign back by accident.
 
-1. Stop the Command Center: `Stop-ScheduledTask DCSCommandCenter`.
+1. Stop the Command Center: `.\deploy\restart-command-center.ps1 -StopOnly`.
 2. Unpack the backup into an empty folder:
 
    ```powershell
@@ -133,7 +136,7 @@ the port.
 **It doesn't start when Windows starts.** The Command Center starts when you log on, so Windows needs to log
 you on automatically (see [install step 3](install.md#3-run-it-as-a-service)). Check the task: in Task
 Scheduler, `DCSCommandCenter` should have the trigger "At log on" and say "Run only when user is logged on".
-If it says "At startup", run `Stop-ScheduledTask DCSCommandCenter`, then `.\deploy\install-windows.ps1 -SkipHooks`.
+If it says "At startup", run `.\deploy\restart-command-center.ps1 -StopOnly`, then `.\deploy\install-windows.ps1 -SkipHooks`.
 
 **A DCS server the Command Center started hangs while loading.** If `dcs.log` stops at
 `Immediate load done`, DCS was started without a desktop, which happens with a Command Center task set to

@@ -91,11 +91,12 @@ function Test-Healthy {
     return $false
 }
 
+# Stops only the Command Center's node.exe, never the whole task: Stop-ScheduledTask could also end the
+# DCS servers it started, and with them any mission in progress
 function Restart-App {
-    Log "Restarting the $TaskName task"
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 3
-    Start-ScheduledTask -TaskName $TaskName
+    Log "Restarting the Command Center (DCS servers keep running)"
+    $out = & (Join-Path $PSScriptRoot "restart-command-center.ps1") -TaskName $TaskName *>&1
+    foreach ($l in $out) { Add-Content -Path $LogPath -Value "    $l" }
 }
 
 function Build([bool]$installPackages) {

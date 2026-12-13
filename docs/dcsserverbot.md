@@ -97,8 +97,8 @@ If you decide to let the Command Center run your servers instead:
 1. Stop DCSServerBot's service, and turn off anything that starts it with Windows.
 2. In `.env`, remove `ALONGSIDE_DCSSERVERBOT=true`. Remove `CHAT_COMMAND_PREFIX` too if you want
    commands back on `-`. Or run Guided Setup again and choose "The Command Center does it".
-3. Restart the Command Center. In PowerShell as Administrator:
-   `Stop-ScheduledTask DCSCommandCenter; Start-ScheduledTask DCSCommandCenter`.
+3. Restart the Command Center. In PowerShell as Administrator, in `C:\dcs-command-center`:
+   `.\deploy\restart-command-center.ps1`.
 4. In the admin console's **Servers** tab, turn on what you want for each server: Auto-Start on Boot,
    Crash / Freeze Auto-Recovery, Auto-Restart Every…, and the daily DCS update hour.
 5. At each server's next restart, you can remove DCSServerBot's files from `Scripts\Hooks`. Its hook
