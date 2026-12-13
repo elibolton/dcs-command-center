@@ -119,6 +119,14 @@ export function App() {
   // 3D view, remembered per browser
   const [view3d, setView3d] = useState(() => localStorage.getItem("dcs_view3d") === "1");
   const [softwareGl, setSoftwareGl] = useState(false);
+  // Battery saver (map redraws twice a second, as positions arrive), remembered per browser: on by default
+  const [batterySaver, setBatterySaver] = useState(() => localStorage.getItem("dcs_battery_saver") !== "0");
+  const toggleBatterySaver = useCallback(() => {
+    setBatterySaver((v) => {
+      localStorage.setItem("dcs_battery_saver", v ? "0" : "1");
+      return !v;
+    });
+  }, []);
   const [windLevel, setWindLevelState] = useState(() => Math.min(3, Math.max(0, Number(localStorage.getItem("dcs_wind_level")) || 0)));
   const setWindLevel = useCallback((lv: number) => {
     localStorage.setItem("dcs_wind_level", String(lv));
@@ -389,6 +397,7 @@ export function App() {
               theatre={telemetry.summary?.theatre}
               basemap={basemap}
               view3d={view3d}
+              batterySaver={batterySaver}
               onSoftwareGl={setSoftwareGl}
               filters={filters}
               units={shown.units}
@@ -522,6 +531,8 @@ export function App() {
                 view3d={view3d}
                 softwareGl={softwareGl}
                 onToggle3d={toggleView3d}
+                batterySaver={batterySaver}
+                onToggleBatterySaver={toggleBatterySaver}
                 windLevel={windLevel}
                 onWindLevel={setWindLevel}
                 weatherGrid={telemetry.weatherGrid}

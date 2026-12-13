@@ -26,6 +26,7 @@ import { AltitudeItem, buildAltitudeFeatures, metersPerPixel, TERRAIN_EXAGGERATI
 import { Air3dLayer, FloatItem, FloatTrail } from '../lib/air3dLayer';
 import { NorthUpControl } from '../lib/northUpControl';
 import { MotionSmoother } from '../lib/motion';
+import { drawIntervalMs } from '../lib/frameRate';
 import { buildDrawingFeatures, buildWindFeatures, detectionsByTarget } from '../lib/missionOverlays';
 import { buildTargeting, segmentsToLines, TargetingInput } from '../lib/targeting';
 import { getTheaterPreset } from '../lib/theaters';
@@ -59,6 +60,8 @@ interface TacticalMapProps {
   basemap: BasemapMode;
   /** 3D view: terrain, tilted camera, altitude stalks and SAM domes */
   view3d: boolean;
+  /** Redraw moving units at most twice a second (iPads, phones, laptops on battery) */
+  batterySaver?: boolean;
   filters: LayerFilters;
   units: Map<string, UnitState>;
   weapons: WeaponState[];
@@ -117,6 +120,8 @@ export function TacticalMap(props: TacticalMapProps) {
       zoom: preset.zoom,
       maxPitch: 75,
       attributionControl: { compact: true },
+      // Labels fading in after every update kept the map repainting at the screen's full refresh rate
+      fadeDuration: 0,
     });
 
     // MapLibre's own keyboard controls (focus the map, then arrows / + / -): say so to screen readers
@@ -356,10 +361,17 @@ export function TacticalMap(props: TacticalMapProps) {
     });
   }, [props.flyToTarget]);
 
-  // Helper to push a GeoJSON FeatureCollection to a MapLibre source
+  // Helper to push a GeoJSON FeatureCollection to a MapLibre source. Each push makes MapLibre re-index the
+  // source and repaint, so an empty source that is still empty is left alone (most overlays, most frames).
+  const emptySourcesRef = useRef(new Set<string>());
   const setGeoSource = (map: maplibregl.Map, id: string, features: GeoJSON.Feature[]) => {
+    const empty = emptySourcesRef.current;
+    if (features.length === 0 && empty.has(id)) return;
     const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
-    if (src) src.setData({ type: 'FeatureCollection', features });
+    if (!src) return;
+    src.setData({ type: 'FeatureCollection', features });
+    if (features.length === 0) empty.add(id);
+    else empty.delete(id);
   };
 
   // Mission drawings, trigger zones and the wind layer (change rarely)
@@ -630,9 +642,10 @@ export function TacticalMap(props: TacticalMapProps) {
     let rafId: number | undefined;
     let cancelled = false;
 
-    const flushDynamic = (): boolean => {
+    /** Draws one frame; returns the screen speed (px/s) of the fastest mover, or null if nothing moves */
+    const flushDynamic = (): number | null => {
       const m = mapRef.current;
-      if (!m || !loadedRef.current) return false;
+      if (!m || !loadedRef.current) return null;
 
       const {
         filters,
@@ -672,7 +685,11 @@ export function TacticalMap(props: TacticalMapProps) {
       const rebuildStatic = !prevKey || staticKey.some((v, i) => v !== prevKey[i]);
       const staticFeatures: GeoJSON.Feature[] = [];
       let selectedCoords: [number, number] | null = null;
-      let hasMovingTargets = false;
+      // Fastest ground speed (m/s) of anything moving, null while nothing moves: sets the redraw rate
+      let maxSpeed: number | null = null;
+      const moved = (spd: number) => {
+        maxSpeed = Math.max(maxSpeed ?? 0, Number.isFinite(spd) ? spd : 0);
+      };
 
       for (const u of units.values()) {
         if (u.coalition === 'blue' && !filters.blue) continue;
@@ -686,7 +703,7 @@ export function TacticalMap(props: TacticalMapProps) {
 
         // Stale (fog of war) units sit at their last-known position: never dead-reckon them forward
         const isMoving = !u.fogStale && (u.cat === 'plane' || u.cat === 'heli' || u.spd > 2);
-        if (isMoving) hasMovingTargets = true;
+        if (isMoving) moved(u.spd);
 
         // Dead-reckoned (along the turn it is in) and blended smoothly into each new update
         const pose = u.fogStale
@@ -796,7 +813,7 @@ export function TacticalMap(props: TacticalMapProps) {
         for (const w of weapons) {
           if (w.coalition === 'blue' && !filters.blue) continue;
           if (w.coalition === 'red' && !filters.red) continue;
-          hasMovingTargets = true;
+          moved(w.spd);
           const dt = Math.max(0, (now - w.updatedAt) / 1000);
           // Newer hooks send climb rate: bombs fall and missiles loft between updates
           const wp = smoother.pose(w.id, w, now);
@@ -919,40 +936,55 @@ export function TacticalMap(props: TacticalMapProps) {
         m.jumpTo({ center: selectedCoords });
       }
 
-      return hasMovingTargets;
+      if (maxSpeed === null) return null;
+      // In 3D, perspective makes nearby aircraft move faster than the map scale says: keep it smooth
+      if (view3d) return Infinity;
+      return maxSpeed / metersPerPixel(m.getCenter().lat, m.getZoom());
     };
 
-    // Drawn on animation frames, at up to ~30 fps (4 fps when WebGL has no GPU)
+    // Drawn on animation frames, as often as the fastest mover crosses a pixel on screen: from once a
+    // second (zoomed out) to ~30 fps (20 on touch devices, 4 when WebGL has no GPU), and not at all when
+    // nothing moves
     let lastDraw = performance.now();
-    const scheduleNext = () => {
+    let waitTimer: number | undefined;
+    const touch = isCoarsePointer();
+    const scheduleNext = (pxPerSec: number | null) => {
       if (cancelled || document.hidden || !latestPropsRef.current.active) return;
-      const intervalMs = softwareGlRef.current ? 250 : 32;
+      const intervalMs = drawIntervalMs({
+        pxPerSec,
+        softwareGl: softwareGlRef.current,
+        touch,
+        batterySaver: latestPropsRef.current.batterySaver,
+      });
+      if (intervalMs === null) return;
       const frame = (t: number) => {
-        if (cancelled || document.hidden || !latestPropsRef.current.active) return;
-        if (t - lastDraw < intervalMs - 4) {
-          rafId = window.requestAnimationFrame(frame);
-          return;
-        }
-        lastDraw = t;
         rafId = undefined;
-        const keepTicking = flushDynamic();
-        if (keepTicking) scheduleNext();
+        if (cancelled || document.hidden || !latestPropsRef.current.active) return;
+        lastDraw = t;
+        scheduleNext(flushDynamic());
       };
-      rafId = window.requestAnimationFrame(frame);
+      // Sleep until the next draw is due, then draw on the screen's next frame. Asking for every frame
+      // and skipping most kept the page awake 60-120 times a second.
+      const waitMs = Math.max(0, lastDraw + intervalMs - performance.now() - 8);
+      waitTimer = window.setTimeout(() => {
+        waitTimer = undefined;
+        if (cancelled || document.hidden) return;
+        rafId = window.requestAnimationFrame(frame);
+      }, waitMs);
     };
 
-    const hasMoving = flushDynamic();
-    if (hasMoving) scheduleNext();
+    scheduleNext(flushDynamic());
 
     const onVisibilityChange = () => {
       if (document.hidden) {
+        window.clearTimeout(waitTimer);
+        waitTimer = undefined;
         if (rafId !== undefined) {
           window.cancelAnimationFrame(rafId);
           rafId = undefined;
         }
       } else if (!cancelled && latestPropsRef.current.active) {
-        const keepTicking = flushDynamic();
-        if (keepTicking) scheduleNext();
+        scheduleNext(flushDynamic());
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -960,7 +992,14 @@ export function TacticalMap(props: TacticalMapProps) {
     // 3D stalks are sized in screen pixels and sit on terrain that streams in: redo them when the view settles
     const mapForEvents = mapRef.current;
     const onViewSettled = () => {
-      if (!cancelled && latestPropsRef.current.view3d) flushDynamic();
+      if (cancelled) return;
+      if (latestPropsRef.current.view3d) flushDynamic();
+      // Zoomed in, things move faster on screen: re-pick the redraw rate now rather than at the next draw
+      if (waitTimer !== undefined) {
+        window.clearTimeout(waitTimer);
+        waitTimer = undefined;
+        scheduleNext(flushDynamic());
+      }
     };
     // Not 'idle': updating the stalks re-renders, which would fire 'idle' again in a loop
     let demTimer: number | undefined;
@@ -974,6 +1013,7 @@ export function TacticalMap(props: TacticalMapProps) {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(waitTimer);
       if (rafId !== undefined) window.cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearTimeout(demTimer);
@@ -991,6 +1031,7 @@ export function TacticalMap(props: TacticalMapProps) {
     props.detections,
     props.followUnit,
     props.view3d,
+    props.batterySaver,
   ]);
 
   return <div ref={containerRef} className="w-full h-full" />;

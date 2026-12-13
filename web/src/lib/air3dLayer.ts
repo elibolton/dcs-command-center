@@ -161,6 +161,8 @@ export class Air3dLayer implements maplibregl.CustomLayerInterface {
   private labelEls = new Map<string, HTMLDivElement>();
 
   public setData(items: FloatItem[], trails: FloatTrail[], labelHalo: string): void {
+    // Empty and still empty (the 2D view): nothing to redraw, so don't make the map repaint
+    if (items.length === 0 && trails.length === 0 && this.items.length === 0 && this.trails.length === 0) return;
     this.items = items;
     this.trails = trails;
     this.labelHalo = labelHalo;

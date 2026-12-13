@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { isCoarsePointer } from '../lib/device';
-import { Box, ChevronLeft, ChevronRight, Layers, List, Ruler } from 'lucide-react';
+import { BatteryLow, Box, ChevronLeft, ChevronRight, Layers, List, Ruler } from 'lucide-react';
 import { BasemapMode, LayerFilters, WeatherGrid } from '../types';
 
 export const WIND_LEVELS = ['SFC', '10k', '20k', '30k'];
@@ -29,6 +29,9 @@ interface LayerPanelProps {
   /** WebGL is software-rendered (no GPU): 3D will be slow */
   softwareGl: boolean;
   onToggle3d: () => void;
+  /** Map redraws twice a second instead of up to 30: aircraft hop, the battery lasts */
+  batterySaver: boolean;
+  onToggleBatterySaver: () => void;
   onChangeBasemap: (mode: BasemapMode) => void;
   onToggleFilter: (key: keyof LayerFilters) => void;
   onToggleRuler: () => void;
@@ -46,6 +49,8 @@ export function LayerPanel({
   isFoothold,
   rulerActive,
   view3d,
+  batterySaver,
+  onToggleBatterySaver,
   softwareGl,
   onToggle3d,
   onChangeBasemap,
@@ -179,6 +184,20 @@ export function LayerPanel({
       >
         <Box className="h-3.5 w-3.5" />
         {view3d ? (isCoarsePointer() ? '3D on · two fingers to tilt' : '3D on · right-drag to tilt') : softwareGl ? '3D view (slow on this PC)' : '3D view'}
+      </button>
+
+      <button
+        onClick={onToggleBatterySaver}
+        aria-pressed={batterySaver}
+        title="Redraw moving aircraft twice a second, as new positions arrive, instead of gliding them smoothly. Uses far less battery and CPU."
+        className={`mb-3 -mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors ${
+          batterySaver
+            ? 'bg-emerald-500/15 text-emerald-100 ring-1 ring-emerald-400/50'
+            : 'bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white'
+        }`}
+      >
+        <BatteryLow className="h-3.5 w-3.5" />
+        {batterySaver ? 'Battery saver on · 2 updates/s' : 'Battery saver'}
       </button>
 
       {section(

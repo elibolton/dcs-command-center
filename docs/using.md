@@ -17,6 +17,9 @@ servers; the search box finds a pilot, unit or Foothold zone.
 - **3D view** shows terrain, a tilted camera, aircraft at their real altitude and SAM coverage as domes.
   Two-finger drag tilts it on a touch screen. It's slow on computers without a graphics card, and the
   map says so.
+- **Battery saver** (on by default) moves units twice a second, as new positions arrive, so aircraft
+  hop rather than glide. It keeps iPads and laptops cool and their batteries lasting. Turn it off in
+  Layers for smooth motion; each device remembers its choice.
 - **BRAA ruler** (press **R**, or the ruler button): measures bearing, range and altitude between two
   points or units.
 - **Replay** (the clock button): scrub through the last hour on this server. Live updates continue in
