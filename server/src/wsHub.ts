@@ -15,6 +15,9 @@ interface ClientMeta {
   admin: boolean;
   /** Address used to rate-limit failed admin sign-ins */
   ip: string;
+  /** Snapshots this client may still ask for right now (see SNAPSHOT_BURST) */
+  snapshotTokens: number;
+  snapshotTokensAt: number;
 }
 
 export interface WsHubOptions {
@@ -33,6 +36,14 @@ const SLOW_CLIENT_BYTES = 1 * 1024 * 1024;
 /** Drop a client entirely above this: it is not keeping up and would otherwise grow without bound. */
 const DEAD_CLIENT_BYTES = 8 * 1024 * 1024;
 const HEARTBEAT_MS = 30_000;
+/**
+ * A request of a few bytes is answered with a whole snapshot, so each client gets a small burst of
+ * immediate ones, refilled at one a second. Past that it gets one snapshot on a later tick instead.
+ */
+const SNAPSHOT_BURST = 5;
+/** Connections from one address; a squadron behind one router fits, a flood doesn't. */
+export const MAX_CLIENTS_PER_IP = 60;
+const isLoopback = (ip: string) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 
 /** The public map feed never carries UCIDs (they identify players across every DCS server). */
 function publicPlayers(players: PlayerInfo[] | undefined): PlayerInfo[] | undefined {
@@ -79,7 +90,26 @@ export class WsBroadcastHub {
   private setup(): void {
     this.wss.on('connection', (ws, req) => {
       const ip = this.options.clientIp?.(req) ?? req.socket.remoteAddress ?? 'unknown';
-      const client: ClientMeta = { ws, subscribedServerId: null, needsSnapshot: false, alive: true, admin: false, ip };
+      // Loopback isn't counted: a proxy that doesn't pass addresses on makes every visitor look like this machine
+      if (!isLoopback(ip)) {
+        let same = 0;
+        for (const c of this.clients) if (c.ip === ip) same++;
+        if (same >= MAX_CLIENTS_PER_IP) {
+          ws.on('error', () => undefined);
+          ws.close(1013, 'Too many connections');
+          return;
+        }
+      }
+      const client: ClientMeta = {
+        ws,
+        subscribedServerId: null,
+        needsSnapshot: false,
+        alive: true,
+        admin: false,
+        ip,
+        snapshotTokens: SNAPSHOT_BURST,
+        snapshotTokensAt: Date.now(),
+      };
       ws.on('pong', () => {
         client.alive = true;
       });
@@ -112,7 +142,7 @@ export class WsBroadcastHub {
         try {
           const msg = JSON.parse(raw.toString('utf8')) as WsClientMessage;
           if (msg.type === 'subscribe' && typeof msg.serverId === 'string' && msg.serverId.length <= 64) {
-            this.subscribeClient(client, msg.serverId);
+            this.requestSnapshot(client, msg.serverId);
           } else if (msg.type === 'ping') {
             this.send(ws, { type: 'pong', ts: Date.now() });
           } else if (msg.type === 'auth') {
@@ -123,7 +153,7 @@ export class WsBroadcastHub {
             client.admin = admin;
             this.send(ws, { type: 'auth', admin });
             // Swap the client between the public and full feeds
-            if (changed && client.subscribedServerId) this.subscribeClient(client, client.subscribedServerId);
+            if (changed && client.subscribedServerId) this.requestSnapshot(client, client.subscribedServerId);
           }
         } catch {
           // Ignore malformed client frames
@@ -238,6 +268,21 @@ export class WsBroadcastHub {
     }, 2000);
   }
 
+  /** A snapshot the client asked for: now if it has asked rarely, else once on a later tick. */
+  private requestSnapshot(client: ClientMeta, serverId: string): void {
+    const now = Date.now();
+    client.snapshotTokens = Math.min(SNAPSHOT_BURST, client.snapshotTokens + (now - client.snapshotTokensAt) / 1000);
+    client.snapshotTokensAt = now;
+    if (client.snapshotTokens < 1 || client.ws.bufferedAmount > SLOW_CLIENT_BYTES) {
+      client.subscribedServerId = serverId;
+      client.needsSnapshot = true;
+      return;
+    }
+    client.snapshotTokens -= 1;
+    client.needsSnapshot = false;
+    this.subscribeClient(client, serverId);
+  }
+
   private subscribeClient(client: ClientMeta, serverId: string): void {
     client.subscribedServerId = serverId;
     // Many viewers reconnecting at once (a server or network restart) share one built snapshot until
@@ -294,6 +339,23 @@ export class WsBroadcastHub {
       const mode = this.fogModeFor(s);
       return client.admin ? { ...s, fogOfWar: mode } : this.fog.publicSummary(s, mode);
     });
+  }
+
+  /** Server list as the public map shows it, for other public places (the HTTP API). */
+  public publicSummaries(): ServerSummary[] {
+    return this.state.getAllSummaries().map((s) => this.fog.publicSummary(s, this.fogModeFor(s)));
+  }
+
+  /** A server as the public map shows it, for other public places (Discord). */
+  public publicSnapshot(serverId: string): ServerSnapshot | undefined {
+    const snap = this.state.getSnapshot(serverId);
+    if (!snap) return undefined;
+    const mode = this.fogModeFor(snap.summary);
+    if (mode === 'off') return { ...snap, summary: { ...snap.summary, fogOfWar: mode } };
+    const inputs = this.state.getFogInputs(serverId);
+    if (!inputs) return undefined;
+    const data = this.fog.filterSnapshot(snap, mode, inputs);
+    return { ...data, summary: { ...data.summary, weaponCount: data.weapons.length } };
   }
 
   private dropIfDead(c: ClientMeta): boolean {

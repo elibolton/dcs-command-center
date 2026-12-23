@@ -74,6 +74,9 @@ interface ManagedRuntime {
   /** CPU-progress tracking used to tell a frozen DCS apart from a broken telemetry hook. */
   cpu?: { prevMs: number; prevAt: number; stalledSince: number | null; sampled: boolean };
   freezeAlerted: boolean;
+  /** Automatic restarts in a row that didn't keep the server up (see RECOVERY_DELAYS_MS) */
+  recoveryAttempts: number;
+  recoveryTimer?: NodeJS.Timeout;
   /** CPU affinity: what was last applied (pid:mask:priority), and how it went */
   affinityKey?: string;
   affinity?: { state: 'applied' | 'pending' | 'failed'; detail?: string; at: number; key?: string };
@@ -96,6 +99,12 @@ const CPU_STALL_RATIO = 0.005;
 /** Minimum spacing between PowerShell process scans from the watchdog. */
 const SCAN_INTERVAL_MS = 30_000;
 const UPDATE_RELAUNCH_STAGGER_MS = 15_000;
+
+/** Wait before each automatic restart in a row. After the last one, recovery stops until someone starts the server. */
+export const RECOVERY_DELAYS_MS = [5_000, 15_000, 60_000, 5 * 60_000, 10 * 60_000];
+/** A server that stayed up this long before crashing starts again from the first delay. */
+const RECOVERY_STABLE_MS = 10 * 60_000;
+const UPDATING_DETAIL = 'DCS is being updated. Servers that were running start again when it finishes.';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -314,6 +323,13 @@ export class DcsServerManager {
       // With DCSServerBot in charge, nothing here may start or restart DCS on its own
       const cfg = this.externalControl ? { ...loaded, autoStart: false, autoRestart: false } : loaded;
       const prev = existing.get(cfg.serverId);
+      if (prev && !cfg.simulated && !prev.config.simulated) {
+        // Keep the same runtime object: the running process's exit handler, timers and the start/stop
+        // lock all hold on to it, and a copy would miss their changes (a stop then looked like a crash)
+        prev.config = cfg;
+        this.servers.set(cfg.serverId, prev);
+        continue;
+      }
       this.servers.set(cfg.serverId, {
         config: cfg,
         state: cfg.simulated ? 'running' : (prev?.state ?? 'stopped'),
@@ -327,7 +343,14 @@ export class DcsServerManager {
         busy: prev?.busy ?? false,
         cpu: prev?.cpu,
         freezeAlerted: prev?.freezeAlerted ?? false,
+        recoveryAttempts: 0,
       });
+    }
+    // A server that was removed is no longer ours to restart
+    for (const [id, rt] of existing) {
+      if (this.servers.get(id) === rt) continue;
+      clearTimeout(rt.recoveryTimer);
+      rt.desiredRunning = false;
     }
   }
 
@@ -452,14 +475,31 @@ export class DcsServerManager {
     this.watchdogTimer = setInterval(() => void this.checkHealth(), 15_000);
   }
 
+  /** Restarts a crashed server after a delay that grows with each crash in a row, then gives up. */
   private scheduleAutoRecovery(rt: ManagedRuntime): void {
     if (rt.config.autoRestart !== true) return;
-    setTimeout(() => {
-      // Skip if an admin stopped/started it in the meantime
-      if (rt.desiredRunning && rt.state === 'crashed' && !this.dcsUpdating) {
+    clearTimeout(rt.recoveryTimer);
+    if (rt.startedAt && Date.now() - rt.startedAt >= RECOVERY_STABLE_MS) rt.recoveryAttempts = 0;
+    if (rt.recoveryAttempts >= RECOVERY_DELAYS_MS.length) {
+      rt.lastError = `Crashed again after ${rt.recoveryAttempts} automatic restarts in a row, so auto-recovery stopped. Check dcs.log, then start the server by hand.`;
+      this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
+      return;
+    }
+    const delay = RECOVERY_DELAYS_MS[rt.recoveryAttempts++];
+    rt.recoveryTimer = setTimeout(() => {
+      rt.recoveryTimer = undefined;
+      // Skip if an admin stopped/started it, or turned recovery off, in the meantime
+      if (rt.config.autoRestart === true && rt.desiredRunning && rt.state === 'crashed' && !this.dcsUpdating) {
         void this.restartServer(rt.config.serverId, true);
       }
-    }, 5000);
+    }, delay);
+  }
+
+  /** Someone started, stopped or restarted the server on purpose: forget earlier crashes. */
+  private resetRecovery(rt: ManagedRuntime): void {
+    clearTimeout(rt.recoveryTimer);
+    rt.recoveryTimer = undefined;
+    rt.recoveryAttempts = 0;
   }
 
   /** Exposed for tests; normally driven by the watchdog interval. */
@@ -616,6 +656,27 @@ export class DcsServerManager {
     return true;
   }
 
+  /** Saves a server's restart schedule. The DCS update hour is one setting shared by every server. */
+  public setSchedule(
+    serverId: string,
+    schedule: { restartIntervalHours: number; waitUntilEmpty: boolean; autoUpdateHourUtc: number | null }
+  ): void {
+    // With DCSServerBot in charge, schedules are ignored: leave the saved ones alone
+    if (this.externalControl) return;
+    const rt = this.servers.get(serverId);
+    if (rt) {
+      rt.config.restartIntervalHours = schedule.restartIntervalHours;
+      rt.config.waitUntilEmpty = schedule.waitUntilEmpty;
+    }
+    for (const s of this.servers.values()) s.config.autoUpdateHourUtc = schedule.autoUpdateHourUtc;
+    this.persistConfigs();
+  }
+
+  /** Whether any server is in the middle of a start, stop or restart. */
+  public hasBusyServer(): boolean {
+    return Array.from(this.servers.values()).some((rt) => rt.busy);
+  }
+
   /** Saves a server's CPU cores and priority, and applies them to its running process. */
   public setCpuSettings(serverId: string, cores: number[], priority: CpuPriority): boolean {
     const rt = this.servers.get(serverId);
@@ -721,21 +782,30 @@ export class DcsServerManager {
     if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
-    return this.withLock(rt, () => this.startInternal(rt));
+    if (this.dcsUpdating) return { ok: false, detail: UPDATING_DETAIL };
+    return this.withLock(rt, () => {
+      this.resetRecovery(rt);
+      return this.startInternal(rt);
+    });
   }
 
   public async stopServer(serverId: string): Promise<ActionResult> {
     if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
-    return this.withLock(rt, () => this.stopInternal(rt));
+    return this.withLock(rt, () => {
+      this.resetRecovery(rt);
+      return this.stopInternal(rt);
+    });
   }
 
   public async restartServer(serverId: string, isAutoRecovery = false): Promise<ActionResult> {
     if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
+    if (this.dcsUpdating) return { ok: false, detail: UPDATING_DETAIL };
     return this.withLock(rt, async () => {
+      if (!isAutoRecovery) this.resetRecovery(rt);
       const stopped = await this.stopInternal(rt);
       if (!stopped.ok) return stopped;
       rt.restarts += 1;
@@ -950,10 +1020,15 @@ export class DcsServerManager {
     if (this.dcsUpdating) {
       return { ok: false, detail: 'DCS update is already in progress.' };
     }
+    // A server part-way through starting would launch DCS while its files are being replaced
+    if (this.hasBusyServer()) {
+      return { ok: false, detail: 'A server is starting or stopping. Try the DCS update again when it has finished.' };
+    }
     this.dcsUpdating = true;
 
     const previouslyRunning = Array.from(this.servers.values())
-      .filter((r) => r.state === 'running')
+      // One waiting for its automatic restart comes back after the update too
+      .filter((r) => r.state === 'running' || (r.state === 'crashed' && r.recoveryTimer !== undefined))
       .map((r) => r.config.serverId);
 
     const allSimulated = Array.from(this.servers.values()).every((r) => r.config.simulated);
@@ -1033,6 +1108,7 @@ export class DcsServerManager {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
     if (this.cpuSampleTimer) clearInterval(this.cpuSampleTimer);
     for (const t of this.autoStartTimers) clearTimeout(t);
+    for (const rt of this.servers.values()) clearTimeout(rt.recoveryTimer);
     this.autoStartTimers = [];
   }
 }

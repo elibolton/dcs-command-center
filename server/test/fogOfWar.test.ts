@@ -285,8 +285,55 @@ describe('WebSocket hub with fog of war', () => {
       expect(await firstSnapshot()).toEqual(['seen-tank', 'viper']);
       expect(await firstSnapshot('wrong')).toEqual(['seen-tank', 'viper']);
       expect(await firstSnapshot('admin-token')).toEqual(['hidden-sam', 'seen-tank', 'viper']);
+
+      // The same view for the HTTP API and Discord: true count is 3
+      expect(hub.publicSummaries()[0]).toMatchObject({ unitCount: 2, groundCount: 1, fogOfWar: 'hide_red' });
+      expect(hub.publicSnapshot('fh')!.units.map((x) => x.id).sort()).toEqual(['seen-tank', 'viper']);
+      expect(hub.publicSnapshot('fh')!.summary.unitCount).toBe(2);
+
+      // A flood of tiny subscribe messages gets a handful of snapshots, not one each
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      let snapshots = 0;
+      ws.on('message', (raw) => {
+        if (JSON.parse(String(raw)).type === 'snapshot') snapshots++;
+      });
+      await new Promise((r) => ws.on('open', r));
+      for (let i = 0; i < 300; i++) ws.send(JSON.stringify({ type: 'subscribe', serverId: 'fh' }));
+      await new Promise((r) => setTimeout(r, 800));
+      ws.close();
+      expect(snapshots).toBeGreaterThan(1);
+      expect(snapshots).toBeLessThanOrEqual(10);
     } finally {
       hub.close();
+      server.close();
+    }
+  });
+});
+
+describe('connection limit', () => {
+  it('refuses connections past the limit from one address, but never counts this machine', async () => {
+    const http = await import('node:http');
+    const { WebSocket } = await import('ws');
+    const { WorldStateManager } = await import('../src/worldState.js');
+    const { WsBroadcastHub, MAX_CLIENTS_PER_IP } = await import('../src/wsHub.js');
+    const server = http.createServer();
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    const hub = new WsBroadcastHub(server, new WorldStateManager(), { clientIp: (req) => String(req.headers['x-test-ip']) });
+    const connect = (ip: string) =>
+      new Promise<number>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { 'x-test-ip': ip } });
+        ws.on('message', () => resolve(0)); // the server list: let in
+        ws.on('close', (code) => resolve(code));
+      });
+    try {
+      const many = (ip: string) => Promise.all(Array.from({ length: MAX_CLIENTS_PER_IP + 1 }, () => connect(ip)));
+      expect((await many('203.0.113.5')).filter((c) => c === 1013)).toHaveLength(1);
+      expect(await connect('203.0.113.6')).toBe(0);
+      expect((await many('127.0.0.1')).every((c) => c === 0)).toBe(true);
+    } finally {
+      hub.close();
+      server.closeAllConnections();
       server.close();
     }
   });

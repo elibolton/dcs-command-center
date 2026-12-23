@@ -3,7 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { serveStatic, takePublicBudget } from '../src/httpSupport.js';
+import { clientIp, serveStatic, takePublicBudget } from '../src/httpSupport.js';
 
 describe('serveStatic', () => {
   const dist = fs.mkdtempSync(path.join(os.tmpdir(), 'dcs-dist-'));
@@ -61,5 +61,22 @@ describe('takePublicBudget', () => {
     let ok = 0;
     for (let i = 0; i < 100; i++) if (takePublicBudget(ip, 1, 60)) ok++;
     expect(ok).toBe(60);
+  });
+});
+
+describe('clientIp', () => {
+  const ip = (peer: string, headers: Record<string, string>) =>
+    clientIp({ socket: { remoteAddress: peer }, headers } as unknown as http.IncomingMessage);
+
+  it("ignores a Cloudflare header a visitor sent through Caddy, so the sign-in limit can't be dodged", () => {
+    expect(ip('127.0.0.1', { 'cf-connecting-ip': '198.51.100.1', 'x-forwarded-for': '203.0.113.9' })).toBe('203.0.113.9');
+  });
+
+  it("uses the last X-Forwarded-For entry, which our own proxy added", () => {
+    expect(ip('::1', { 'x-forwarded-for': '1.1.1.1, 203.0.113.9' })).toBe('203.0.113.9');
+  });
+
+  it('trusts no forwarded header from another machine', () => {
+    expect(ip('192.0.2.7', { 'x-forwarded-for': '1.1.1.1', 'cf-connecting-ip': '2.2.2.2' })).toBe('192.0.2.7');
   });
 });

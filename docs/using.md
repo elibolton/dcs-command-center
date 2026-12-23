@@ -220,7 +220,7 @@ Alerts include: server crashes and restarts, Foothold zone captures, downed pilo
 | :--- | :--- | :--- |
 | `/status [server]` | Everyone | Server and Foothold status, with a map link |
 | `/map [zone]` | Everyone | Link to the map, optionally zoomed to a zone |
-| `/brief <zone>` | Everyone | A Foothold zone's coordinates and defenders |
+| `/brief <zone>` | Everyone | A Foothold zone's coordinates and defenders (hidden where fog of war hides them on the map) |
 | `/pilots` | Everyone | Who's flying, in what, their rank and unbanked credits |
 | `/leaderboard [metric]` | Everyone | Top 10 by kills, flight hours, air, SAM or ground kills, or landings |
 | `/stats <pilot>` | Everyone | A pilot's career stats |

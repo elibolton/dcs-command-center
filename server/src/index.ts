@@ -254,7 +254,9 @@ discordBot = new DcsDiscordBot(
   serverManager,
   moderation,
   missionManager,
-  backupManager
+  backupManager,
+  // wsHub is created further down; the bot only connects after that
+  (serverId) => wsHub.publicSnapshot(serverId)
 );
 
 // Reserved slots: rules from the admin console, roles from Discord, enforced by each hook

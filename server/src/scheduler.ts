@@ -32,13 +32,13 @@ export class ServerScheduler {
   public initFromConfigs(configs: ManagedServerConfig[]): void {
     const now = Date.now();
     const external = this.serverManager.externalControl;
+    // One hour for every server; none set means off (also when Setup is run again to turn it off)
+    this.autoUpdateHourUtc =
+      (external ? undefined : configs.find((c) => typeof c.autoUpdateHourUtc === 'number')?.autoUpdateHourUtc) ?? null;
     for (const c of configs) {
       // DCSServerBot does restarts and updates when it runs alongside
       const hours = external ? 0 : Number(c.restartIntervalHours ?? 0);
       const waitUntilEmpty = c.waitUntilEmpty !== false;
-      if (!external && typeof c.autoUpdateHourUtc === 'number') {
-        this.autoUpdateHourUtc = c.autoUpdateHourUtc;
-      }
       this.schedules.set(c.serverId, {
         config: {
           restartIntervalHours: hours,
@@ -99,6 +99,12 @@ export class ServerScheduler {
         s.config.autoUpdateHourUtc = this.autoUpdateHourUtc;
       }
     }
+    // Keep it across Command Center restarts
+    this.serverManager.setSchedule(serverId, {
+      restartIntervalHours: rt.config.restartIntervalHours,
+      waitUntilEmpty: rt.config.waitUntilEmpty,
+      autoUpdateHourUtc: this.autoUpdateHourUtc,
+    });
 
     return this.getStatus(serverId);
   }
@@ -246,7 +252,8 @@ export class ServerScheduler {
           .getAllSummaries()
           .filter((s) => s.online)
           .reduce((sum, s) => sum + s.playerCount, 0);
-        if (totalPlayers === 0) {
+        // Mid start or stop, the updater would refuse: try again on a later tick
+        if (totalPlayers === 0 && !this.serverManager.hasBusyServer()) {
           this.lastAutoUpdateDay = dayKey;
           this.onNotify?.('🔄 Scheduled DCS Auto-Update', 'All servers empty — running DCS_updater.exe check.');
           void this.serverManager.runDcsUpdater();

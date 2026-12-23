@@ -136,7 +136,8 @@ export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: strin
   return embed;
 }
 
-export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string): EmbedBuilder {
+/** `defendersHidden`: fog of war hides this zone's side, so say so instead of showing zero defenders */
+export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string, defendersHidden = false): EmbedBuilder {
   const elevFt = Math.round(zone.altM * 3.28084);
   const color = zone.side === 'blue' ? 0x38bdf8 : zone.side === 'red' ? 0xf87171 : 0xfbbf24;
   return new EmbedBuilder()
@@ -157,8 +158,10 @@ export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string): Emb
         inline: false,
       },
       {
-        name: `Garrison Defenders (${zone.defenders.total})`,
-        value: `SAM: **${zone.defenders.sam}** · Armor: **${zone.defenders.armor}** · Inf: **${zone.defenders.infantry}** · Heli: **${zone.defenders.air}**`,
+        name: defendersHidden ? 'Garrison Defenders' : `Garrison Defenders (${zone.defenders.total})`,
+        value: defendersHidden
+          ? 'Hidden by fog of war'
+          : `SAM: **${zone.defenders.sam}** · Armor: **${zone.defenders.armor}** · Inf: **${zone.defenders.infantry}** · Heli: **${zone.defenders.air}**`,
         inline: false,
       }
     )
@@ -263,7 +266,12 @@ export class DcsDiscordBot {
     private readonly serverManager: DcsServerManager,
     private readonly moderation: ModerationEngine,
     private readonly missionManager: MissionManager,
-    private readonly backupManager: BackupManager
+    private readonly backupManager: BackupManager,
+    /**
+     * A server as the public map shows it (fog of war applied). Everything the bot posts about units and
+     * zones comes from here: anyone in the Discord server can read it.
+     */
+    private readonly publicSnapshot: (serverId: string) => ServerSnapshot | undefined
   ) {}
 
   public getStatus() {
@@ -545,7 +553,7 @@ export class DcsDiscordBot {
   private resolveSnapshot(serverIdOpt?: string | null): ServerSnapshot | undefined {
     const all = this.worldState.getAllSummaries();
     const targetId = serverIdOpt || all.find((s) => s.online)?.serverId || all[0]?.serverId;
-    return targetId ? this.worldState.getSnapshot(targetId) : undefined;
+    return targetId ? this.publicSnapshot(targetId) : undefined;
   }
 
   private async handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -584,10 +592,12 @@ export class DcsDiscordBot {
     if (name === 'brief') {
       const q = interaction.options.getString('zone', true).toLowerCase();
       for (const s of this.worldState.getAllSummaries()) {
-        const snap = this.worldState.getSnapshot(s.serverId);
+        const snap = this.publicSnapshot(s.serverId);
         const zone = snap?.foothold?.zones.find((z) => z.name.toLowerCase().includes(q));
         if (zone && snap) {
-          const embed = buildZoneBriefEmbed(zone, snap.summary.serverName);
+          const fog = snap.summary.fogOfWar;
+          const hidden = (fog === 'hide_red' && zone.side === 'red') || (fog === 'hide_blue' && zone.side === 'blue');
+          const embed = buildZoneBriefEmbed(zone, snap.summary.serverName, hidden);
           const url = `${this.cfg.publicMapUrl}/?server=${encodeURIComponent(s.serverId)}&zone=${encodeURIComponent(zone.name)}`;
           const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
             new ButtonBuilder().setLabel(`View ${zone.name} on Map`).setStyle(ButtonStyle.Link).setURL(url)
@@ -991,7 +1001,7 @@ export class DcsDiscordBot {
       }
 
       for (const summary of this.worldState.getAllSummaries()) {
-        const snap = this.worldState.getSnapshot(summary.serverId);
+        const snap = this.publicSnapshot(summary.serverId);
         if (!snap) continue;
         const embed = buildServerStatusEmbed(snap, this.cfg.publicMapUrl);
         const row = new ActionRowBuilder<ButtonBuilder>().addComponents(

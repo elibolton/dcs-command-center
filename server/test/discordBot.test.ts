@@ -91,7 +91,8 @@ describe('Discord chat relay', () => {
       { getConfigs: () => [] } as never,
       {} as never,
       {} as never,
-      {} as never
+      {} as never,
+      () => undefined
     );
     await (bot as unknown as { handleDiscordChatMessage(m: unknown): Promise<void> }).handleDiscordChatMessage({
       author: { bot: false, displayName: 'Viper', username: 'viper' },
@@ -103,5 +104,39 @@ describe('Discord chat relay', () => {
       { serverId: 'dcs-b', message: '[Discord] Viper: on my way' },
     ]);
     expect(logged).toEqual(['dcs-a', 'dcs-b']);
+  });
+});
+
+describe('Discord and fog of war', () => {
+  const zone = (name: string, side: string) => ({
+    name, side, level: 1, maxLevel: 3, altM: 100, lat: 42, lon: 42, criticalAlive: 0, criticalTotal: 0, flavorText: '',
+    defenders: { total: 9, sam: 4, armor: 3, infantry: 2, air: 0, unitIds: [] },
+  });
+  const brief = async (name: string) => {
+    // What the map shows, not the true state: worldState has no getSnapshot here, so using it would throw
+    const shown = {
+      summary: { serverId: 'fh', serverName: 'Foothold', fogOfWar: 'hide_red' },
+      foothold: { zones: [zone('Tarinkot', 'red'), zone('Kandahar', 'blue')] },
+    };
+    const bot = new DcsDiscordBot(
+      { token: 't', clientId: 'c', publicMapUrl: 'http://x' } as never,
+      { getAllSummaries: () => [{ serverId: 'fh', online: true }] } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+      () => shown as never
+    );
+    let text = '';
+    await (bot as unknown as { handleCommand(i: unknown): Promise<void> }).handleCommand({
+      commandName: 'brief',
+      options: { getString: () => name },
+      reply: async (r: { embeds: Array<{ toJSON(): unknown }> }) => void (text = JSON.stringify(r.embeds[0].toJSON())),
+    });
+    return text;
+  };
+
+  it("doesn't give the hidden side's defenders in /brief", async () => {
+    const red = await brief('tarinkot');
+    expect(red).toContain('Hidden by fog of war');
+    expect(red).not.toContain('SAM');
+    expect(await brief('kandahar')).toContain('SAM: **4**');
   });
 });

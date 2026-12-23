@@ -152,6 +152,7 @@ describe('scheduler safety', () => {
     const bridge = { sendCommand: () => undefined } as never;
     const mgr = {
       isDesiredRunning: () => desiredRunning,
+      hasBusyServer: () => false,
       restartServer: async (id: string) => {
         restarts.push(id);
         return { ok: true, detail: '' };

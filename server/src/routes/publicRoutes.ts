@@ -111,7 +111,8 @@ export async function handlePublicRoutes(
   }
 
   if (p === '/api/servers' && method === 'GET') {
-    return sendJson(res, 200, { servers: state.getAllSummaries() });
+    // Fog of war applies here as on the map: only admins get the true unit counts
+    return sendJson(res, 200, { servers: isAdminAuthorized(req) ? state.getAllSummaries() : wsHub.publicSummaries() });
   }
 
   if (p === '/api/stats/leaderboard' && method === 'GET') {

@@ -302,8 +302,10 @@ export class FogOfWar {
 
   /** Public summary: carries the fog mode and, with fog on, counts of what the public can see. */
   public publicSummary(summary: ServerSummary, mode: FogMode): ServerSummary {
-    const counts = mode === 'off' ? undefined : this.counts(summary.serverId);
-    return { ...summary, fogOfWar: mode, ...(counts ?? {}) };
+    if (mode === 'off') return { ...summary, fogOfWar: mode };
+    // Before the fog has been worked out for a server, show nothing rather than the true counts
+    const counts = this.counts(summary.serverId) ?? { unitCount: 0, airCount: 0, groundCount: 0 };
+    return { ...summary, fogOfWar: mode, ...counts };
   }
 
   public filterSnapshot(snap: ServerSnapshot, mode: FogMode, inputs: FogInputs, now = Date.now()): ServerSnapshot {

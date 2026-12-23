@@ -187,11 +187,13 @@ with the path to `DCS_server.exe` and its Saved Games folder name.
   hasn't. The console says which happened.
 - **Crash and freeze recovery** (optional, per server). After a crash, the server is started again. It
   counts as frozen only when telemetry has stopped **and** DCS's CPU use has stayed flat for 60 seconds.
-  Otherwise it just posts an alert.
+  Otherwise it just posts an alert. If a server keeps crashing, each restart waits longer (5 seconds, then
+  up to 10 minutes). After five in a row it stops trying and says so, until someone starts the server. Ten
+  minutes of running clears the count.
 - **Scheduled restarts** (optional) warn players in game 5 minutes and 1 minute ahead. They can wait
   until the server is empty, confirmed by live data. Servers an admin stopped on purpose are skipped.
 - **DCS updates** run `DCS_updater.exe --quiet update`, then start the servers again one at a time,
-  15 seconds apart.
+  15 seconds apart. No server can be started while the update runs.
 
 With `ALONGSIDE_DCSSERVERBOT=true`, none of this runs: see
 [Running alongside DCSServerBot](dcsserverbot.md).

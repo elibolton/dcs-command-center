@@ -53,19 +53,23 @@ export function recordLoginFailure(ip: string): void {
  * The real client address for rate limiting. Behind Caddy or a Cloudflare Tunnel every request comes
  * from 127.0.0.1, which would make all visitors share one bucket (one attacker could lock the admin
  * out). Forwarded headers are only trusted when the direct peer is this machine.
+ *
+ * X-Forwarded-For comes first because both proxies always set its last entry themselves. Caddy passes a
+ * visitor's own CF-Connecting-IP through unchanged, so trusting that one let anyone pose as a new address
+ * for every request and get around the sign-in limit.
  */
 export function clientIp(req: http.IncomingMessage): string {
   const peer = req.socket.remoteAddress ?? 'unknown';
   const isLoopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
   if (!isLoopback) return peer;
-  const cf = req.headers['cf-connecting-ip'];
-  if (typeof cf === 'string' && cf.trim()) return cf.trim();
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
     // The right-most entry was added by our own proxy; anything left of it is client-supplied
     const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
     if (parts.length) return parts[parts.length - 1];
   }
+  const cf = req.headers['cf-connecting-ip'];
+  if (typeof cf === 'string' && cf.trim()) return cf.trim();
   return peer;
 }
 
