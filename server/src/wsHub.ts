@@ -13,6 +13,8 @@ interface ClientMeta {
   alive: boolean;
   /** Authenticated with an admin token: gets the unfiltered feed even with fog of war on */
   admin: boolean;
+  /** The session token behind `admin`, checked again so a signed-out session loses the full feed */
+  adminToken?: string;
   /** Address used to rate-limit failed admin sign-ins */
   ip: string;
   /** Snapshots this client may still ask for right now (see SNAPSHOT_BURST) */
@@ -23,6 +25,8 @@ interface ClientMeta {
 export interface WsHubOptions {
   /** Validates an admin session token (rate-limited per client address) */
   isAdminToken?: (token: string, ip: string) => boolean;
+  /** Whether a token accepted earlier still is (signed out, expired or password changed: no longer) */
+  isSessionValid?: (token: string) => boolean;
   /** The real client address behind a proxy */
   clientIp?: (req: IncomingMessage) => string;
   /** The server's stored fog-of-war setting (servers.json) */
@@ -151,6 +155,7 @@ export class WsBroadcastHub {
             const admin = valid && Boolean(this.options.isAdminToken?.(msg.token, client.ip));
             const changed = admin !== client.admin;
             client.admin = admin;
+            client.adminToken = admin ? msg.token : undefined;
             this.send(ws, { type: 'auth', admin });
             // Swap the client between the public and full feeds
             if (changed && client.subscribedServerId) this.requestSnapshot(client, client.subscribedServerId);
@@ -235,6 +240,7 @@ export class WsBroadcastHub {
 
     // Detect half-open connections (phone locked, Wi-Fi dropped) that never send a close frame
     this.heartbeatTimer = setInterval(() => {
+      this.recheckAdmins();
       for (const c of this.clients) {
         if (!c.alive) {
           c.ws.terminate();
@@ -266,6 +272,22 @@ export class WsBroadcastHub {
         }
       }
     }, 2000);
+  }
+
+  /**
+   * Puts viewers whose admin session has ended back on the public feed. Called on sign-out and password
+   * change, and every heartbeat for sessions that expire.
+   */
+  public recheckAdmins(): void {
+    const valid = this.options.isSessionValid;
+    if (!valid) return;
+    for (const c of this.clients) {
+      if (!c.admin || (c.adminToken && valid(c.adminToken))) continue;
+      c.admin = false;
+      c.adminToken = undefined;
+      this.send(c.ws, { type: 'auth', admin: false, revoked: true });
+      if (c.subscribedServerId) this.subscribeClient(c, c.subscribedServerId);
+    }
   }
 
   /** A snapshot the client asked for: now if it has asked rarely, else once on a later tick. */

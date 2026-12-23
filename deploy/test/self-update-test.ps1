@@ -3,6 +3,8 @@
 #   1. already up to date     -> state "up_to_date"
 #   2. behind, with a file edited by hand and package-lock.json rewritten by npm
 #                             -> lockfile restored, state "blocked", nothing merged
+#   3. behind, but GitHub can't vouch for the new commit -> state "blocked", nothing merged
+# and checks how GitHub's test results are read.
 # Used by CI on Windows:  powershell -NoProfile -ExecutionPolicy Bypass -File deploy\test\self-update-test.ps1
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -58,6 +60,36 @@ try {
     Check ((& git.exe -C $app rev-parse HEAD).Trim() -eq $before) "nothing was merged"
     $log = Get-Content (Join-Path $app "data\logs\self-update.log") -Raw
     Check ($log -match "restoring GitHub's copy") "the log says the lockfile was restored"
+
+    # 3. No local edits, and an origin that says GitHub but holds a commit GitHub has never seen
+    GitIn $app checkout --quiet -- CONTRIBUTING.md
+    $gitHubUrl = "https://github.com/elibolton/dcs-command-center.git"
+    GitIn $app config "url.$origin.insteadOf" $gitHubUrl
+    GitIn $app remote set-url origin $gitHubUrl
+    $s = Invoke-Update $app
+    Check ($null -ne $s -and $s.state -eq "blocked" -and $s.message -match "Couldn't ask GitHub") "a version GitHub can't vouch for isn't installed (got: $($s.state), $($s.message))"
+    Check ((& git.exe -C $app rev-parse HEAD).Trim() -eq $before) "nothing was merged then either"
+
+    # Reading GitHub's answers
+    . (Join-Path $repo "deploy\update-checks.ps1")
+    function Runs([string[]]$results, [string]$app = "github-actions") {
+        $list = @($results | ForEach-Object {
+            $done = $_ -ne "in_progress"
+            @{ app = @{ slug = $app }; status = $(if ($done) { "completed" } else { $_ }); conclusion = $(if ($done) { $_ } else { $null }) }
+        })
+        return (@{ total_count = $list.Count; check_runs = $list } | ConvertTo-Json -Depth 5 | ConvertFrom-Json)
+    }
+    Check ((Get-CheckVerdict (Runs @("success", "success"))) -eq "passed") "all passed"
+    Check ((Get-CheckVerdict (Runs @("success"))) -eq "passed") "a single run passed"
+    Check ((Get-CheckVerdict (Runs @("success", "failure"))) -eq "failed") "one failed"
+    Check ((Get-CheckVerdict (Runs @("cancelled"))) -eq "failed") "cancelled counts as not passed"
+    Check ((Get-CheckVerdict (Runs @("success", "in_progress"))) -eq "pending") "one still running"
+    Check ((Get-CheckVerdict (Runs @("failure") "some-other-app")) -eq "none") "other apps' checks don't count"
+    Check ((Get-CheckVerdict ('{"total_count":0,"check_runs":[]}' | ConvertFrom-Json)) -eq "none") "no runs"
+    Check ((Get-GitHubRepo $gitHubUrl) -eq "elibolton/dcs-command-center") "https address"
+    Check ((Get-GitHubRepo "git@github.com:a/b.c.git") -eq "a/b.c") "ssh address"
+    Check ($null -eq (Get-GitHubRepo "https://github.com.example.net/a/b")) "a look-alike address isn't GitHub"
+    Check ($null -eq (Get-GitHubRepo $origin)) "a local folder isn't GitHub"
 }
 finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

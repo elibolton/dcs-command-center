@@ -78,6 +78,19 @@ describe('Command Center process survives hostile input', () => {
     expect(await alive()).toBe(true);
   });
 
+  it('refuses a broken save instead of storing defaults over the settings', async () => {
+    const login = await fetch(`${base}/api/admin/login`, { method: 'POST', body: JSON.stringify({ password: 'correct horse' }) });
+    const headers = { Authorization: `Bearer ${((await login.json()) as { token: string }).token}` };
+    const url = `${base}/api/admin/server-messages`;
+    const put = (body: string) => fetch(url, { method: 'PUT', headers, body });
+    expect((await put(JSON.stringify({ welcome: { enabled: true, text: 'Hello' }, announcements: [] }))).status).toBe(200);
+    for (const bad of ['{"welcome":', '[]', 'null', '"x"']) expect((await put(bad)).status).toBe(400);
+    const saved = (await (await fetch(url, { headers })).json()) as { config: { welcome: { text: string } } };
+    expect(saved.config.welcome.text).toBe('Hello');
+    // Requests with no body at all still work
+    expect((await fetch(`${base}/api/admin/logout`, { method: 'POST', headers })).status).toBe(200);
+  });
+
   it('answers malformed URL encoding with 400 instead of crashing', async () => {
     const login = await fetch(`${base}/api/admin/login`, {
       method: 'POST',

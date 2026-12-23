@@ -1,4 +1,4 @@
-import { ChildProcess, execFile, spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,21 +15,16 @@ import {
   applyAffinityWithPowerShell,
   formatCoreList,
 } from './cpuAffinity.js';
-
-export interface WindowsProcessEntry {
-  ProcessId: number;
-  Name: string;
-  CommandLine: string | null;
-  WorkingSetSize?: number;
-  /** Total user + kernel CPU time consumed by the process, in milliseconds. */
-  CpuTimeMs?: number;
-}
-
-/** Resolves to the list of running DCS processes, or `null` when the scan itself failed. */
-export type ProcessScanner = () => Promise<WindowsProcessEntry[] | null>;
-
-/** Asks a process to exit (`force=false`) or kills it outright (`force=true`). */
-export type ProcessKiller = (pid: number, force: boolean) => Promise<void>;
+import {
+  defaultIsPidAlive,
+  defaultKiller,
+  matchProfileInCommandLine,
+  ProcessKiller,
+  ProcessScanner,
+  runCommand,
+  scanWindowsDcsProcesses,
+  WindowsProcessEntry,
+} from './dcsProcess.js';
 
 export interface DcsServerManagerOptions {
   configFilePath?: string;
@@ -108,50 +103,6 @@ const UPDATING_DETAIL = 'DCS is being updated. Servers that were running start a
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-function defaultIsPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    // EPERM means the process exists but belongs to another privilege context
-    return code === 'EPERM';
-  }
-}
-
-/** Runs a command to completion. Never throws and never leaves an unhandled 'error' event. */
-function runCommand(cmd: string, args: string[]): Promise<{ code: number | null; error?: string }> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (v: { code: number | null; error?: string }) => {
-      if (!settled) {
-        settled = true;
-        resolve(v);
-      }
-    };
-    try {
-      const child = spawn(cmd, args, { stdio: 'ignore', windowsHide: true });
-      child.once('error', (err) => done({ code: null, error: err.message }));
-      child.once('exit', (code) => done({ code }));
-    } catch (err) {
-      done({ code: null, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-}
-
-async function defaultKiller(pid: number, force: boolean): Promise<void> {
-  if (process.platform === 'win32') {
-    // Without /F, taskkill asks the process to close (WM_CLOSE) so DCS can shut down cleanly.
-    await runCommand('taskkill', ['/PID', String(pid), '/T', ...(force ? ['/F'] : [])]);
-    return;
-  }
-  try {
-    process.kill(pid, force ? 'SIGKILL' : 'SIGTERM');
-  } catch {
-    // already gone
-  }
-}
-
 export const EXTERNAL_CONTROL_DETAIL =
   'DCSServerBot starts, stops, restarts and updates this server (ALONGSIDE_DCSSERVERBOT=true), so the Command Center leaves it alone. Use DCSServerBot for that.';
 
@@ -182,7 +133,7 @@ export class DcsServerManager {
   ) {
     this.configFilePath = options?.configFilePath;
     this.externalControl = options?.externalControl === true;
-    this.processScanner = options?.processScanner ?? (() => DcsServerManager.scanWindowsDcsProcesses());
+    this.processScanner = options?.processScanner ?? (() => scanWindowsDcsProcesses());
     this.processKiller = options?.processKiller ?? defaultKiller;
     this.pidAlive = options?.isPidAlive ?? defaultIsPidAlive;
     this.stopTimeouts = options?.stopTimeoutsMs ?? { graceful: 20_000, force: 15_000 };
@@ -197,72 +148,6 @@ export class DcsServerManager {
 
   public setConfigFilePath(filePath: string | undefined): void {
     this.configFilePath = filePath;
-  }
-
-  /**
-   * Matches a Windows DCS_server.exe / DCS.exe command line against a Saved Games profile name.
-   * Handles both `-w DCS.server1` and `-w "DCS.server1"`, and matches bare `DCS` when no `-w` flag is present.
-   */
-  public static matchProfileInCommandLine(commandLine: string | null | undefined, savedGamesName?: string): boolean {
-    if (!commandLine || !savedGamesName) return false;
-    const target = savedGamesName.trim().toLowerCase();
-    if (!target) return false;
-
-    // Look for -w "Profile Name" or -w ProfileName (case-insensitive)
-    const wMatch = /(?:^|\s)-w\s+(?:"([^"]+)"|([^\s"]+))/i.exec(commandLine);
-    if (wMatch) {
-      const arg = (wMatch[1] ?? wMatch[2] ?? '').trim().toLowerCase();
-      return arg === target;
-    }
-
-    // No -w flag -> DCS uses the default "DCS" Saved Games profile
-    return target === 'dcs';
-  }
-
-  private static scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[] | null> {
-    if (process.platform !== 'win32') return Promise.resolve([]);
-    const psCmd =
-      "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress";
-    return new Promise((resolve) => {
-      execFile(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-        { timeout: 10_000, windowsHide: true },
-        (err, stdout) => {
-          if (err) {
-            // Distinguish "scan failed" from "no DCS running" so a PowerShell hiccup is never read as a crash
-            resolve(null);
-            return;
-          }
-          if (!stdout || !stdout.trim()) {
-            resolve([]);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(stdout.trim());
-            const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-            resolve(
-              list
-                .filter((p) => p && typeof p.ProcessId === 'number')
-                .map((p) => {
-                  const k = Number(p.KernelModeTime);
-                  const u = Number(p.UserModeTime);
-                  return {
-                    ProcessId: Number(p.ProcessId),
-                    Name: String(p.Name ?? ''),
-                    CommandLine: typeof p.CommandLine === 'string' ? p.CommandLine : null,
-                    WorkingSetSize: typeof p.WorkingSetSize === 'number' ? Number(p.WorkingSetSize) : undefined,
-                    // Win32_Process CPU times are in 100-nanosecond units
-                    CpuTimeMs: Number.isFinite(k) && Number.isFinite(u) ? (k + u) / 10_000 : undefined,
-                  };
-                })
-            );
-          } catch {
-            resolve(null);
-          }
-        }
-      );
-    });
   }
 
   private persistConfigs(): void {
@@ -409,7 +294,7 @@ export class DcsServerManager {
       }
 
       const match = running.find((p) =>
-        DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
+        matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
       );
       if (match && match.ProcessId !== rt.pid) {
         rt.pid = match.ProcessId;
@@ -842,7 +727,7 @@ export class DcsServerManager {
     if (rt.config.savedGamesName) {
       const running = await this.processScanner();
       const existing = running?.find((p) =>
-        DcsServerManager.matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
+        matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
       );
       if (existing) {
         rt.pid = existing.ProcessId;

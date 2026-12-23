@@ -96,6 +96,7 @@ export async function handleAdminRoutes(
     if (p === '/api/admin/logout' && method === 'POST') {
       const auth = req.headers.authorization ?? '';
       if (auth.startsWith('Bearer ')) db.deleteAdminSession(hashToken(auth.slice(7).trim()));
+      ctx.wsHub.recheckAdmins();
       return sendJson(res, 200, { ok: true });
     }
 

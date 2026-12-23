@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CommandDatabase } from '../src/database.js';
 import { ServerScheduler } from '../src/scheduler.js';
 import { formatEnvLine, SetupManager } from '../src/setupManager.js';
@@ -176,6 +176,56 @@ describe('scheduler safety', () => {
     sched.queueRestartWhenEmpty('s1');
     expect(restarts).toEqual(['s1']);
     sched.close();
+  });
+
+  const player = (id: number, name: string) => ({ id, name, ucid: '', coalition: 'neutral', slot: '' });
+
+  it("doesn't count the dedicated server itself (player 1) as someone flying", () => {
+    const { state, sched, restarts } = make(true);
+    state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 1, players: [player(1, 'Host'), player(2, 'Viper')] } as never);
+    sched.queueRestartWhenEmpty('s1');
+    expect(restarts).toEqual([]);
+    state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 2, players: [player(1, 'Host')] } as never);
+    sched.queueRestartWhenEmpty('s1');
+    expect(restarts).toEqual(['s1']);
+    sched.close();
+  });
+
+  it('runs the daily DCS update only when every running server is known to be empty', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2030, 0, 1, 6, 5) });
+    try {
+      const state = new WorldStateManager();
+      let updates = 0;
+      const notices: string[] = [];
+      const mgr = {
+        isDesiredRunning: () => true,
+        hasBusyServer: () => false,
+        listStatuses: () => [{ serverId: 's1', serverName: 'Syria', state: 'running', simulated: false }],
+        runDcsUpdater: async () => void updates++,
+      };
+      const sched = new ServerScheduler(state, { sendCommand: () => undefined } as never, mgr as never);
+      sched.setNotifier((title, detail) => notices.push(`${title} ${detail}`));
+      sched.initFromConfigs([{ serverId: 's1', serverName: 'Syria', commandHost: '127.0.0.1', commandPort: 1, autoUpdateHourUtc: 6 }]);
+      const tick = () => (sched as unknown as { tick: () => Promise<void> }).tick();
+
+      await tick(); // running, no telemetry: someone could be on it
+      expect(notices).toEqual([]);
+      vi.setSystemTime(Date.UTC(2030, 0, 1, 6, 55));
+      await tick();
+      await tick();
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain('Syria');
+
+      state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 1, players: [player(1, 'Host'), player(2, 'Viper')] } as never);
+      await tick();
+      expect(updates).toBe(0);
+      state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 2, players: [player(1, 'Host')] } as never);
+      await tick();
+      expect(updates).toBe(1);
+      sched.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('never restarts a server an admin stopped on purpose', async () => {

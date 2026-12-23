@@ -158,6 +158,13 @@ Ten wrong passwords from one address lock it out for 15 minutes.
 Virtual machines without a graphics card draw the map in software. The 3D view is the slowest part, and
 the map warns about it. Use another device to view it.
 
+**Self-update says the new version didn't pass its tests, or GitHub couldn't be asked.** Your current
+version keeps running. Try again later, or, to install it anyway, run:
+
+```powershell
+.\deploy\self-update.ps1 -SkipTestCheck
+```
+
 **Self-update says the folder has local changes.**
 Someone edited files in the folder. `git status` lists them. Undo them with `git checkout -- <file>`,
 or move the changes out, then update again.

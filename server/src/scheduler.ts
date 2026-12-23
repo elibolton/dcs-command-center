@@ -16,6 +16,7 @@ export class ServerScheduler {
   private schedules = new Map<string, ServerScheduleRuntime>();
   private timer?: NodeJS.Timeout;
   private lastAutoUpdateDay = '';
+  private lastUpdateSkipNoticeDay = '';
   private autoUpdateHourUtc: number | null = null;
   private onNotify?: (title: string, detail: string) => void;
 
@@ -114,8 +115,7 @@ export class ServerScheduler {
    * count is unknown, and a wait-until-empty restart must not fire blind on a possibly full server.
    */
   private isConfirmedEmpty(serverId: string): boolean {
-    const summary = this.worldState.getSummary(serverId);
-    return Boolean(summary?.online) && summary!.playerCount === 0;
+    return this.worldState.getPilotCount(serverId) === 0;
   }
 
   public queueRestartWhenEmpty(serverId: string): ScheduleStatus | null {
@@ -247,16 +247,23 @@ export class ServerScheduler {
       const d = new Date(now);
       const dayKey = d.toISOString().slice(0, 10);
       if (d.getUTCHours() === this.autoUpdateHourUtc && this.lastAutoUpdateDay !== dayKey) {
-        // Offline servers have no players (their list is cleared when telemetry stops)
-        const totalPlayers = this.worldState
-          .getAllSummaries()
-          .filter((s) => s.online)
-          .reduce((sum, s) => sum + s.playerCount, 0);
+        const occupied = this.worldState.getAllSummaries().some((s) => (this.worldState.getPilotCount(s.serverId) ?? 0) > 0);
+        // Running, but not reporting in (hook or telemetry trouble): someone could be flying on it
+        const unknown = this.serverManager
+          .listStatuses()
+          .filter((s) => s.state === 'running' && !s.simulated && this.worldState.getPilotCount(s.serverId) === null);
         // Mid start or stop, the updater would refuse: try again on a later tick
-        if (totalPlayers === 0 && !this.serverManager.hasBusyServer()) {
+        if (!occupied && unknown.length === 0 && !this.serverManager.hasBusyServer()) {
           this.lastAutoUpdateDay = dayKey;
           this.onNotify?.('🔄 Scheduled DCS Auto-Update', 'All servers empty — running DCS_updater.exe check.');
           void this.serverManager.runDcsUpdater();
+        } else if (unknown.length > 0 && d.getUTCMinutes() >= 50 && this.lastUpdateSkipNoticeDay !== dayKey) {
+          // Say why, once, when the hour is nearly over: a server may just have been starting
+          this.lastUpdateSkipNoticeDay = dayKey;
+          this.onNotify?.(
+            '⏸️ Scheduled DCS update skipped',
+            `No live data from ${unknown.map((s) => s.serverName).join(', ')}, so there may be players on. Check its map hook, or run the update by hand.`
+          );
         }
       }
     }

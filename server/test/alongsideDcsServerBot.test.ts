@@ -4,7 +4,8 @@ import { DcsCommandBridge } from '../src/commandBridge.js';
 import { CommandDatabase } from '../src/database.js';
 import { ModerationEngine } from '../src/moderationEngine.js';
 import { ServerScheduler } from '../src/scheduler.js';
-import { DcsServerManager, WindowsProcessEntry } from '../src/serverManager.js';
+import type { WindowsProcessEntry } from '../src/dcsProcess.js';
+import { DcsServerManager } from '../src/serverManager.js';
 import { WorldStateManager } from '../src/worldState.js';
 
 const dcsProc = (pid: number): WindowsProcessEntry => ({

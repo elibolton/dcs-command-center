@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   filterFoothold,
   detectUnits,
@@ -254,8 +254,10 @@ describe('WebSocket hub with fog of war', () => {
     const server = http.createServer();
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     const port = (server.address() as { port: number }).port;
+    let sessionValid = true;
     const hub = new WsBroadcastHub(server, state, {
       isAdminToken: (t) => t === 'admin-token',
+      isSessionValid: () => sessionValid,
       fogSetting: () => 'hide_red',
     });
 
@@ -285,6 +287,23 @@ describe('WebSocket hub with fog of war', () => {
       expect(await firstSnapshot()).toEqual(['seen-tank', 'viper']);
       expect(await firstSnapshot('wrong')).toEqual(['seen-tank', 'viper']);
       expect(await firstSnapshot('admin-token')).toEqual(['hidden-sam', 'seen-tank', 'viper']);
+
+      // Signing out takes an open map back to the public feed
+      const admin = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const got: Array<{ type: string; admin?: boolean; revoked?: boolean; data?: { units: unknown[] } }> = [];
+      admin.on('message', (raw) => got.push(JSON.parse(String(raw))));
+      await new Promise((r) => admin.on('open', r));
+      admin.send(JSON.stringify({ type: 'auth', token: 'admin-token' }));
+      await vi.waitFor(() => expect(got.filter((m) => m.type === 'snapshot').at(-1)?.data?.units).toHaveLength(3));
+      hub.recheckAdmins(); // still signed in: nothing changes
+      sessionValid = false;
+      hub.recheckAdmins();
+      await vi.waitFor(() => expect(got.filter((m) => m.type === 'snapshot').at(-1)?.data?.units).toHaveLength(2));
+      expect(got.filter((m) => m.type === 'auth')).toEqual([
+        { type: 'auth', admin: true },
+        { type: 'auth', admin: false, revoked: true },
+      ]);
+      admin.close();
 
       // The same view for the HTTP API and Discord: true count is 3
       expect(hub.publicSummaries()[0]).toMatchObject({ unitCount: 2, groundCount: 1, fogOfWar: 'hide_red' });

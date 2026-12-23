@@ -127,6 +127,7 @@ export function useTelemetry(): TelemetryWorld {
   /** The admin token last sent over the socket (so a rejection only clears that one) */
   /** Tokens sent in auth messages on this socket, oldest first: the server answers each, in order */
   const sentTokensRef = useRef<string[]>([]);
+  const lastSentTokenRef = useRef<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
 
   const unitsRef = useRef<Map<string, UnitState>>(new Map());
@@ -216,6 +217,7 @@ export function useTelemetry(): TelemetryWorld {
         sentTokensRef.current = [];
         if (token) {
           sentTokensRef.current.push(token);
+          lastSentTokenRef.current = token;
           ws.send(JSON.stringify({ type: 'auth', token }));
         }
         if (activeServerRef.current) {
@@ -228,6 +230,14 @@ export function useTelemetry(): TelemetryWorld {
           const msg = JSON.parse(evt.data) as WsServerMessage;
           if (msg.type === 'auth') {
             setIsAdmin(msg.admin);
+            if (msg.revoked) {
+              // Not a reply: the session behind this feed was signed out or expired. Forget its token,
+              // unless a newer sign-in has replaced it.
+              if (localStorage.getItem('dcs_admin_token') === lastSentTokenRef.current) {
+                localStorage.removeItem('dcs_admin_token');
+              }
+              return;
+            }
             // An expired or revoked session: stop sending it (each try counts as a failed sign-in)
             // ...but only the token this reply is about: a fresh sign-in may have stored a new one meanwhile
             const answered = sentTokensRef.current.shift();
@@ -296,6 +306,7 @@ export function useTelemetry(): TelemetryWorld {
       if (ws && ws.readyState === WebSocket.OPEN) {
         const token = localStorage.getItem('dcs_admin_token') ?? '';
         sentTokensRef.current.push(token);
+        lastSentTokenRef.current = token;
         ws.send(JSON.stringify({ type: 'auth', token }));
       }
     };

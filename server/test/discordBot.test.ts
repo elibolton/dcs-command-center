@@ -1,11 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   chatChannelForServer,
   chatTargetsForChannel,
-  DcsDiscordBot,
   findStatusCards,
   type StatusChannelMessage,
-} from '../src/discordBot.js';
+} from '../src/discordFormat.js';
+import { DcsDiscordBot, LOGIN_RETRY_MS } from '../src/discordBot.js';
+
+const login = vi.hoisted(() => vi.fn());
+vi.mock('discord.js', async (orig) => {
+  const real = await orig<typeof import('discord.js')>();
+  class Client {
+    on() {}
+    once() {}
+    login = login;
+    destroy = async () => undefined;
+  }
+  class REST {
+    setToken() {
+      return this;
+    }
+    put = async () => undefined;
+  }
+  return { ...real, Client, REST };
+});
 
 const BOT = 'bot-1';
 const card = (id: string, createdAt: number, serverId: string, authorId = BOT): StatusChannelMessage => ({
@@ -138,5 +156,47 @@ describe('Discord and fog of war', () => {
     expect(red).toContain('Hidden by fog of war');
     expect(red).not.toContain('SAM');
     expect(await brief('kandahar')).toContain('SAM: **4**');
+  });
+});
+
+describe('connecting to Discord', () => {
+  const makeBot = () => {
+    const none = {} as never;
+    return new DcsDiscordBot({ token: 't', clientId: 'c', publicMapUrl: 'x' }, none, none, none, none, none, none, none, () => undefined);
+  };
+  afterEach(() => {
+    login.mockReset();
+    vi.useRealTimers();
+  });
+
+  it('keeps trying when Discord cannot be reached at startup, and stops once connected', async () => {
+    vi.useFakeTimers();
+    login.mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND discord.com'));
+    login.mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND discord.com'));
+    login.mockResolvedValue('ok');
+    const bot = makeBot();
+    await bot.start();
+    expect(login).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(LOGIN_RETRY_MS[0]);
+    expect(login).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(LOGIN_RETRY_MS[1]);
+    expect(login).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(3600_000);
+    expect(login).toHaveBeenCalledTimes(3);
+    bot.close();
+  });
+
+  it("doesn't retry a wrong token or a missing intent, or after closing", async () => {
+    vi.useFakeTimers();
+    login.mockRejectedValueOnce(Object.assign(new Error('An invalid token was provided.'), { code: 'TokenInvalid' }));
+    await makeBot().start();
+    login.mockRejectedValueOnce(new Error('Used disallowed intents'));
+    await makeBot().start();
+    login.mockRejectedValueOnce(new Error('network'));
+    const closed = makeBot();
+    await closed.start();
+    closed.close();
+    await vi.advanceTimersByTimeAsync(3600_000);
+    expect(login).toHaveBeenCalledTimes(3);
   });
 });

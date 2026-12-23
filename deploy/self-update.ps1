@@ -6,22 +6,27 @@
 # If the build fails or the new version doesn't start, it goes back to the version that was
 # running, rebuilds it and starts that again.
 #
+# A new version is installed only once its tests have passed on GitHub.
+#
 # It never touches .env, servers.json, data\ (database, backups, logs) or anything in Saved Games.
 # It refuses to run if files tracked by git were edited here, or if this copy has commits
 # GitHub doesn't, so local work is never overwritten.
 #
 # Run by the "DCSCommandCenterUpdate" task (deploy\install-auto-update.ps1), by the admin
 # console's "Update now" button, or by hand:  .\deploy\self-update.ps1
+# -SkipTestCheck installs without waiting for, or asking about, GitHub's tests.
 # Writes its result to data\update-status.json and its log to data\logs\self-update.log.
 # =============================================================================
 param(
     [string]$Branch = "main",
-    [string]$TaskName = "DCSCommandCenter"
+    [string]$TaskName = "DCSCommandCenter",
+    [switch]$SkipTestCheck
 )
 
 $ErrorActionPreference = "Continue"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
+. (Join-Path $PSScriptRoot "update-checks.ps1")
 
 $DataDir = Join-Path $RepoRoot "data"
 $LogDir = Join-Path $DataDir "logs"
@@ -158,6 +163,40 @@ try {
         Log "This copy has $ahead commit(s) GitHub doesn't; not updating."
         Write-Status "blocked" "This copy has commits that aren't on GitHub, so it wasn't updated." $oldShort $newShort
         exit 1
+    }
+
+    # Only versions that passed their tests. "Update now" right after a push waits up to 5 minutes for them.
+    $repo = Get-GitHubRepo (Get-GitText @("config", "--get", "remote.origin.url"))
+    if ($SkipTestCheck) {
+        Log "Not checking GitHub's tests (-SkipTestCheck)."
+    } elseif (-not $repo) {
+        Log "Updates here don't come from GitHub, so there are no test results to check."
+    } else {
+        $verdict = "unknown"
+        for ($i = 0; $i -lt 11; $i++) {
+            if ($i -gt 0) { Start-Sleep -Seconds 30 }
+            $verdict = Get-CommitVerdict $repo $new
+            Log "GitHub's tests for ${newShort}: $verdict"
+            if ($verdict -eq "none") {
+                # Just pushed: they haven't started yet. Older: this copy of the project doesn't run them.
+                $commitTime = Get-GitText @("show", "-s", "--format=%ct", $new)
+                $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$commitTime
+                if ($age -gt 3600) { break }
+            } elseif ($verdict -ne "pending") { break }
+            Write-Status "checking" "Waiting for $newShort to pass its tests on GitHub" $oldShort $newShort
+        }
+        if ($verdict -eq "failed") {
+            Write-Status "blocked" "Version $newShort didn't pass its tests on GitHub, so it wasn't installed. $oldShort is still running." $oldShort $newShort
+            exit 1
+        }
+        if ($verdict -eq "unknown") {
+            Write-Status "blocked" "Couldn't ask GitHub whether $newShort passed its tests, so it wasn't installed. Try again later." $oldShort $newShort
+            exit 1
+        }
+        if ($verdict -eq "pending" -or ($verdict -eq "none" -and $age -le 3600)) {
+            Write-Status "blocked" "Version $newShort is still being tested on GitHub. Try again in a few minutes." $oldShort $newShort
+            exit 1
+        }
     }
 
     $count = Get-GitText @("rev-list", "--count", "HEAD..origin/$Branch")

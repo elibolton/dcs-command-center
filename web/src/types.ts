@@ -602,7 +602,7 @@ export type WsServerMessage =
   | { type: 'snapshot'; data: ServerSnapshot }
   | { type: 'delta'; data: ServerDelta }
   | { type: 'pong'; ts: number }
-  | { type: 'auth'; admin: boolean };
+  | { type: 'auth'; admin: boolean; revoked?: boolean };
 
 export interface LayerFilters {
   blue: boolean;

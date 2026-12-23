@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chunkBans } from '../src/commandBridge.js';
 import { CommandDatabase } from '../src/database.js';
-import { clip } from '../src/discordBot.js';
-import { DcsServerManager, WindowsProcessEntry } from '../src/serverManager.js';
+import { clip } from '../src/discordFormat.js';
+import type { WindowsProcessEntry } from '../src/dcsProcess.js';
+import { DcsServerManager } from '../src/serverManager.js';
 import { ManagedServerConfig } from '../src/types.js';
 import { WorldStateManager } from '../src/worldState.js';
 

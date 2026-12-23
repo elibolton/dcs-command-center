@@ -156,8 +156,8 @@ The mod manager copies files only where you tick it, and only while DCS isn't us
   stops the whole mod.
 - **Mods in the DCS install are taken out before a DCS update** and put back after, so the updater
   doesn't see changed files.
-- **GitHub mods are downloaded only when you add or update one** (a daily check only looks for new
-  versions). They're code from someone else: add only mods you'd install by hand.
+- **GitHub mods are downloaded only when you add or update one** (a check every 12 hours only looks
+  for new versions). They're code from someone else: add only mods you'd install by hand.
 
 ## Network and access
 
@@ -214,7 +214,7 @@ All of it is off by default. With DCSServerBot managing the servers, it's switch
 
 ## Updates you can trust
 
-- **Self-update** builds the new version before switching to it, checks it answers, and goes back to
+- **Self-update** installs a version only after its tests passed on GitHub. It builds the new version before switching to it, checks it answers, and goes back to
   the previous version if not. It never touches `.env`, `servers.json`, `data\` or Saved Games, and DCS
   keeps running.
 - **The hook updater** replaces one file, only in servers already set up, and DCS loads it at the next
@@ -226,7 +226,8 @@ All of it is off by default. With DCSServerBot managing the servers, it's switch
 
 - Stats, chat, bans and sessions stay in one SQLite file on your machine. Nothing is sent anywhere
   except to your own Discord server, if you set up the bot.
-- Two features fetch from the internet, only when you use them: real-world weather asks
+- Updates ask GitHub for the newest version and its test results. Two more features fetch from the
+  internet, only when you use them: real-world weather asks
   aviationweather.gov for an airport code's report (nothing else is sent), and the mod manager asks
   GitHub for the releases of repositories you add.
 - Live positions and the replay are kept in memory only.
@@ -237,6 +238,8 @@ All of it is off by default. With DCSServerBot managing the servers, it's switch
 - Use a real admin password and token, and HTTPS for access from outside.
 - Only open TCP 8080 as far as you need. Keep UDP 41234 closed to the internet.
 - If you turn on Foothold saving, only run missions you trust.
+- Updates come from GitHub, so whoever can push to the repository can change what runs on your server. If
+  you run your own copy of the project, turn on two-factor sign-in for every GitHub account that can push.
 - Only add mods you trust, and keep your own copy of important missions too.
 - Keep backups somewhere other than the server too. Backups made on the same disk won't survive that
   disk failing.

@@ -676,7 +676,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           if (body.adminPassword && body.adminPassword.trim()) {
             const newPassword = body.adminPassword.trim();
             // A changed password signs out every other browser
-            if (adminPassword && newPassword !== adminPassword) db.deleteAllAdminSessions();
+            if (adminPassword && newPassword !== adminPassword) {
+              db.deleteAllAdminSessions();
+              wsHub.recheckAdmins();
+            }
             adminPassword = newPassword;
             sessionToken = issueAdminSession();
             refreshSetupCode(); // password is now set -> retire the one-time setup code
@@ -757,6 +760,7 @@ const wsHub = new WsBroadcastHub(httpServer, state, {
     if (!loginBlocked(ip)) recordLoginFailure(ip);
     return false;
   },
+  isSessionValid: (token) => (!adminPassword && ENABLE_MOCK) || db.isAdminSessionValid(hashToken(token)),
   clientIp,
   fogSetting: (serverId) => serverManager.getConfigs().find((c) => c.serverId === serverId)?.fogOfWar,
   recorder,

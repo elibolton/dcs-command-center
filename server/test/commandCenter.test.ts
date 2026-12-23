@@ -5,8 +5,9 @@ import { describe, expect, it } from 'vitest';
 import { DcsCommandBridge } from '../src/commandBridge.js';
 import { CommandDatabase } from '../src/database.js';
 import { parseServerSettingsLua } from '../src/dcsSettingsReader.js';
-import { buildServerStatusEmbed, buildZoneBriefEmbed, formatProgressBar } from '../src/discordBot.js';
+import { buildServerStatusEmbed, buildZoneBriefEmbed, formatProgressBar } from '../src/discordFormat.js';
 import { ModerationEngine } from '../src/moderationEngine.js';
+import { matchProfileInCommandLine } from '../src/dcsProcess.js';
 import { DcsServerManager } from '../src/serverManager.js';
 import { SetupManager } from '../src/setupManager.js';
 import { WorldStateManager } from '../src/worldState.js';
@@ -263,31 +264,31 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
   it('DcsServerManager matches -w profiles accurately, adopts running PIDs without duplicating, and persists autoStart', async () => {
     // Command-line matching edge cases
     expect(
-      DcsServerManager.matchProfileInCommandLine(
+      matchProfileInCommandLine(
         '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w DCS.server1',
         'DCS.server1'
       )
     ).toBe(true);
     expect(
-      DcsServerManager.matchProfileInCommandLine(
+      matchProfileInCommandLine(
         '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w "DCS.server1"',
         'dcs.server1'
       )
     ).toBe(true);
     expect(
-      DcsServerManager.matchProfileInCommandLine(
+      matchProfileInCommandLine(
         '"C:\\DCS\\bin\\DCS_server.exe" --norender --server -w DCS.server10',
         'DCS.server1'
       )
     ).toBe(false);
     expect(
-      DcsServerManager.matchProfileInCommandLine(
+      matchProfileInCommandLine(
         '"C:\\DCS\\bin\\DCS_server.exe" --norender --server',
         'DCS'
       )
     ).toBe(true);
     expect(
-      DcsServerManager.matchProfileInCommandLine(
+      matchProfileInCommandLine(
         '"C:\\DCS\\bin\\DCS_server.exe" --norender --server',
         'DCS.server1'
       )

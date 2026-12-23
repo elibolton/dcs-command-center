@@ -206,7 +206,7 @@ export function readRawBody(req: http.IncomingMessage, maxBytes = 150 * 1024 * 1
     req.on('data', (c: Buffer) => {
       total += c.length;
       if (total > maxBytes) {
-        reject(new Error('Payload exceeds limit'));
+        reject(new HttpError(413, 'Payload exceeds limit'));
         req.destroy();
         return;
       }
@@ -217,14 +217,23 @@ export function readRawBody(req: http.IncomingMessage, maxBytes = 150 * 1024 * 1
   });
 }
 
+/**
+ * A request's JSON object. No body at all counts as {}; anything broken is refused, because routes that
+ * save settings would otherwise fill in defaults and wipe what was saved.
+ */
 export async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const text = (await readRawBody(req, 2 * 1024 * 1024)).toString('utf8').trim();
+  if (!text) return {};
+  let parsed: unknown;
   try {
-    const buf = await readRawBody(req, 2 * 1024 * 1024);
-    const parsed = JSON.parse(buf.toString('utf8'));
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    parsed = JSON.parse(text);
   } catch {
-    return {};
+    throw new HttpError(400, 'The request was incomplete or not valid JSON. Nothing was changed.');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'The request must be a JSON object. Nothing was changed.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export function sendJson(res: http.ServerResponse, status: number, body: unknown): void {

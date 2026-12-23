@@ -193,7 +193,9 @@ with the path to `DCS_server.exe` and its Saved Games folder name.
 - **Scheduled restarts** (optional) warn players in game 5 minutes and 1 minute ahead. They can wait
   until the server is empty, confirmed by live data. Servers an admin stopped on purpose are skipped.
 - **DCS updates** run `DCS_updater.exe --quiet update`, then start the servers again one at a time,
-  15 seconds apart. No server can be started while the update runs.
+  15 seconds apart. No server can be started while the update runs. The daily one runs only when every
+  server is empty. If a running server sends no live data, players can't be ruled out, so it's skipped with
+  an alert.
 
 With `ALONGSIDE_DCSSERVERBOT=true`, none of this runs: see
 [Running alongside DCSServerBot](dcsserverbot.md).
@@ -264,8 +266,8 @@ latest release, then tick where it goes.
   file and folder it wrote (`data\mods\.cc\installs.json`), so removing a mod deletes exactly those
   files and puts the backups back.
 - **Updates**: GitHub mods are checked for a newer release every 12 hours, and **Check for updates**
-  checks now. **Update to …** downloads it; servers get it the same way as a new install. For a `.zip` in
-  the mods folder, **Reload zip** picks up a new copy.
+  checks now. **Update to …** downloads it; servers get it the same way as a new install. For a `.zip` or
+  folder in the mods folder, **Reinstall** picks up a new copy.
 - **DCS updates**: mods in the DCS install are removed before the updater runs, and put back after.
 
 ## Storage
@@ -301,11 +303,13 @@ Two things update automatically, both optional:
 
 - **The Command Center** (`deploy\self-update.ps1`, run daily by a scheduled task, or from the console's
   **Update now** button):
-  1. fetches the latest version from GitHub, builds it and restarts;
-  2. waits up to two minutes for the new version to answer;
-  3. if the build fails or the new version doesn't answer, puts the previous version back.
+  1. fetches the latest version from GitHub and checks that it passed its tests there;
+  2. builds it and restarts;
+  3. waits up to two minutes for the new version to answer;
+  4. if the build fails or the new version doesn't answer, puts the previous version back.
 
-  It refuses to run if files in the folder were edited by hand. DCS servers keep running throughout.
+  A version whose tests failed, or whose result GitHub can't give, isn't installed. If the tests are still
+  running, it waits up to five minutes. It also refuses to run if files in the folder were edited by hand. DCS servers keep running throughout.
 - **The map hook**: every 10 minutes, the Command Center compares each server's
   `dcs-moving-map-hook.lua` with its own copy, and replaces it if they differ. That's one file, written
   safely (a temporary copy, then a rename), and only in servers that already have the hook's config file.

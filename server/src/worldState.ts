@@ -1136,6 +1136,16 @@ export class WorldStateManager {
     };
   }
 
+  /**
+   * People on a server, or null when unknown (no live telemetry). DCS lists the dedicated server itself
+   * as player 1, so `summary.playerCount` is never 0 on one.
+   */
+  public getPilotCount(serverId: string): number | null {
+    const s = this.servers.get(serverId);
+    if (!s?.online) return null;
+    return s.players.filter((p) => String(p.id) !== '1').length;
+  }
+
   public getAllSummaries(): ServerSummary[] {
     return Array.from(this.servers.values())
       .map((s) => this.buildSummary(s))
