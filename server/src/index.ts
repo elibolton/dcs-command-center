@@ -1110,14 +1110,16 @@ async function sampleHealth() {
         if(snapshot?.summary.online) db.campaigns.sample(serverId,snapshot,at);
         void discordBot.weeklyCampaign(serverId,at).catch(()=>console.warn('[Campaign] Weekly summary failed'));
       }
-      const processMb = managed.find(m => m.serverId === serverId)?.ramMb;
+      const processStatus = managed.find(m => m.serverId === serverId);
+      const processMb = processStatus?.pid ? processStatus.ramMb : undefined;
+      const run = JSON.stringify([processStatus?.pid, processStatus?.startedAt, s?.missionSession, s?.missionName]);
       const warning = db.health.record({
         ...shared, serverId, processMb, online: !!s?.online, paused: !!s?.paused,
         fps: s?.online ? s.simFps : undefined, hookMs: s?.online ? s.hookMs : undefined,
         players: s?.online ? s.playerCount : undefined, ageSec: s?.lastSeen ? Math.round((at - s.lastSeen) / 1000) : undefined,
         replayFrames: recorder.frameCount(serverId), replayTrackMb: recorder.trackBytes(serverId) / 1048576,
         crashes: crashCounts.get(serverId) ?? 0,
-      });
+      }, run);
       crashCounts.delete(serverId);
       if (warning) void discordBot.sendAlert(`Health warning · ${serverId}`, warning);
     }

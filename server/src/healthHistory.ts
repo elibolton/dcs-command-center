@@ -10,7 +10,8 @@ export type HealthSample = {
 
 /** Samples once a minute. Store no player, chat, path or session credentials. */
 export class HealthHistory {
-  private recent = new Map<string, HealthSample[]>();
+  // Process identity is only used in memory, never in the stored history or API.
+  private recent = new Map<string, (HealthSample & { run?: string })[]>();
   private warnings = new Map<string, string>();
   constructor(private db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS health_history(
@@ -18,10 +19,10 @@ export class HealthHistory {
       CREATE INDEX IF NOT EXISTS health_by_time ON health_history(at)`);
   }
 
-  record(sample: HealthSample) {
+  record(sample: HealthSample, run?: string) {
     const { serverId, at } = sample;
     const rows = (this.recent.get(serverId) ?? []).filter(r => r.at >= at - 15 * 60000);
-    rows.push(sample);
+    rows.push({ ...sample, run });
     this.recent.set(serverId, rows);
     const issues: string[] = [];
     const last = rows.slice(-3);
@@ -32,7 +33,11 @@ export class HealthHistory {
       if (last.every(s => s.freeGb != null && s.freeGb < 5)) issues.push('Data volume below 5 GB free');
     }
     const old = rows[0];
+    // Loading a mission can allocate several GB before the first heartbeat.
+    // Keep host resource alarms active even when the DCS comparison is invalid.
     if (at - old.at >= 14 * 60000 && old.processMb && sample.processMb &&
+        rows.every((row, i) => row.online && row.run === run &&
+          (i === 0 || row.at - rows[i - 1].at <= 90000)) &&
         sample.processMb - old.processMb > Math.max(1024, old.processMb * 0.3)) issues.push('DCS memory growing rapidly');
     const warning = issues.join(' · ');
     const changed = warning !== this.warnings.get(serverId);

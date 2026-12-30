@@ -33,3 +33,28 @@ it('records server health, suppresses repeats, clears on recovery and expires ol
     expect(db.health.list('a')).toEqual([]);
   } finally { db.close(); }
 });
+
+it('excludes loading, reloads, sampling gaps and process changes from DCS memory growth', () => {
+  const db = new CommandDatabase(':memory:');
+  try {
+    const sample = (serverId: string, minute: number, run: string, online = true, memory = 20) =>
+      db.health.record({ at: minute * 60000, serverId, hostname: 'Host', online, paused: true,
+        processMb: minute < 2 ? 2000 : 7000, cpu: 5, memory, crashes: 0, delayMs: 1,
+        viewers: 0, changes: 0, sentKb: 0, replayFrames: 0 }, run);
+    for (let i = 0; i < 14; i++) {
+      sample('loading', i, 'a', i >= 2);
+      sample('reload', i, i < 2 ? 'a' : 'b');
+      sample('steady', i, 'a');
+      if (i !== 8) sample('gap', i, 'a');
+    }
+    expect(sample('loading', 14, 'a')).toBeNull();
+    expect(sample('reload', 14, 'b')).toBeNull();
+    expect(sample('gap', 14, 'a')).toBeNull();
+    expect(sample('steady', 14, 'a')).toContain('DCS memory');
+    expect(sample('steady', 15, 'a')).toBeNull();
+    expect(db.health.list('steady', 1)[0]).not.toHaveProperty('run');
+    sample('host', 0, 'a', false, 96);
+    sample('host', 1, 'a', false, 96);
+    expect(sample('host', 2, 'b', false, 96)).toContain('Host RAM');
+  } finally { db.close(); }
+});

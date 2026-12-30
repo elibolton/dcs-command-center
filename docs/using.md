@@ -208,7 +208,10 @@ Replay track memory estimates tuple storage only and excludes strings, events an
 WebSocket output counts uncompressed payloads. SQLite changes count affected rows.
 The hook reports its peak frame time between heartbeats when LuaSocket timing is available.
 Three consecutive active readings below 20 FPS, high host utilization (95% CPU or RAM),
-less than 5 GB free, or rapid DCS memory growth trigger warnings. Use **Open DCS log**
+less than 5 GB free, or rapid DCS memory growth trigger warnings. The growth check compares
+14–15 minutes of continuous online readings for the same process and mission. It warns when
+memory increases by both over 1 GiB and over 30%. Host RAM warnings remain active during
+mission loads and restarts. Use **Open DCS log**
 to investigate. **Host maintenance** holds updates that can affect the whole fleet.
 
 The top of the console shows the machine's CPU and memory, the Discord bot's state, the daily DCS
