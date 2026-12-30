@@ -10,6 +10,7 @@
 - Keep airfield reports, wind layers and mission drawings available while DCS is paused. Install the updated hook and restart each DCS process during maintenance, even if it already reports protocol 4.
 - Preview mission weather, time and slot changes before the next managed launch. A queued preset takes precedence over automatic real weather for that launch.
 - Configure optional radio, recording and remote host integrations in [optional services](docs/optional-services.md). Review [extension rules](docs/extensions.md) before enabling automation.
+- Exclude macOS archive metadata from new backups so restore checks on other systems see only the expected files.
 - Verify backups, inspect partial coverage and stage encrypted configuration separately from active files. Back up mission archives and installed mod files separately.
 
 ### Upgrade from v1.0.0

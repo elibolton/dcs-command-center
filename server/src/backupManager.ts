@@ -198,7 +198,11 @@ export class BackupManager {
       const manifest = {createdAt: now.toISOString(), hostname: os.hostname(), itemsIncluded, skipped, partial, hashes};
       fs.writeFileSync(path.join(content, 'manifest.json'), JSON.stringify(manifest, null, 2));
       const options = {timeout: 10 * 60_000};
-      await execFileAsync(tarBinary(), ['-czf', archive, '-C', content, '.'], options);
+      // AppleDouble sidecars would be unlisted files on a non-macOS restore.
+      const createOptions = process.platform === 'darwin'
+        ? { ...options, env: { ...process.env, COPYFILE_DISABLE: '1' } }
+        : options;
+      await execFileAsync(tarBinary(), ['-czf', archive, '-C', content, '.'], createOptions);
       fs.mkdirSync(check);
       await execFileAsync(tarBinary(), ['-xzf', archive, '-C', check], options);
       for (const [file, digest] of Object.entries(hashes)) {

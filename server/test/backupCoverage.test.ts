@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BackupManager } from '../src/backupManager.js';
 import { CommandDatabase } from '../src/database.js';
@@ -34,6 +35,10 @@ it('restores a database and nested campaign saves and retains them across partia
     db.setSetting('restored', 123);
     const full = await manager.createBackup();
     expect(full.status).toBe('verified');
+    // macOS tar hides AppleDouble files on local extraction, but Linux extracts
+    // them as extra files outside the manifest. Inspect the fixture bytes directly.
+    const archive = gunzipSync(fs.readFileSync(manager.getBackupPath(full.filename)!));
+    expect(archive.includes('._manifest.json')).toBe(false);
     db.setSetting('restored', 456);
     const dest = path.join(root, 'restored');
     fs.mkdirSync(dest);
@@ -42,6 +47,10 @@ it('restores a database and nested campaign saves and retains them across partia
     expect(fs.readFileSync(path.join(dest, 'saves/one/Campaign/state.JSON'), 'utf8')).toBe('{"phase":5}');
     const preview = () => execFileSync(process.execPath,[fileURLToPath(new URL('../../deploy/preview-restore.mjs',import.meta.url)),dest],{encoding:'utf8',stdio:'pipe'});
     expect(preview()).toContain('No files applied');
+    const unexpected = path.join(dest, '._manifest.json');
+    fs.writeFileSync(unexpected, 'not in the inventory');
+    expect(preview).toThrow(/Unexpected files/);
+    fs.unlinkSync(unexpected);
     expect(db.isAdminSessionValid('test-secret')).toBe(true);
     const restored = new CommandDatabase(path.join(dest, 'command.db'));
     try {
