@@ -6,7 +6,7 @@
 
 - [x] Rehearse a clean source build with Node 24.21.0, npm ci and the lockfile. Both workspaces build. The MapLibre bundle still triggers a size warning.
 - [x] Run the clean test suite. 406 server tests and 98 web tests passed. npm audit --omit=dev reported no known vulnerabilities at the time of the check.
-- [x] Run the standalone browser suite in Chrome on the clean build. Four viewport journeys passed with synthetic data and remote tiles blocked. Touch emulation included portrait, landscape, split view and reconnect after page restoration.
+- [x] Run the standalone browser suite in Chrome and WebKit. Four viewport journeys per engine passed on macOS with synthetic data and remote tiles blocked. For WebKit, install the matching browser with `npx playwright-core install webkit` and run `DCS_TEST_BROWSER=webkit npm run test:browser` after building. Touch emulation included portrait, landscape, split view and reconnect after page restoration.
 - [x] Run the installer and hook port fixtures with Windows PowerShell 5.1. Verify separate profiles, no UTF-8 BOM and two distinct command ports. The Lua 5.1 harness passed 148 checks.
 - [x] Review the full Git file list including new modules, migrations, scripts and tests. Keep internal audit notes, guild reviews, rollout evidence, private configuration and recordings outside the public package. Inspect generated images before publishing any of them.
 - [x] Align package and lockfile versions. Run the synthetic upgrade from v1.0.0, reopen the previous snapshot with the old database code and restore the new archive in a separate process. See [the drill](../deploy/test/release-recovery.mjs).

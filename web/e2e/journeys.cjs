@@ -1,5 +1,7 @@
-// Run after npm run build with playwright-core and Chrome installed. No live services.
-const { chromium } = require('playwright-core');
+// Run after npm run build. Chrome by default, or DCS_TEST_BROWSER=webkit.
+const { chromium, webkit } = require('playwright-core');
+const engine = process.env.DCS_TEST_BROWSER || 'chrome';
+if (!['chrome', 'webkit'].includes(engine)) throw Error('Expected chrome or webkit');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const dist = path.resolve(__dirname, '../dist');
@@ -9,7 +11,15 @@ async function check(browser, width, height, touch) {
   page.setDefaultTimeout(7000);
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  page.on('console', m => { if (/TypeError|ReferenceError/.test(m.text()) && !m.text().includes('Failed to fetch dynamically imported module')) errors.push(m.text().slice(0,220)); if (m.text().includes('same key')) errors.push(m.text()); });
+  let expectedChunkError = false;
+  page.on('console', m => {
+    const message = m.text();
+    if (expectedChunkError && /Failed to fetch dynamically imported module|Importing a module script failed/.test(message)) {
+      expectedChunkError = false;
+      return;
+    }
+    if (/TypeError|ReferenceError|same key/.test(message)) errors.push(message.slice(0,220));
+  });
   const servers = ['alpha','bravo'].map((serverId,i) => ({ serverId, serverName: 'Training Wing '+(i+1), missionSession: 11, missionName: 'Exercise', theatre:'Syria',
     lastSeen: Date.now(), online:true, missionTime: 321, startTime: 0, playerCount: 2, airCount: 0, groundCount: 0 }));
   let live, hold = false, revoked = false;
@@ -50,9 +60,14 @@ async function check(browser, width, height, touch) {
     const url = new URL(route.request().url());
     const p = url.pathname;
     if(url.origin !== base) return route.abort();
+    // WebKit requests MapLibre's worker through a same-origin blob URL.
+    if(url.protocol === 'blob:') return route.continue();
+    if(p === '/manifest.webmanifest') return route.fulfill({path:path.join(dist,p)});
     if(p === '/') return route.fulfill({path:path.join(dist,'index.html')});
-    if(width===1366 && p.startsWith('/assets/StatsView-') && ++statLoads===1)
+    if(width===1366 && p.startsWith('/assets/StatsView-') && ++statLoads===1) {
+      expectedChunkError = true;
       return route.fulfill({status:404,body:'Chunk from previous deployment'});
+    }
     if(p.startsWith('/assets/maplibre-') && p.endsWith('.js')) engineRequests++;
     if(p.startsWith('/assets/'))return route.fulfill({path:path.join(dist,p)});
     if(p==='/api/admin/v1/mission-preset')return route.fulfill({json:route.request().method()==='GET'?
@@ -135,6 +150,7 @@ async function check(browser, width, height, touch) {
   const button = name=>page.getByRole('button',{name,exact:true});
   await page.goto(base+'/?view=stats');
   await button('Landings').click();
+  expectedChunkError = false;
   if (width === 1366) assert.equal(statLoads,2,'exactly one reload after a missing bundle');
   await page.locator('tbody tr').first().waitFor();
   await button('Air-to-Air').click();
@@ -167,7 +183,8 @@ async function check(browser, width, height, touch) {
     assert(await button('Expand Layer Controls').evaluate(el=>el===document.activeElement));
     await page.keyboard.press('Enter');
     assert(await button('Collapse panel').evaluate(el=>el===document.activeElement));
-    await page.keyboard.press('Tab');
+    // On macOS, WebKit uses Option+Tab to include buttons in keyboard navigation.
+    await page.keyboard.press(engine === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab');
     assert(await button('Dark tactical map').evaluate(el=>el.matches(':focus-visible')));
     assert(await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches));
   }
@@ -376,7 +393,9 @@ async function check(browser, width, height, touch) {
   console.log('Passed',width,height,touch?'touch':'mouse');
 }
 (async()=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});
+  const browser = engine === 'webkit'
+    ? await webkit.launch({headless:true})
+    : await chromium.launch({channel:'chrome',headless:true});
   try { for(const size of [[390,844,true],[1024,768,true],[1366,768,false],[1920,1080,false]]) await check(browser,...size); }
   finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});
