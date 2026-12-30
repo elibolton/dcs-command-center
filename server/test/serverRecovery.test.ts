@@ -43,7 +43,9 @@ const exit = (pid: number, code = 1) => {
 };
 
 beforeEach(() => {
-  vi.useFakeTimers();
+  // Recovery uses one-shot timeouts. Keep the independent CPU sampler on wall
+  // time so simulating a day does not run 28,800 unrelated interval callbacks.
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   Object.defineProperty(process, 'platform', { value: 'win32' });
   procs = new Map();
   nextPid = 7000;
@@ -90,12 +92,7 @@ describe('starting and stopping servers', () => {
     expect(status().state).toBe('crashed');
   });
 
-  it('gives up after a run of quick crashes, until someone starts the server', async ({ onTestFinished }) => {
-    // One simulated day fires the 3-second CPU sampler 28,800 times. Keep the
-    // real timer schedule and avoid querying the host on every simulated tick.
-    const sample = os.cpus();
-    const cpus = vi.spyOn(os, 'cpus').mockReturnValue(sample);
-    onTestFinished(() => { cpus.mockRestore(); });
+  it('gives up after a run of quick crashes, until someone starts the server', async () => {
     await mgr.startServer('s1');
     for (const delay of RECOVERY_DELAYS_MS) {
       const before = launches();
