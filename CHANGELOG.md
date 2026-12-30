@@ -7,6 +7,7 @@
 - Track flights, weapons and events on the live map. Customize the cockpit instrument strip and save map presets. Review activity on the replay timeline.
 - Use the Discord flight board, status panels and mission reports. Preview the bot's presentation before posting. See the [operator guide](docs/using.md).
 - Assign crew permissions per server and share a mission plan with the assigned flight. See [crew access](docs/crew.md).
+- Keep airfield reports, wind layers and mission drawings available while DCS is paused. Install the updated hook and restart each DCS process during maintenance, even if it already reports protocol 4.
 - Preview mission weather, time and slot changes before the next managed launch. A queued preset takes precedence over automatic real weather for that launch.
 - Configure optional radio, recording and remote host integrations in [optional services](docs/optional-services.md). Review [extension rules](docs/extensions.md) before enabling automation.
 - Verify backups, inspect partial coverage and stage encrypted configuration separately from active files. Back up mission archives and installed mod files separately.

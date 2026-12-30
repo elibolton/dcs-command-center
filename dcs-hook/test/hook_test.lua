@@ -625,6 +625,34 @@ check(tonumber(nextSession) > tonumber(previousSession), "a same-file reload sta
 check(anyContains(packets("meta", reloadMark), '"isFoothold":true'), "metadata detects Foothold independently of zone packets")
 check(anyContains(packets("units", reloadMark), '"missionSession":' .. nextSession), "raw batches use the new session")
 
+-- Pause-on-empty must populate a fresh relay even when no pilot ever unpauses DCS.
+DCS.getPause = function() return true end
+T = 1 -- first mission on a new process, before the first drawing interval
+local pausedMark = #SENT + 1
+CALLBACKS.onMissionLoadEnd()
+frames(3)
+local pausedGrid = packets("weather_grid", pausedMark)
+check(#pausedGrid == 1 and anyContains(pausedGrid, "Senaki-Kolkhi"), "paused start publishes airfield weather")
+check(anyContains(packets("drawings", pausedMark), "CAP zone"), "paused start publishes zones")
+local relayRestart = #SENT + 1
+frames(50, 1)
+check(#packets("weather_grid", relayRestart) == 0, "paused full snapshots do not repeatedly scan weather")
+frames(12, 1)
+check(#packets("weather_grid", relayRestart) == 1, "a relay restarted while paused recovers the grid")
+check(anyContains(packets("drawings", relayRestart), "CAP zone"), "a paused relay recovers drawings")
+DCS.getPause = function() return false end
+frames(10)
+check(#packets("weather_grid", relayRestart) == 1, "unpause shares the refresh timer")
+
+local activeReload = #SENT + 1
+CALLBACKS.onMissionLoadEnd()
+frames(4)
+check(#packets("weather_grid", activeReload) == 1, "an active reload sends new weather without waiting a minute")
+local pauseAgain = #SENT + 1
+DCS.getPause = function() return true end
+frames(10)
+check(#packets("weather_grid", pauseAgain) == 0, "pausing does not duplicate a freshly sent grid")
+
 print(string.format("%d checks, %d failed", checks, failures))
 if failures > 0 then
     if os and os.exit then os.exit(1) end

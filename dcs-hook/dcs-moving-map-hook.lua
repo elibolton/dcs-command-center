@@ -1939,7 +1939,7 @@ local lastGround   = 0
 local lastMeta     = 0
 local lastStatic   = 0
 local lastDetect   = 0
-local lastDrawing  = 0
+local lastDrawing
 local lastFoothold = 0
 local lastEvent    = 0
 local lastPausedFull = 0
@@ -2043,7 +2043,7 @@ local function ensureMissionInjected()
         missionInjected = true
         lastInjectErr = nil
         logInfo("Mission collector injected into the scripting engine (via a_do_script).")
-        lastDrawing = 0 -- send drawings and weather as soon as the collector is in
+        lastDrawing = nil -- first eligible frame, even if process uptime is under a minute
         return true
     else
         local errMsg = "Mission collector inject failed (ok=" .. tostring(ok) .. "): " .. tostring(res)
@@ -2270,6 +2270,15 @@ local function pushCategory(msgType, fnCall, extraFields)
             missionInjected = false
         end
     end
+end
+
+-- The relay can restart while DCS is paused. Refresh on real time in both modes.
+local function pushMapLayersIfDue(now)
+    if lastDrawing and now - lastDrawing < cfg.drawingInterval then return false end
+    lastDrawing = now
+    pushCategory("drawings", "(_G.__DCSMovingMap.getDrawings and _G.__DCSMovingMap.getDrawings(20) or '[]')")
+    pushCategory("weather_grid", "(_G.__DCSMovingMap.getWindGrid and _G.__DCSMovingMap.getWindGrid() or '[]')")
+    return true
 end
 
 -- Check every supplied identifier on the same roster entry. A callsign is never a player number.
@@ -2707,7 +2716,7 @@ function callbacks.onMissionLoadEnd()
     missionInjected = false
     lastInjectErr = nil
     lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent, lastPausedFull = 0, 0, 0, 0, 0, 0, 0, 0
-    lastDetect, lastDrawing = 0, 0
+    lastDetect, lastDrawing = 0, nil
 
     local okMf, missionFile = pcall(DCS.getMissionFilename)
     sendJsonPacket({
@@ -2805,6 +2814,9 @@ frameBody = function()
             pushCategory("airbases", "_G.__DCSMovingMap.getAirbases(" .. tostring(cfg.batchSize) .. ")")
             pushCategory("marks", "_G.__DCSMovingMap.getMarks(" .. tostring(cfg.batchSize) .. ")")
             pushFoothold()
+        elseif missionInjected then
+            -- Keep the wind scan off the frame that scans all ground units.
+            pushMapLayersIfDue(now)
         end
         return
     end
@@ -2863,13 +2875,7 @@ frameBody = function()
         pushCategory("detections", "(_G.__DCSMovingMap.getDetections and _G.__DCSMovingMap.getDetections(40) or '[]')")
     end
 
-    -- Drawings, trigger zones and the wind grid change rarely: once a minute (and right after a mission load)
-    if not heavyDone and now - lastDrawing >= cfg.drawingInterval then
-        heavyDone = true
-        lastDrawing = now
-        pushCategory("drawings", "(_G.__DCSMovingMap.getDrawings and _G.__DCSMovingMap.getDrawings(20) or '[]')")
-        pushCategory("weather_grid", "(_G.__DCSMovingMap.getWindGrid and _G.__DCSMovingMap.getWindGrid() or '[]')")
-    end
+    if not heavyDone then heavyDone = pushMapLayersIfDue(now) end
 
     if not heavyDone and now - lastFoothold >= cfg.footholdInterval then
         lastFoothold = now

@@ -74,7 +74,9 @@ the work that is due:
 | Foothold | every 4 s | zones, credits, JTACs, CSAR, side missions, crates, support radios |
 | Events | every 0.5 s | shots, hits, kills, takeoffs, landings, ejections, crashes |
 | Detections | every 5 s | which units each side's radars, eyes and datalinks currently see |
-| Drawings and wind | every 60 s | the mission editor's drawings, trigger zones, wind at four altitudes |
+| Drawings and wind | on the first available frame and every 60 s, including while paused | mission drawings, trigger zones, airfield reports and wind at four altitudes |
+
+A relay restarted while DCS is paused can receive the basic mission weather before the airfield reports. Allow one full drawing interval for the map and `/atis` to repopulate. If they remain empty, verify that the updated hook is installed and that DCS has restarted since installation. Older protocol 4 builds skip these reports while paused.
 
 All of these are set in the hook's config file. Units go out in batches of 20 per packet, so every UDP
 packet stays small.
