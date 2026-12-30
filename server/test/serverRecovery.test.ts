@@ -90,7 +90,12 @@ describe('starting and stopping servers', () => {
     expect(status().state).toBe('crashed');
   });
 
-  it('gives up after a run of quick crashes, until someone starts the server', async () => {
+  it('gives up after a run of quick crashes, until someone starts the server', async ({ onTestFinished }) => {
+    // One simulated day fires the 3-second CPU sampler 28,800 times. Keep the
+    // real timer schedule and avoid querying the host on every simulated tick.
+    const sample = os.cpus();
+    const cpus = vi.spyOn(os, 'cpus').mockReturnValue(sample);
+    onTestFinished(() => { cpus.mockRestore(); });
     await mgr.startServer('s1');
     for (const delay of RECOVERY_DELAYS_MS) {
       const before = launches();
