@@ -34,6 +34,37 @@ it('counts a host-only DCS heartbeat as zero and uses the same roster for cards 
   expect(field.value).not.toMatch(/601|602_2|Server/);
 });
 
+it('keeps protocol 4 map, Discord and stop counts aligned across a complete seat change', () => {
+  const state = new WorldStateManager();
+  const serverManager = {
+    getConfigs: () => [],
+    listStatuses: () => [{ serverId: 's', serverName: 'Training' }],
+  } as never;
+  const host = { id: 1, name: 'Server', coalition: 'neutral' as const };
+  const spectator = { id: 2, name: 'Ghost', coalition: 'neutral' as const, slot: '0' };
+  const pilot = { ...spectator, coalition: 'blue' as const, slot: '601', aircraft: 'F-16C' };
+  const steps = [
+    { players: [host], seats: [] },
+    { players: [host, spectator], seats: ['Spectator'] },
+    { players: [host, pilot], seats: ['F-16C'] },
+    { players: [host], seats: [] },
+  ];
+  for (const [index, { players, seats }] of steps.entries()) {
+    state.ingestPacket({
+      v: 4, type: 'meta', seq: index + 1, missionSession: 10,
+      serverId: 's', serverName: 'Training', players,
+    });
+    const snapshot = state.getSnapshot('s')!;
+    expect(snapshot.summary.playerCount).toBe(seats.length);
+    expect(snapshot.players.map(p => p.seatLabel)).toEqual(seats);
+    const card = buildServerStatusEmbed(snapshot, 'https://example.test').toJSON().fields![0];
+    expect(card.name).toBe(`Pilots (${seats.length})`);
+    expect(card.value).not.toContain('Server');
+    if (seats.length) expect(card.value).toContain(seats[0]);
+    expect(impact({ state, serverManager }, 'stop', 's')?.lines[0]).toContain(`Pilots: ${seats.length}`);
+  }
+});
+
 it('rejects invalid durations at storage and synchronizes normalized bans with exact expiration', () => {
   const db = new CommandDatabase(':memory:');
   try {

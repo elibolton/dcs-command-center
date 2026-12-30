@@ -40,6 +40,10 @@ jobs:
         if: runner.os == 'Linux'
         run: lua5.1 dcs-hook/test/hook_test.lua dcs-hook/dcs-moving-map-hook.lua
 
+      - name: Measure synthetic weapon collector cost with and without prediction
+        if: runner.os == 'Linux'
+        run: lua5.1 dcs-hook/test/weapon_benchmark.lua
+
       - name: Run unit tests
         run: npm test
 
