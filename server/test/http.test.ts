@@ -23,7 +23,9 @@ describe('Command Center process survives hostile input', () => {
   const base = `http://127.0.0.1:${port}`;
 
   beforeAll(async () => {
-    fs.writeFileSync(path.join(tmp, 'servers.json'), '[]');
+    fs.writeFileSync(path.join(tmp, 'servers.json'), JSON.stringify(['one', 'two'].map(serverId => ({
+      serverId, serverName: serverId, simulated: true, commandPort: 41235,
+    }))));
     // node --import tsx works the same on Windows (where .bin/tsx is a .cmd shim spawn can't run)
     proc = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
       cwd: serverDir,
@@ -65,6 +67,78 @@ describe('Command Center process survives hostile input', () => {
   });
 
   const alive = async () => (await fetch(`${base}/api/health`)).status === 200;
+
+  it('audits admin outcomes without request secrets and revokes a separate login', async () => {
+    const login = async () => {
+      const res = await fetch(`${base}/api/admin/login`, { method: 'POST', body: JSON.stringify({ password: 'correct horse' }) });
+      return { Authorization: `Bearer ${(await res.json()).token}` };
+    };
+    const headers = await login(), other = await login();
+    const extensions=base+'/api/admin/v1/extensions';
+    expect((await fetch(extensions)).status).toBe(401);
+    expect((await fetch(extensions,{method:'POST',body:'{}'})).status).toBe(401);
+    expect(await (await fetch(extensions,{headers})).json()).toMatchObject({api:1,items:[]});
+    const flights = base + '/api/admin/flights?serverId=one';
+    expect((await fetch(flights)).status).toBe(401);
+    expect((await fetch(flights,{headers})).status).toBe(200);
+    const url = base + '/api/admin/history';
+    expect((await fetch(url)).status).toBe(401);
+    const before = await (await fetch(url, { headers: other })).json();
+    const id = before.sessions.find((s: { id: string }) => before.current.endsWith(s.id.slice(0,10))).id;
+    expect((await fetch(base+'/api/admin/sessions', { method:'DELETE', headers, body:JSON.stringify({id, token:'private-value'}) })).status).toBe(200);
+    expect((await fetch(url, { headers:other })).status).toBe(401);
+    const after = await (await fetch(url+'?q=sessions', { headers })).json();
+    expect(after.actions[0]).toMatchObject({ action:'DELETE sessions', outcome:'Accepted', actor:after.current });
+    expect(JSON.stringify(after)).not.toContain('private-value');
+    expect(JSON.stringify(after)).not.toContain(other.Authorization.slice(7));
+  });
+
+  it('requires an admin-bound, single-use confirmation for the precise action', async () => {
+    const login = async () => {
+      const response = await fetch(`${base}/api/admin/login`, { method: 'POST', body: JSON.stringify({ password: 'correct horse' }) });
+      return { Authorization: `Bearer ${(await response.json()).token}` };
+    };
+    const headers = await login();
+    const post = (confirmationToken?: string, action = 'restart_mission', auth = headers, server = 'one') =>
+      fetch(`${base}/api/admin/servers/${server}/action`, {
+        method: 'POST', headers: auth, body: JSON.stringify({ action, confirmationToken }),
+      });
+    const review = async () => {
+      const response = await post();
+      expect(response.status).toBe(409);
+      const { confirmation } = await response.json();
+      expect(confirmation.lines[0]).toContain('Pilots');
+      return confirmation.token;
+    };
+    const token = await review();
+    expect((await post(token)).status).toBe(200);
+    expect((await post(token)).status).toBe(409);
+    expect((await post(await review(), 'stop')).status).toBe(409);
+    expect((await post(await review(), undefined, await login())).status).toBe(409);
+    expect((await post(await review(), undefined, headers, 'two')).status).toBe(409);
+    const update = await fetch(`${base}/api/admin/dcs-update`, { method: 'POST', headers });
+    expect((await update.json()).confirmation.lines).toHaveLength(2);
+  });
+
+  it('requires an explicit permanent choice and handles mixed-case ban IDs', async () => {
+    const login = await fetch(`${base}/api/admin/login`, { method: 'POST', body: JSON.stringify({ password: 'correct horse' }) });
+    const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+    const url = `${base}/api/admin/bans`;
+    const ucid = 'A'.repeat(32);
+    const ban = (params: object) => fetch(url, { method: 'POST', headers, body: JSON.stringify({ ucid, ...params }) });
+    for (const invalid of [{}, { durationHours: null }, { durationHours: 0 }, { durationHours: -1 },
+      { durationHours: '1' }, { permanent: true, durationHours: 1 }]) expect((await ban(invalid)).status).toBe(400);
+    const temp = await (await ban({ durationHours: 0.00001 })).json();
+    expect(temp.ban.ucid).toBe(ucid.toLowerCase());
+    await new Promise(r => setTimeout(r, 70));
+    const list = async () => (await (await fetch(`${base}/api/admin/overview?sections=moderation`, { headers })).json()).bans;
+    expect(await list()).toEqual([]);
+    const forever = await (await ban({ permanent: true })).json();
+    expect(forever.ban.expiresAt).toBeNull();
+    expect(await list()).toHaveLength(1);
+    expect((await (await fetch(`${url}/${ucid}`, { headers, method: 'DELETE' })).json()).ok).toBe(true);
+    expect(await list()).toEqual([]);
+  });
 
   it('survives an invalid Host header', async () => {
     await new Promise<void>((resolve) => {
@@ -131,6 +205,9 @@ describe('Command Center process survives hostile input', () => {
 
   it('locks every admin and setup route, and never takes the password itself as a credential', async () => {
     const routes: Array<[string, string]> = [
+      ['POST','/api/admin/coalitions'],
+      ...['mission-preset','hosts','radio','integrations','extensions'].flatMap(resource=>
+        ['GET','POST'].map(method=>[method,'/api/admin/v1/'+resource] as [string,string])),
       ['GET', '/api/admin/players'],
       ['GET', '/api/admin/overview'],
       ['POST', '/api/admin/logout'],
@@ -173,6 +250,7 @@ describe('Command Center process survives hostile input', () => {
 
   it('sends hardening headers and never serves the password-protected feed over the WebSocket for a password', async () => {
     const res = await fetch(`${base}/api/health`);
+    expect(await res.clone().json()).toHaveProperty('revision');
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'self'");
     const { WebSocket } = await import('ws');
@@ -189,8 +267,33 @@ describe('Command Center process survives hostile input', () => {
     expect(reply.admin).toBe(false);
   });
 
-  it('answers junk query values without a server error', async () => {
-    expect((await fetch(`${base}/api/stats/leaderboard?limit=abc`)).status).toBe(200);
+  it('rejects malformed parameters and unknown targets before dispatch', async () => {
+    const login = await fetch(`${base}/api/admin/login`, { method: 'POST', body: JSON.stringify({ password: 'correct horse' }) });
+    const headers = { Authorization: `Bearer ${(await login.json()).token}` };
+    for (const route of ['stats/leaderboard?limit=abc', 'stats/leaderboard?metric=constructor',
+      'stats/combat?limit=1.2', 'stats/combat?limit=1&limit=2', 'stats/pilot?q=', 'replay', 'replay?serverId=one&from=1',
+      'replay?serverId=one&from=30&to=10', 'replay?serverId=one&from=NaN&to=10',
+      'admin/logs/one?lines=1.5', 'admin/players', 'admin/overview?sections=nonsense']) {
+      const response = await fetch(`${base}/api/${route}`, { headers });
+      expect(response.status, route).toBe(400);
+      expect((await response.json()).error).toBeTruthy();
+    }
+    for (const [route, body, status] of [
+      ['servers/unknown/action', { action: 'restart' }, 404],
+      ['servers/one/action', { action: 'toggle_autostart', value: 'false' }, 400],
+      ['scheduler/one', { autoUpdateHourUtc: 24 }, 400],
+      ['scheduler/one',{dailyRestart:{time:'25:00',timeZone:'UTC',windowMinutes:10,warningMinutes:[]}},400],
+      ['chat', { serverId: 'one', message: {} }, 400],
+      ['kick', { serverId: 'one' }, 400],
+      ['missions/one/upload', {}, 400],
+      ['missions/one/load', { filename: [] }, 400],
+      ['server-messages/announce', { serverId: 'one', text: [] }, 400],
+      ['chat', { serverId: 'unknown', message: 'test' }, 404],
+    ] as const) {
+      const res = await fetch(`${base}/api/admin/${route}`, { headers, method: 'POST', body: JSON.stringify(body) });
+      expect(res.status, route).toBe(status);
+    }
+    expect((await fetch(`${base}/api/stats/leaderboard?limit=5`)).status).toBe(200);
   });
 
   // Windows has no SIGTERM: kill() there ends the process outright
@@ -212,21 +315,24 @@ describe('command acknowledgements', () => {
     bridge.registerTarget({ serverId: 's1', serverName: 'S', commandHost: '127.0.0.1', commandPort: hookPort });
     let silent = false;
     hook.on('message', (raw) => {
-      const cmd = JSON.parse(raw.toString()) as { cmdId: string; target: string };
+      const cmd = JSON.parse(raw.toString()) as { cmdId: string; targetName: string };
+      expect(cmd).toMatchObject({ serverId: 's1', command: 'kick' });
+      expect(cmd).not.toHaveProperty('action');
       if (silent) return; // simulate an old hook that does not ack
-      bridge.handleAck('s1', { cmdId: cmd.cmdId, ok: cmd.target === 'Bob', detail: `Player not found: ${cmd.target}` });
+      bridge.handleAck('s1', { cmdId: cmd.cmdId, ok: cmd.targetName === 'Bob', detail: `Player not found: ${cmd.targetName}` });
     });
 
-    const found = await bridge.sendCommandAcked('s1', { action: 'kick', target: 'Bob' });
-    expect(found).toMatchObject({ ok: true, acked: true });
+    const found = await bridge.sendCommandAcked('s1', { action: 'kick', targetName: 'Bob' });
+    expect(found).toMatchObject({ ok: true, acked: true, outcome: 'accepted' });
 
-    const missing = await bridge.sendCommandAcked('s1', { action: 'kick', target: 'Nobody' });
+    const missing = await bridge.sendCommandAcked('s1', { action: 'kick', targetName: 'Nobody' });
     expect(missing).toMatchObject({ ok: false, acked: true, detail: 'Player not found: Nobody' });
 
     silent = true;
-    const unconfirmed = await bridge.sendCommandAcked('s1', { action: 'kick', target: 'Bob' }, 200);
+    const unconfirmed = await bridge.sendCommandAcked('s1', { action: 'kick', targetName: 'Bob' }, 200);
     expect(unconfirmed.ok).toBe(true);
     expect(unconfirmed.acked).toBe(false);
+    expect(unconfirmed.outcome).toBe('unconfirmed');
 
     hook.close();
     bridge.close();

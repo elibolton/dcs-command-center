@@ -43,6 +43,7 @@ export interface RouteContext {
   serverMessenger: ServerMessenger;
   missionEditor: MissionEditor;
   missionTools: MissionTools;
+  playlist?: import('../playlist.js').Playlist;
   missionVotes: MissionVoteManager;
   realWeather: RealWeatherService;
   modManager: ModManager;

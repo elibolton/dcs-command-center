@@ -1,3 +1,4 @@
+import { unitName } from '../lib/display';
 import { useState } from 'react';
 import { Ban, Eye, ShieldAlert, ShieldBan, Trash2, UserMinus, Users } from 'lucide-react';
 import type { BanRecord, InfractionRecord, PlayerInfo, WatchlistRecord } from '../types';
@@ -7,9 +8,9 @@ interface AdminModerationTabProps {
   bans: BanRecord[];
   watchlist: WatchlistRecord[];
   infractions: InfractionRecord[];
-  onKick: (target: string, serverId?: string) => Promise<void>;
-  onSpectate: (target: string, serverId?: string) => Promise<void>;
-  onAddBan: (ucid: string, name: string, reason: string, hours: number) => Promise<boolean>;
+  onKick: (target: PlayerInfo) => Promise<void>;
+  onSpectate: (target: PlayerInfo) => Promise<void>;
+  onAddBan: (ucid: string, name: string, reason: string, hours: number | null) => Promise<boolean>;
   onRemoveBan: (ucid: string) => Promise<void>;
   onAddWatch: (ucid: string, name: string, note: string) => Promise<boolean>;
   onRemoveWatch: (ucid: string) => Promise<void>;
@@ -31,16 +32,17 @@ export function AdminModerationTab({
   const [banUcid, setBanUcid] = useState('');
   const [banName, setBanName] = useState('');
   const [banReason, setBanReason] = useState('');
-  const [banHours, setBanHours] = useState<string>('0');
+  const [banHours, setBanHours] = useState<string>('24');
   const [watchUcid, setWatchUcid] = useState('');
   const [watchName, setWatchName] = useState('');
   const [watchNote, setWatchNote] = useState('');
 
   const submitBan = async () => {
-    if (await onAddBan(banUcid, banName, banReason, Number(banHours))) {
+    if (await onAddBan(banUcid, banName, banReason, banHours === 'permanent' ? null : Number(banHours))) {
       setBanUcid('');
       setBanName('');
       setBanReason('');
+      setBanHours('24');
     }
   };
   const submitWatch = async () => {
@@ -71,7 +73,7 @@ export function AdminModerationTab({
                 <div className="min-w-0">
                   <span className="font-bold text-slate-100">{p.name}</span>{' '}
                   <span className="break-all font-mono text-[11px] text-slate-400">
-                    {p.slot || p.coalition} {p.ucid ? `· ${p.ucid}` : ''}
+                    {unitName(p.seatLabel || p.coalition)} {p.ucid ? `· ${p.ucid}` : ''}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -84,13 +86,13 @@ export function AdminModerationTab({
                     Watch
                   </button>
                   <button
-                    onClick={() => void onSpectate(p.name)}
+                    onClick={() => void onSpectate(p)}
                     className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300"
                   >
                     Spec
                   </button>
                   <button
-                    onClick={() => void onKick(p.name)}
+                    onClick={() => void onKick(p)}
                     className="flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-bold text-amber-200"
                   >
                     <UserMinus className="h-2.5 w-2.5" /> Kick
@@ -138,11 +140,12 @@ export function AdminModerationTab({
               className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100"
             />
             <select
+              aria-label="Ban duration"
               value={banHours}
               onChange={(e) => setBanHours(e.target.value)}
               className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-200"
             >
-              <option value="0">Permanent</option>
+              <option value="permanent">Permanent</option>
               <option value="1">1 hour</option>
               <option value="24">24 hours</option>
               <option value="168">7 days</option>

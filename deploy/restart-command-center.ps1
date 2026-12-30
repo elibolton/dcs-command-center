@@ -7,15 +7,19 @@
 # the Command Center finds them again when it starts.
 #
 #   .\deploy\restart-command-center.ps1             restart it
-#   .\deploy\restart-command-center.ps1 -StopOnly   stop it (start again with Start-ScheduledTask)
+#   .\deploy\restart-command-center.ps1 -StopOnly   stop it
+#   .\deploy\restart-command-center.ps1 -Start      start only if stopped
 #
 # Used by deploy\self-update.ps1. Run as the user the task runs as, or as Administrator.
 # =============================================================================
 param(
+    [switch]$Start,
     [switch]$StopOnly,
     [string]$TaskName = "DCSCommandCenter"
 )
 
+$ErrorActionPreference = 'Stop'
+if ($Start -and $StopOnly) { throw 'Choose either -Start or -StopOnly.' }
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Entry = (Join-Path $RepoRoot "server\dist\index.js").ToLowerInvariant()
 
@@ -31,7 +35,11 @@ function Get-TaskState {
     return ""
 }
 
-$procs = Get-AppProcesses
+$procs = @(Get-AppProcesses)
+if ($Start -and $procs.Count) {
+    Write-Output 'Command Center is already running.'
+    return
+}
 if ($procs.Count -eq 0) {
     Write-Output "The Command Center isn't running."
 }
@@ -40,16 +48,16 @@ foreach ($p in $procs) {
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-# Wait for it to exit, and for Windows to see the task's program has ended
+# Wait only for Node. DCS may keep the task alive.
 for ($i = 0; $i -lt 20; $i++) {
-    if ((Get-AppProcesses).Count -eq 0 -and (Get-TaskState) -ne "Running") { break }
+    if (@(Get-AppProcesses).Count -eq 0) { break }
     Start-Sleep -Seconds 1
 }
-if ((Get-AppProcesses).Count -gt 0) {
-    Write-Output "WARNING: the Command Center's node.exe is still running after 20 seconds."
+if (@(Get-AppProcesses).Count -gt 0) {
+    throw "The Command Center's node.exe is still running after 20 seconds."
 }
 
-if ($StopOnly) { exit 0 }
+if ($StopOnly) { return }
 
 if ((Get-TaskState) -eq "Running") {
     # Windows still counts the task as running, because DCS servers it started are still going. A plain
@@ -58,14 +66,24 @@ if ((Get-TaskState) -eq "Running") {
     Write-Output "The task still counts as running (its DCS servers are); starting a new Command Center alongside."
     $task = Get-ScheduledTask -TaskName $TaskName
     $previous = $task.Settings.MultipleInstances
-    $task.Settings.MultipleInstances = "Parallel"
-    $task | Set-ScheduledTask | Out-Null
-    Start-ScheduledTask -TaskName $TaskName
-    Start-Sleep -Seconds 3
-    $task = Get-ScheduledTask -TaskName $TaskName
-    $task.Settings.MultipleInstances = $previous
-    $task | Set-ScheduledTask | Out-Null
+    try {
+        $task.Settings.MultipleInstances = "Parallel"
+        $task | Set-ScheduledTask | Out-Null
+        Start-ScheduledTask -TaskName $TaskName
+        Start-Sleep -Seconds 3
+    } finally {
+        $task = Get-ScheduledTask -TaskName $TaskName
+        $task.Settings.MultipleInstances = $previous
+        $task | Set-ScheduledTask | Out-Null
+    }
 } else {
     Start-ScheduledTask -TaskName $TaskName
 }
-Write-Output "Started the $TaskName task."
+for ($i = 0; $i -lt 20; $i++) {
+    if (@(Get-AppProcesses).Count) {
+        Write-Output "Started the $TaskName task."
+        return
+    }
+    Start-Sleep -Seconds 1
+}
+throw "Task $TaskName did not launch $Entry. Check Task Scheduler history and the logged-on account."

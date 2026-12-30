@@ -38,3 +38,28 @@ function Get-CommitVerdict([string]$repo, [string]$commit) {
         return "unknown"
     }
 }
+
+# Guided Setup writes PORT='8090'. Only a missing setting should fall back to 8080.
+function Get-CommandCenterHealthUrl([string]$Root) {
+    $port = 8080
+    $file = Join-Path $Root '.env'
+    if (Test-Path -LiteralPath $file) {
+        foreach ($line in (Get-Content -LiteralPath $file)) {
+            if ($line -notmatch '^\s*PORT\s*=') { continue }
+            if ($line -notmatch '^\s*PORT\s*=\s*(["'']?)(\d{1,5})\1\s*(?:#.*)?$') {
+                throw 'Invalid PORT in .env'
+            }
+            $port = [int]$Matches[2]
+            if ($port -lt 1 -or $port -gt 65535) { throw 'Invalid PORT in .env' }
+        }
+    }
+    return "http://127.0.0.1:$port/api/health"
+}
+
+function Test-CommandCenterResponse($Response, [string]$Revision) {
+    if ($Response.StatusCode -ne 200) { return $false }
+    try {
+        $body = $Response.Content | ConvertFrom-Json -ErrorAction Stop
+        return ($Revision -match '^[0-9a-f]{40}$' -and $body.revision -ceq $Revision -and $body.ok -eq $true -and $null -ne $body.udpPort -and $null -ne $body.wsClients -and $null -ne $body.udpStats)
+    } catch { return $false }
+}

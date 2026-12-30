@@ -1,3 +1,6 @@
+import { DailySchedule } from './DailySchedule';
+import { DisplayContext, unitName, windSpeed } from '../lib/display';
+import { useContext } from 'react';
 import type { MouseEvent } from 'react';
 import {
   Activity,
@@ -18,12 +21,12 @@ import {
   Square,
   Users,
 } from 'lucide-react';
-import type { ManagedServerStatus, ScheduleStatus, ServerLiveDetails } from '../types';
+import type { PlayerInfo, ManagedServerStatus, ScheduleStatus, ServerLiveDetails } from '../types';
 import { CpuAffinityControl } from './CpuAffinityControl';
 import { type DiscordChannelList, DiscordChannelPicker } from './DiscordChannelPicker';
 
 /** The hook protocol this build expects (`PROTOCOL_VERSION` in dcs-moving-map-hook.lua) */
-const CURRENT_HOOK_PROTOCOL = 2;
+const CURRENT_HOOK_PROTOCOL = 4;
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -57,9 +60,9 @@ export interface ServerCardProps {
   authHeaders: () => Record<string, string>;
   onCpuSaved: (detail: string) => void;
   onAction: (action: string, extra?: Record<string, unknown>) => void;
-  onSchedule: (patch: Record<string, unknown>) => void;
+  onSchedule: (patch: Record<string, unknown>) => void | Promise<boolean>;
   onQueueRestart: (cancel: boolean) => void;
-  onModerate: (kind: 'kick' | 'spectate', name: string) => void;
+  onModerate: (kind: 'kick' | 'spectate', player: PlayerInfo) => void;
   onOpenOnMap?: () => void;
 }
 
@@ -83,6 +86,7 @@ export function ServerCard({
   onModerate,
   onOpenOnMap,
 }: ServerCardProps) {
+  const { metric } = useContext(DisplayContext);
   const uptimeMin = s.startedAt ? Math.floor((Date.now() - s.startedAt) / 60000) : 0;
   const fps = details?.simFps ?? simFps;
   const settings = details?.settings ?? null;
@@ -91,10 +95,8 @@ export function ServerCard({
   const playerCount = details?.playerCount ?? 0;
   const playersList = details?.players ?? [];
   const missionList = settings?.missionList ?? [];
-  // The host itself counts as one connected player
-  const realPlayers = Math.max(0, playerCount - 1);
   // DCS pauses an empty mission on its own; that is idle, not a problem
-  const idle = isPaused && details?.online && realPlayers === 0;
+  const idle = isPaused && details?.online && playerCount === 0;
   const stateLabel = idle ? 'Idle · no players' : isPaused && details?.online ? 'Paused' : s.state;
   const stateBadge = idle
     ? 'bg-slate-700/40 text-slate-300 border-slate-600'
@@ -196,13 +198,13 @@ export function ServerCard({
             <span className="flex items-center gap-1">
               <Clock className="h-3 w-3 text-slate-500" />
               {details?.online
-                ? `${formatClock(details.startTime + details.missionTime)} (T+${formatDurationHm(details.missionTime)})`
+                ? `${formatClock(details.startTime + details.missionTime)} L (T+${formatDurationHm(details.missionTime)})`
                 : settings?.pauseMode || 'Offline'}
             </span>
             {details?.weather && (
               <span className="flex items-center gap-1 text-slate-300">
                 <Cloud className="h-3 w-3 text-sky-400" />
-                {Math.round(details.weather.tempC)}°C · {details.weather.windDir}°/{Math.round(details.weather.windKts)}kt
+                {Math.round(details.weather.tempC)}°C · {details.weather.windDir}°/{windSpeed(details.weather.windKts,metric)}
               </span>
             )}
           </div>
@@ -254,7 +256,7 @@ export function ServerCard({
           {(() => {
             // The Command Center copies the map hook into each server by itself; DCS loads it on restart
             const olderRunning =
-              details?.hookProtocol !== undefined && details.hookProtocol < CURRENT_HOOK_PROTOCOL;
+              !s.simulated && details?.online && (details.hookProtocol ?? 0) < CURRENT_HOOK_PROTOCOL;
             const file = s.hookFile;
             if (file?.state === 'error') {
               return (
@@ -269,6 +271,8 @@ export function ServerCard({
                 : null;
               return (
                 <div role="note" className="col-span-full rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-200">
+                  {olderRunning && ((details?.hookProtocol ?? 0) < 3
+                    ? 'Commands require protocol 3. ' : 'Protocol 4 adds pilot identity, event categories and hook timing. ')}
                   {file?.state === 'current' || file?.state === 'updated'
                     ? `A new map hook was installed${when ? ` (${when})` : ''}. Restart this server to load it.`
                     : 'This server runs an older map hook. Copy the new dcs-moving-map-hook.lua into its Scripts\\Hooks folder and restart it.'}
@@ -366,20 +370,20 @@ export function ServerCard({
                       <span className="truncate font-semibold text-slate-100">{p.name}</span>
                     </div>
                     <div className="font-mono text-[11px] text-slate-500">
-                      {p.slot || 'Spectator'}
+                      {unitName(p.seatLabel || 'Unknown slot')}
                       {typeof p.ping === 'number' && p.ping > 0 ? ` · ${p.ping}ms` : ''}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
                     <button
-                      onClick={() => onModerate('spectate', p.name)}
+                      onClick={() => onModerate('spectate', p)}
                       className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-bold text-amber-200 hover:bg-amber-500/25"
                       title="Move to Spectators" aria-label="Move to Spectators"
                     >
                       Spec
                     </button>
                     <button
-                      onClick={() => onModerate('kick', p.name)}
+                      onClick={() => onModerate('kick', p)}
                       className="rounded border border-red-500/40 bg-red-500/15 px-1.5 py-0.5 text-[11px] font-bold text-red-200 hover:bg-red-500/25"
                       title="Kick Pilot" aria-label="Kick Pilot"
                     >
@@ -426,6 +430,8 @@ export function ServerCard({
           </div>
         )}
 
+        <details className="rounded border border-slate-800 p-2">
+          <summary className="cursor-pointer text-xs font-bold text-slate-200">Settings</summary>
         <div className="space-y-1 pt-0.5">
           {!external && (<>
           <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
@@ -483,6 +489,14 @@ export function ServerCard({
             channels={discordChannels}
             onChange={(v) => onAction('set_discord_log', { value: v })}
           />
+          <DiscordChannelPicker
+            label="Discord status"
+            title="Where to update the public server card. Remove any obsolete card in the old channel."
+            offLabel="Shared status"
+            value={s.discordStatusChannelId}
+            channels={discordChannels}
+            onChange={value=>onAction('set_discord_status',{value})}
+          />
           <CpuAffinityControl
             server={s}
             cpuCount={cpuCount}
@@ -492,10 +506,12 @@ export function ServerCard({
           />
         </div>
 
-        {/* Per-Server Scheduler Controls */}
+        </details>
         {sched && !external && (
-          <div className="rounded border border-slate-800 bg-slate-950/60 p-2 space-y-1.5 text-[11px]">
-            <div className="flex items-center justify-between gap-2">
+          <details className="rounded border border-slate-800 bg-slate-950/60 p-2 space-y-1.5 text-[11px]">
+            <summary className="cursor-pointer text-xs font-bold text-slate-200">Schedule {sched.pendingRestart ? '· Restart pending' : ''}</summary>
+            <DailySchedule key={JSON.stringify(sched.dailyRestart)} status={sched} save={onSchedule} />
+            {!sched.dailyRestart && <div className="flex items-center justify-between gap-2">
               <span className="text-slate-400">Auto-Restart Every:</span>
               <select
                 value={sched.restartIntervalHours}
@@ -504,6 +520,9 @@ export function ServerCard({
                 }
                 className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
               >
+                {![0, 4, 6, 8, 12, 24].includes(sched.restartIntervalHours) && (
+                  <option value={sched.restartIntervalHours}>{sched.restartIntervalHours} hours</option>
+                )}
                 <option value={0}>Disabled</option>
                 <option value={4}>4 hours</option>
                 <option value={6}>6 hours</option>
@@ -511,7 +530,7 @@ export function ServerCard({
                 <option value={12}>12 hours</option>
                 <option value={24}>24 hours</option>
               </select>
-            </div>
+            </div>}
             <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
                 <input
@@ -524,7 +543,7 @@ export function ServerCard({
                 />
                 Wait until empty
               </label>
-              {sched.pendingRestart ? (
+              {sched.executing ? <span role="status">Restarting…</span> : sched.pendingRestart ? (
                 <button
                   onClick={() => onQueueRestart(true)}
                   className="rounded bg-amber-500/25 border border-amber-400/50 px-1.5 py-0.5 text-[11px] font-bold text-amber-200 hover:bg-amber-500/35"
@@ -540,7 +559,12 @@ export function ServerCard({
                 </button>
               )}
             </div>
-          </div>
+            {sched.retryAt && <div className="text-amber-300">Retry after {new Date(sched.retryAt).toLocaleString(undefined, { timeZoneName: 'short' })}</div>}
+            {sched.nextRestartAt && !sched.pendingRestart && !sched.executing && (
+              <div className="text-slate-400">Next restart due {new Date(sched.nextRestartAt).toLocaleString(undefined, { timeZoneName: 'short' })}</div>
+            )}
+            {sched.lastResult && <div className="break-words text-slate-300">Last result · {sched.lastResult}</div>}
+          </details>
         )}
       </div>
 
@@ -548,11 +572,6 @@ export function ServerCard({
       {(() => {
         const busy = s.state === 'starting' || s.state === 'stopping' || s.state === 'updating';
         const running = s.state === 'running';
-        const confirmIfPlayers = (what: string) =>
-          realPlayers === 0 ||
-          window.confirm(
-            `${realPlayers} player${realPlayers === 1 ? ' is' : 's are'} on ${s.serverName}. ${what} anyway?`
-          );
         const closeMenu = (e: MouseEvent<HTMLElement>) => e.currentTarget.closest('details')?.removeAttribute('open');
         const btn = 'flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50';
         return (
@@ -569,14 +588,14 @@ export function ServerCard({
             ) : running ? (
               <>
                 <button
-                  onClick={() => confirmIfPlayers('Restart') && onAction('restart')}
+                  onClick={() => onAction('restart')}
                   className={`${btn} flex-1 bg-slate-800 text-slate-100 hover:bg-slate-700`}
                   title="Restart DCS_server.exe" aria-label="Restart DCS_server.exe"
                 >
                   <RotateCcw className="h-3.5 w-3.5" /> Restart
                 </button>
                 <button
-                  onClick={() => confirmIfPlayers('Stop the server') && onAction('stop')}
+                  onClick={() => onAction('stop')}
                   className={`${btn} text-red-300 hover:bg-red-500/15`}
                   title="Stop DCS_server.exe" aria-label="Stop DCS_server.exe"
                 >
@@ -604,7 +623,7 @@ export function ServerCard({
                   disabled={!details?.online}
                   onClick={(e) => {
                     closeMenu(e);
-                    if (confirmIfPlayers('Reload the mission')) onAction('restart_mission');
+                    onAction('restart_mission');
                   }}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-40"
                 >

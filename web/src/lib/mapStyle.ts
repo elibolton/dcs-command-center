@@ -174,12 +174,13 @@ export function iconForUnit(u: UnitState): string {
   }
   if (u.cat === 'heli') return `heli-${u.coalition}`;
   if (u.cat === 'ship') return `ship-${u.coalition}`;
-  if (matchSamSpec(u.type)) return `sam-${u.coalition}`;
+  if (matchSamSpec(u.type, u.cat)) return `sam-${u.coalition}`;
   return `ground-${u.coalition}`;
 }
 
 export const BASEMAP_LAYERS: Record<BasemapMode, string[]> = {
   dark: ['layer-dark-base', 'layer-dark-ref'],
+  contrast: ['layer-dark-base'],
   f10: ['layer-f10-paper', 'layer-f10-terrain', 'layer-f10-hillshade', 'layer-f10-roads', 'layer-f10-places'],
   topo: ['layer-topo'],
   satellite: ['layer-satellite'],
@@ -196,12 +197,13 @@ export const UNIT_SYMBOL_LAYER = {
     'icon-rotation-alignment': 'map',
     'icon-allow-overlap': true,
     'icon-ignore-placement': true,
-    // Aircraft, ships and players are always labelled; ground groups only once zoomed in
-    'text-field': ['step', ['zoom'], ['case', ['get', 'minor'], '', ['get', 'label']], 9, ['get', 'label']],
+    'symbol-sort-key': ['get', 'priority'],
+    'text-field': ['get', 'label'],
     'text-font': ['Open Sans Semibold'],
-    'text-size': 10.5,
-    'text-offset': [0, 1.45],
-    'text-anchor': 'top',
+    'text-size': 12,
+    'text-radial-offset': 1.4,
+    'text-variable-anchor': ['top','bottom','left','right'],
+    'text-padding': 3,
     'text-allow-overlap': false,
     'text-optional': true,
   },
@@ -244,12 +246,15 @@ export const LIGHT_TEXT: Record<string, maplibregl.ExpressionSpecification | str
 export const originalTextPaint = new Map<string, { color: unknown; halo: unknown }>();
 
 export function applyBasemap(map: maplibregl.Map, mode: BasemapMode): void {
-  for (const [m, layers] of Object.entries(BASEMAP_LAYERS)) {
-    for (const id of layers) {
-      if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', m === mode ? 'visible' : 'none');
-    }
+  const visible = BASEMAP_LAYERS[mode];
+  for (const id of new Set(Object.values(BASEMAP_LAYERS).flat())) {
+    if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', visible.includes(id) ? 'visible' : 'none');
   }
-  const light = mode === 'f10';
+  if (map.getLayer('layer-dark-base')) {
+    map.setPaintProperty('layer-dark-base','raster-brightness-max',mode==='contrast'?0.48:0.92);
+    map.setPaintProperty('layer-dark-base','raster-saturation',mode==='contrast'?-1:0);
+  }
+  const light = mode === 'f10' || mode === 'topo';
   for (const id of LABEL_LAYERS) {
     if (!map.getLayer(id)) continue;
     if (!originalTextPaint.has(id)) {

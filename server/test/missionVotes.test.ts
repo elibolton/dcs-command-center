@@ -3,15 +3,19 @@ import { DEFAULT_VOTES, MissionVoteManager, validateVoteConfig, VoteConfig } fro
 import { DcsCommandPayload } from '../src/commandBridge.js';
 import { MissionChange } from '../src/missionEdit.js';
 
-function setup(overrides: Partial<VoteConfig> = {}, players = 3) {
+function setup(overrides: Partial<VoteConfig> = {}, players = 3, delayed = false, roster?: Set<string>) {
   let now = 1_000_000;
   const sent: DcsCommandPayload[] = [];
   const applied: MissionChange[] = [];
   const cfg: VoteConfig = { ...DEFAULT_VOTES, enabled: true, ...overrides };
+  let mission: {session: number; file: string} | undefined = { session: 1, file: 'A.miz' };
+  let fire = () => {};
   const votes = new MissionVoteManager({
+    currentMission: () => mission,
     getConfig: () => cfg,
     send: (_id, cmd) => sent.push(cmd),
     playerCount: () => players,
+    eligible: roster ? () => roster : undefined,
     blockedReason: () => null,
     apply: async (_id, change) => {
       applied.push(change);
@@ -19,12 +23,47 @@ function setup(overrides: Partial<VoteConfig> = {}, players = 3) {
     },
     chatPrefix: '-',
     now: () => now,
-    later: (fn) => fn(),
+    later: (fn) => { if (delayed) fire = fn; else fn(); },
   });
-  return { votes, sent, applied, advance: (ms: number) => (now += ms), last: () => sent[sent.length - 1]?.message ?? '' };
+  return { votes, sent, applied, fire: () => fire(), setMission: (m?: typeof mission) => { mission = m; }, advance: (ms: number) => (now += ms), last: () => sent[sent.length - 1]?.message ?? '' };
 }
 
 describe('mission votes', () => {
+  it('removes departed ballots and rejects a vote from outside the current roster', () => {
+    const roster = new Set(['ucid:a', 'ucid:b', 'ucid:c']);
+    const t = setup({minYes: 2}, 3, false, roster);
+    t.votes.handleCommand('s1', 'Alpha', 'A', '-vote time night');
+    t.votes.handleCommand('s1', 'Bravo', 'b', '-yes');
+    roster.delete('ucid:a');
+    t.votes.handleCommand('s1', 'Alpha', 'a', '-yes');
+    t.votes.tick();
+    expect(t.votes.status('s1')?.yes).toBe(1);
+    t.votes.handleCommand('s1', 'Charlie', 'c', '-no');
+    expect(t.applied).toHaveLength(0);
+  });
+
+  it('recalculates the quorum after a departure', () => {
+    const roster = new Set(['ucid:a', 'ucid:b']);
+    const t = setup({minYes: 2}, 2, false, roster);
+    t.votes.handleCommand('s1', 'Alpha', 'a', '-vote time night');
+    roster.delete('ucid:b');
+    t.votes.tick();
+    expect(t.applied).toHaveLength(1);
+  });
+
+  it.each(['offline', 'replacement', 'reload', 'cancel', 'stop'])('blocks a pending change after %s', (reason) => {
+    const t = setup({}, 1, true);
+    t.votes.handleCommand('s1', 'Pilot', 'abc', '-vote time night');
+    expect(t.votes.status('s1')?.pendingRestart).toBe(true);
+    if (reason === 'cancel') expect(t.votes.cancel('s1')).toBe(true);
+    else if (reason === 'stop') t.votes.invalidate('s1');
+    else if (reason === 'offline') t.setMission();
+    else t.setMission(reason === 'reload' ? {session: 2, file: 'A.miz'} : {session: 1, file: 'B.miz'});
+    t.fire();
+    expect(t.applied).toEqual([]);
+    expect(t.votes.status('s1')).toBeNull();
+  });
+
   it('passes with enough yes votes and changes the mission', async () => {
     const { votes, applied, last } = setup();
     expect(votes.handleCommand('s1', 'Alpha', 'a'.repeat(32), '-vote weather rain')).toBe(true);

@@ -3,6 +3,7 @@ export type UnitCategory = 'plane' | 'heli' | 'ground' | 'ship';
 export type AirbaseCategory = 'airdrome' | 'helipad' | 'ship';
 
 export interface LatLon {
+  alt?: number;
   lat: number;
   lon: number;
 }
@@ -16,19 +17,37 @@ export interface WeatherInfo {
   cloudBaseFt: number;
 }
 
-export interface PlayerInfo {
+/** Fields permitted on an anonymous WebSocket connection. */
+export interface PublicPlayer {
   id: number | string;
-  ucid?: string;
   name: string;
   coalition: Coalition;
   slot?: string;
+  aircraft?: string;
+  seatLabel?: string;
   ping?: number;
+}
+
+export interface StaffGrant {
+  discordKick?: boolean;
+  flight?: string;
+  account:string;
+  discord:string;
+  server:string;
+  role:'server administrator'|'mission administrator'|'moderator'|'campaign commander'|'GCI'|'squadron leader'|'pilot'|'guest';
+  id:string;
+}
+
+export interface PlayerInfo extends PublicPlayer {
+  ucid?: string;
 }
 
 /** Trail point: lon, lat and (since the 3D view) altitude in metres MSL. */
 export type TrailPoint = [lon: number, lat: number, alt?: number];
 
 export interface UnitState {
+  fogStale?: boolean;
+  fogLastSeen?: number;
   id: string;
   name: string;
   group: string;
@@ -204,6 +223,8 @@ export interface FootholdZone {
   isFrontline: boolean;
   needsCapture: boolean;
   needsRepair: boolean;
+  /** Missing on unrestricted data. Neutral zones only report observed defenders. */
+  defenderVisibility?: 'hidden' | 'detected';
   defenders: FootholdZoneDefenders;
 }
 
@@ -229,6 +250,7 @@ export interface FootholdJtac {
 }
 
 export interface FootholdCsar {
+  coalition?: Coalition;
   id: string;
   pilotName: string;
   freq: string;
@@ -260,12 +282,18 @@ export interface ChatMessage {
   ts: number;
   serverId: string;
   source: 'dcs' | 'discord' | 'web';
+  /** Only explicit public chat may leave DCS. */
+  all?: boolean;
   author: string;
   coalition?: Coalition;
   message: string;
 }
 
 export interface PilotRecord {
+  publicId: string;
+  connectedSec: number;
+  airborneSec: number;
+  combatSec: number;
   ucid: string;
   lastName: string;
   discordId: string;
@@ -328,6 +356,7 @@ export interface InfractionRecord {
 }
 
 export interface ScheduleConfig {
+  dailyRestart?: import('./calendar.js').DailyRestart | null;
   restartIntervalHours: number; // 0 = disabled
   waitUntilEmpty: boolean;
   autoUpdateHourUtc: number | null; // 0..23 or null
@@ -338,6 +367,9 @@ export interface ScheduleStatus extends ScheduleConfig {
   nextRestartAt: number | null;
   pendingRestart: boolean;
   waitingForEmpty: boolean;
+  retryAt?: number;
+  executing?: boolean;
+  lastResult?: string;
 }
 
 export interface MissionFileInfo {
@@ -353,6 +385,8 @@ export interface BackupRecord {
   createdAt: number;
   sizeBytes: number;
   itemsIncluded: string[];
+  status?: 'verified' | 'partial' | 'unknown';
+  skipped?: string[];
 }
 
 export interface LogLineEntry {
@@ -373,13 +407,14 @@ export interface ManagedServerConfig {
   missionsDir?: string;
   autoStart?: boolean;
   autoRestart?: boolean;
+  dailyRestart?: import('./calendar.js').DailyRestart | null;
   restartIntervalHours?: number;
   waitUntilEmpty?: boolean;
   autoUpdateHourUtc?: number | null;
-  discordStatusChannelId?: string;
   discordChatChannelId?: string;
   /** Discord channel this server's mission log is posted to; unset = not posted */
   discordLogChannelId?: string;
+  discordStatusChannelId?: string;
   simulated?: boolean;
   /** Public-map fog of war; unset = hide red on Foothold missions only */
   fogOfWar?: 'auto' | 'off' | 'hide_red' | 'hide_blue';
@@ -411,6 +446,7 @@ export interface ServerLiveDetails {
   startTime: number;
   paused: boolean;
   simFps?: number;
+  hookMs?: number;
   hookProtocol?: number;
   playerCount: number;
   unitCount: number;
@@ -447,6 +483,7 @@ export interface ManagedServerStatus {
   fogOfWar: 'auto' | 'off' | 'hide_red' | 'hide_blue';
   /** Discord channel this server's mission log is posted to */
   discordLogChannelId?: string;
+  discordStatusChannelId?: string;
   /** This server's own two-way Discord chat channel */
   discordChatChannelId?: string;
   adopted?: boolean;
@@ -471,6 +508,7 @@ export interface HostTelemetry {
   memTotalGb: number;
   uptimeSec: number;
   dcsUpdating: boolean;
+  dcsUpdateError?: string;
   /** Logical CPUs, for CPU affinity */
   cpuCount: number;
 }
@@ -543,6 +581,13 @@ export type MissionEventKind =
   | 'player_leave';
 
 export interface MissionEvent {
+  actorPlayer?: boolean;
+  targetPlayer?: boolean;
+  actorCategory?: string;
+  targetCategory?: string;
+  actorUnitId?: string;
+  targetUnitId?: string;
+  missionSession?: number;
   id: string;
   t: number; // DCS mission time seconds
   receivedAt: number; // ms epoch
@@ -562,6 +607,7 @@ export interface MissionEvent {
 }
 
 export interface ServerSummary {
+  missionSession?: number;
   serverId: string;
   serverName: string;
   online: boolean;
@@ -576,10 +622,12 @@ export interface ServerSummary {
   weaponCount: number;
   lastSeen: number;
   simFps?: number;
+  hookMs?: number;
   /** Protocol version of the server's DCS hook */
   hookProtocol?: number;
   paused?: boolean;
   simulated?: boolean;
+  coalitionSlots?: boolean;
   isFoothold?: boolean;
   footholdProgress?: { blue: number; red: number; neutral: number; total: number; blueCredits: number };
   /** Fog of war on the public map; admins always get the full picture */
@@ -653,6 +701,9 @@ export interface UdpBasePacket {
     | 'cmd_ack'
     | 'player_ready';
   seq: number;
+  missionSession?: number;
+  coalitionSlots?: boolean;
+  isFoothold?: boolean;
   batchId?: number;
   batchIndex?: number;
   batchTotal?: number;
@@ -665,6 +716,7 @@ export interface UdpBasePacket {
   missionTime?: number;
   startTime?: number;
   simFps?: number;
+  hookMs?: number;
   paused?: boolean;
   weather?: WeatherInfo;
   blueBullseye?: LatLon;
@@ -700,8 +752,8 @@ export type WsClientMessage =
   | { type: 'auth'; token: string };
 
 export type WsServerMessage =
-  | { type: 'servers'; servers: ServerSummary[] }
-  | { type: 'snapshot'; data: ServerSnapshot }
+  | { type: 'servers'; ts?: number; servers: ServerSummary[] }
+  | { type: 'snapshot'; ts?: number; data: ServerSnapshot }
   | { type: 'delta'; data: ServerDelta }
   | { type: 'pong'; ts: number }
   | { type: 'auth'; admin: boolean; revoked?: boolean };

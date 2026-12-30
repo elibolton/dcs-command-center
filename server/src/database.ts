@@ -1,3 +1,14 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { ActionHistory } from './actionHistory.js';
+import { HealthHistory } from './healthHistory.js';
+import { Credits } from './credits.js';
+import { Training } from './training.js';
+import { CommunityCases } from './communityCases.js';
+import { Campaigns } from './campaigns.js';
+import { Debrief } from './debrief.js';
+import { PilotTime } from './pilotTime.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,29 +26,49 @@ import { AIR_PATTERN, SAM_PATTERN, SHIP_PATTERN } from './unitClasses.js';
 import type { LinkedPilot, SlotRule, SlotRuleInput } from './slotAccess.js';
 
 
-export type LeaderboardMetric =
-  | 'total_kills'
-  | 'flight_sec'
-  | 'kills_air'
-  | 'kills_sam'
-  | 'kills_ground'
-  | 'landings';
+export const leaderboardMetrics = ['total_kills', 'flight_sec', 'kills_air', 'kills_sam', 'kills_ground', 'landings'] as const;
+export type LeaderboardMetric = typeof leaderboardMetrics[number];
 
 /** A shot-down pilot generates kill + crash and/or pilot_dead events for one death; count it once. */
 const DEATH_DEDUP_MS = 30_000;
 const DEFAULT_TK_DECAY_PER_DAY = 10;
 
+export function validBanHours(hours: unknown): hours is number {
+  return typeof hours === 'number' && Number.isFinite(hours) && Math.round(hours * 3600_000) >= 1
+    && Date.now() + Math.round(hours * 3600_000) <= 8.64e15;
+}
+
 export class CommandDatabase {
   private db: DatabaseSync;
+  readonly credits: Credits;
+  readonly training: Training;
+  readonly cases: CommunityCases;
+  readonly campaigns: Campaigns;
+  readonly debrief: Debrief;
+  readonly pilotTime: PilotTime;
+  readonly health: HealthHistory;
+  readonly history: ActionHistory;
+  totalChanges() {
+    return Number(this.db.prepare('SELECT total_changes() AS n').get()!.n);
+  }
   private lastDeathAt = new Map<string, number>();
   private tkDecayPerDay = Number(process.env.TK_DECAY_PER_DAY ?? DEFAULT_TK_DECAY_PER_DAY);
 
-  constructor(dbPath: string) {
+  constructor(private readonly dbPath: string, private readonly onInfraction?: (record: InfractionRecord) => void) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.pilotTime = new PilotTime(this.db);
+    this.debrief = new Debrief(this.db);
+    this.campaigns = new Campaigns(this.db);
+    this.cases = new CommunityCases(this.db);
+    this.ensureColumn('slot_rules','credits','INTEGER NOT NULL DEFAULT 0');
+    this.credits = new Credits(this.db);
+    this.training = new Training(this.db);
+    this.health = new HealthHistory(this.db);
+    this.history = new ActionHistory(this.db);
   }
 
   private initSchema(): void {
@@ -144,9 +175,32 @@ export class CommandDatabase {
     `);
 
     // Safe migrations for existing dcs-command.db files
+    this.ensureColumn('admin_sessions', 'session_id', 'TEXT');
+    this.db.exec('UPDATE admin_sessions SET session_id=lower(hex(randomblob(12))) WHERE session_id IS NULL');
+    this.ensureColumn('players', 'public_id', 'TEXT');
+    this.db.exec(`
+      UPDATE players SET public_id = lower(hex(randomblob(16))) WHERE public_id IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_players_public_id ON players(public_id);
+      CREATE TRIGGER IF NOT EXISTS player_public_id AFTER INSERT ON players
+      WHEN NEW.public_id IS NULL BEGIN
+        UPDATE players SET public_id = lower(hex(randomblob(16))) WHERE ucid = NEW.ucid;
+      END;
+    `);
     this.ensureColumn('players', 'discord_id', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('players', 'tk_points', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('bans', 'expires_at', 'INTEGER');
+    // Collapse old case variants, preserving permanent bans first, then the latest expiry.
+    this.db.exec(`
+      BEGIN;
+      DELETE FROM bans WHERE rowid IN (
+        SELECT rowid FROM (
+          SELECT rowid, ROW_NUMBER() OVER (PARTITION BY lower(trim(ucid))
+            ORDER BY expires_at IS NULL DESC, expires_at DESC, created_at DESC) AS n FROM bans
+        ) WHERE n > 1
+      );
+      UPDATE bans SET ucid = lower(trim(ucid)) WHERE ucid != lower(trim(ucid));
+      COMMIT;
+    `);
     this.ensureColumn('players', 'tk_updated_at', 'INTEGER NOT NULL DEFAULT 0');
   }
 
@@ -182,12 +236,13 @@ export class CommandDatabase {
     serverId: string,
     serverName: string,
     ev: MissionEvent,
-    ucidLookup: (playerName: string) => string | undefined
+    ucidLookup: (name: string, role?: 'actor' | 'target') => string | undefined
   ): void {
     const trackedKinds = new Set([
       'kill',
       // 'hit' is deliberately not stored: one gun run produces dozens and nothing reads them
       'crash',
+      'dead',
       'eject',
       'pilot_dead',
       'takeoff',
@@ -222,16 +277,19 @@ export class CommandDatabase {
       ev.actorCoalition === ev.targetCoalition;
 
     // Update career stats for human players (matched by UCID)
-    const actorUcid = ev.actor ? ucidLookup(ev.actor) : undefined;
+    const actorUcid = ev.actor && ev.actorPlayer !== false && !ev.actorMapObject ? ucidLookup(ev.actor, 'actor') : undefined;
     if (actorUcid) {
       this.upsertPlayerSeen(actorUcid, ev.actor, 0);
       if (ev.kind === 'kill' && !isFriendlyKill) {
-        const tgt = `${ev.targetType ?? ''} ${ev.target ?? ''}`;
-        if (SAM_PATTERN.test(tgt)) {
+        const tgt = ev.targetType ?? '';
+        const cat = ev.targetCategory;
+        if (ev.targetMapObject || cat === 'scenery' || cat === 'static') return;
+        const legacy = !cat || cat === 'unit';
+        if ((cat === 'ground' || legacy) && SAM_PATTERN.test(tgt)) {
           this.db.prepare(`UPDATE players SET kills_sam = kills_sam + 1 WHERE ucid = ?`).run(actorUcid);
-        } else if (SHIP_PATTERN.test(tgt)) {
+        } else if (cat === 'ship' || (legacy && SHIP_PATTERN.test(tgt))) {
           this.db.prepare(`UPDATE players SET kills_ship = kills_ship + 1 WHERE ucid = ?`).run(actorUcid);
-        } else if (AIR_PATTERN.test(tgt)) {
+        } else if (cat === 'plane' || cat === 'heli' || (legacy && AIR_PATTERN.test(tgt))) {
           this.db.prepare(`UPDATE players SET kills_air = kills_air + 1 WHERE ucid = ?`).run(actorUcid);
         } else {
           this.db.prepare(`UPDATE players SET kills_ground = kills_ground + 1 WHERE ucid = ?`).run(actorUcid);
@@ -242,24 +300,25 @@ export class CommandDatabase {
         this.db.prepare(`UPDATE players SET landings = landings + 1 WHERE ucid = ?`).run(actorUcid);
       } else if (ev.kind === 'eject') {
         this.db.prepare(`UPDATE players SET ejections = ejections + 1 WHERE ucid = ?`).run(actorUcid);
-      } else if (ev.kind === 'crash' || ev.kind === 'pilot_dead') {
-        this.recordDeath(actorUcid, now);
+      } else if (ev.kind === 'crash' || ev.kind === 'pilot_dead' || ev.kind === 'dead') {
+        this.recordDeath(actorUcid, now, serverId, ev.missionSession, ev.actorUnitId);
       }
     }
 
-    if (ev.kind === 'kill' && ev.target) {
-      const targetUcid = ucidLookup(ev.target);
+    if (ev.kind === 'kill' && ev.target && ev.targetPlayer !== false && !ev.targetMapObject) {
+      const targetUcid = ucidLookup(ev.target, 'target');
       if (targetUcid) {
         this.upsertPlayerSeen(targetUcid, ev.target, 0);
-        this.recordDeath(targetUcid, now);
+        this.recordDeath(targetUcid, now, serverId, ev.missionSession, ev.targetUnitId);
       }
     }
   }
 
-  private recordDeath(ucid: string, now: number): void {
-    const last = this.lastDeathAt.get(ucid);
+  private recordDeath(ucid: string, now: number, server: string, session?: number, unit?: string): void {
+    const key = JSON.stringify([server, session, ucid, unit]);
+    const last = this.lastDeathAt.get(key);
     if (last !== undefined && Math.abs(now - last) < DEATH_DEDUP_MS) return;
-    this.lastDeathAt.set(ucid, now);
+    this.lastDeathAt.set(key, now);
     if (this.lastDeathAt.size > 5000) {
       for (const [k, t] of this.lastDeathAt) if (now - t > DEATH_DEDUP_MS) this.lastDeathAt.delete(k);
     }
@@ -283,6 +342,8 @@ export class CommandDatabase {
     const killsSam = Number(r.kills_sam) || 0;
     const killsShip = Number(r.kills_ship) || 0;
     return {
+      ...this.pilotTime.totals(String(r.ucid)),
+      publicId: String(r.public_id),
       ucid: String(r.ucid),
       lastName: String(r.last_name),
       discordId: String(r.discord_id || ''),
@@ -359,6 +420,7 @@ export class CommandDatabase {
       serverIds: list(r.server_ids),
       roleIds: list(r.role_ids),
       ucids: list(r.ucids),
+      ...(Number(r.credits)>0?{credits:Number(r.credits)}:{}),
       message: String(r.message ?? ''),
       enabled: Number(r.enabled) === 1,
       createdAt: Number(r.created_at),
@@ -373,8 +435,8 @@ export class CommandDatabase {
   public addSlotRule(rule: SlotRuleInput, now = Date.now()): SlotRule {
     const res = this.db
       .prepare(
-        `INSERT INTO slot_rules (name, field, pattern, server_ids, role_ids, ucids, message, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO slot_rules (name, field, pattern, server_ids, role_ids, ucids, credits, message, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rule.name,
@@ -383,6 +445,7 @@ export class CommandDatabase {
         JSON.stringify(rule.serverIds),
         JSON.stringify(rule.roleIds),
         JSON.stringify(rule.ucids),
+        rule.credits ?? 0,
         rule.message,
         rule.enabled ? 1 : 0,
         now
@@ -398,7 +461,7 @@ export class CommandDatabase {
   public updateSlotRule(id: number, rule: SlotRuleInput): SlotRule | null {
     const res = this.db
       .prepare(
-        `UPDATE slot_rules SET name = ?, field = ?, pattern = ?, server_ids = ?, role_ids = ?, ucids = ?,
+        `UPDATE slot_rules SET name = ?, field = ?, pattern = ?, server_ids = ?, role_ids = ?, ucids = ?, credits = ?,
          message = ?, enabled = ? WHERE id = ?`
       )
       .run(
@@ -408,6 +471,7 @@ export class CommandDatabase {
         JSON.stringify(rule.serverIds),
         JSON.stringify(rule.roleIds),
         JSON.stringify(rule.ucids),
+        rule.credits ?? 0,
         rule.message,
         rule.enabled ? 1 : 0,
         id
@@ -434,6 +498,27 @@ export class CommandDatabase {
     return Math.max(0, Math.round(points - days * this.tkDecayPerDay));
   }
 
+  public tkStandings(now = Date.now()) {
+    return this.db.prepare(`SELECT public_id, last_name, tk_points, tk_updated_at FROM players WHERE tk_points > 0`)
+      .all().map(r => ({ id: String(r.public_id), pilot: String(r.last_name), updated: Number(r.tk_updated_at),
+        points: this.decayedTkPoints(Number(r.tk_points), Number(r.tk_updated_at), now) }))
+      .filter(r => r.points > 0).sort((a,b) => b.points - a.points || b.updated - a.updated);
+  }
+
+  public clearTk(id: string, points: number, updated: number, actor: string, reason: string) {
+    const row = this.db.prepare('SELECT ucid,tk_points FROM players WHERE public_id=? AND tk_updated_at=?').get(id, updated);
+    if (!row || points <= 0 || this.decayedTkPoints(Number(row.tk_points), updated) !== points) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = this.db.prepare(`UPDATE players SET tk_points=0,tk_updated_at=?
+        WHERE public_id=? AND tk_updated_at=? AND tk_points=?`).run(Date.now(), id, updated, row.tk_points);
+      if (!result.changes) { this.db.exec('ROLLBACK'); return; }
+      this.history.record(actor, undefined, undefined, 'Clear teamkill points · '+id, 'Cleared '+points, reason);
+      this.db.exec('COMMIT');
+      return String(row.ucid);
+    } catch (err) { this.db.exec('ROLLBACK'); throw err; }
+  }
+
   public addTkPoints(ucid: string, playerName: string, delta: number, now = Date.now()): number {
     this.upsertPlayerSeen(ucid, playerName, 0);
     const row = this.db.prepare(`SELECT tk_points, tk_updated_at FROM players WHERE ucid = ?`).get(ucid) as
@@ -455,7 +540,7 @@ export class CommandDatabase {
       landings: 'landings DESC, flight_sec DESC',
     };
     const rows = this.db
-      .prepare(`SELECT * FROM players ORDER BY ${orderExpr[metric] ?? orderExpr.total_kills} LIMIT ?`)
+      .prepare(`SELECT * FROM players ORDER BY ${orderExpr[metric] ?? orderExpr.total_kills}, public_id ASC LIMIT ?`)
       .all(limit) as Record<string, unknown>[];
     return rows.map((r) => this.mapPilotRow(r));
   }
@@ -464,14 +549,20 @@ export class CommandDatabase {
    * Pilot lookup by callsign. `allowUcid` also matches a UCID exactly: only for admins (Discord admin
    * commands), since on a public route it would confirm whether a UCID belongs to a known pilot.
    */
+  public byPublicId(id: string): PilotRecord | null {
+    const row = this.db.prepare('SELECT * FROM players WHERE public_id=?').get(id);
+    return row ? this.mapPilotRow(row) : null;
+  }
+
   public findPilot(query: string, allowUcid = false): PilotRecord | null {
     const q = query.trim();
     if (!q) return null;
     const row = this.db
       .prepare(
-        `SELECT * FROM players WHERE lower(last_name) = lower(?) OR (? AND ucid = ?) OR lower(last_name) LIKE lower(?) ORDER BY last_seen DESC LIMIT 1`
+        `SELECT * FROM players WHERE instr(lower(last_name), lower(?)) > 0 OR (? AND ucid = ? COLLATE NOCASE)
+         ORDER BY (? AND ucid = ? COLLATE NOCASE) DESC, (last_name = ? COLLATE NOCASE) DESC, last_seen DESC, public_id LIMIT 1`
       )
-      .get(q, allowUcid ? 1 : 0, q, `%${q}%`) as Record<string, unknown> | undefined;
+      .get(q, allowUcid ? 1 : 0, q, allowUcid ? 1 : 0, q, q) as Record<string, unknown> | undefined;
     return row ? this.mapPilotRow(row) : null;
   }
 
@@ -538,11 +629,13 @@ export class CommandDatabase {
     playerName: string,
     reason: string,
     bannedBy: string,
-    durationHours?: number | null
+    durationHours: number | null
   ): BanRecord {
     const now = Date.now();
-    const expiresAt =
-      durationHours && durationHours > 0 ? now + Math.round(durationHours * 3600_000) : null;
+    ucid = ucid.trim().toLowerCase();
+    if (!ucid) throw new Error('A UCID is required');
+    if (durationHours !== null && !validBanHours(durationHours)) throw new Error('Invalid temporary ban duration');
+    const expiresAt = durationHours === null ? null : now + Math.round(durationHours * 3600_000);
     this.db
       .prepare(
         `INSERT INTO bans (ucid, player_name, reason, banned_by, created_at, expires_at)
@@ -559,7 +652,7 @@ export class CommandDatabase {
   }
 
   public removeBan(ucid: string): boolean {
-    const res = this.db.prepare(`DELETE FROM bans WHERE ucid = ?`).run(ucid);
+    const res = this.db.prepare(`DELETE FROM bans WHERE ucid = ?`).run(ucid.trim().toLowerCase());
     return Number(res.changes) > 0;
   }
 
@@ -585,15 +678,17 @@ export class CommandDatabase {
     }));
   }
 
-  public getBanMap(): Record<string, string> {
+  public getBanSync() {
+    const expiries: Record<string, number> = {};
     const map: Record<string, string> = {};
     for (const b of this.listBans()) {
       const suffix = b.expiresAt
         ? ` (expires ${new Date(b.expiresAt).toISOString().slice(0, 16).replace('T', ' ')}Z)`
         : '';
       map[b.ucid] = `${b.reason}${suffix}`;
+      if (b.expiresAt) expiries[b.ucid] = b.expiresAt;
     }
-    return map;
+    return { bans: map, expiries };
   }
 
   // --- Watchlist ---
@@ -666,7 +761,7 @@ export class CommandDatabase {
          VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
       )
       .run(ts, entry.serverId, entry.kind, entry.actor, entry.actorUcid, entry.target, entry.detail);
-    return {
+    const record: InfractionRecord = {
       id: Number(res.lastInsertRowid),
       ts,
       serverId: entry.serverId,
@@ -677,6 +772,8 @@ export class CommandDatabase {
       detail: entry.detail,
       forgiven: false,
     };
+    this.onInfraction?.(record);
+    return record;
   }
 
   public markInfractionForgiven(id: number): void {
@@ -713,6 +810,7 @@ export class CommandDatabase {
       ts,
       serverId: entry.serverId,
       source: entry.source,
+      all: entry.all,
       author: entry.author,
       coalition: entry.coalition ?? 'neutral',
       message: entry.message,
@@ -811,8 +909,21 @@ export class CommandDatabase {
   // --- Admin web sessions (only SHA-256 hashes of tokens are stored) ---
   public saveAdminSession(tokenHash: string, expiresAt: number): void {
     this.db
-      .prepare(`INSERT OR REPLACE INTO admin_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)`)
+      .prepare(`INSERT OR REPLACE INTO admin_sessions (token_hash, created_at, expires_at, session_id) VALUES (?, ?, ?, lower(hex(randomblob(12))))`)
       .run(tokenHash, Date.now(), expiresAt);
+  }
+
+  public sessionLabel(tokenHash: string) {
+    const row = this.db.prepare('SELECT session_id FROM admin_sessions WHERE token_hash=?').get(tokenHash);
+    return row ? 'Owner · ' + String(row.session_id).slice(0, 10) : 'Local demo';
+  }
+
+  public sessions() {
+    return this.db.prepare('SELECT session_id AS id, created_at AS created, expires_at AS expires FROM admin_sessions WHERE expires_at>? ORDER BY created_at DESC').all(Date.now());
+  }
+
+  public revokeSession(id: string) {
+    return this.db.prepare('DELETE FROM admin_sessions WHERE session_id=?').run(id).changes > 0;
   }
 
   public isAdminSessionValid(tokenHash: string, now = Date.now()): boolean {
@@ -834,12 +945,11 @@ export class CommandDatabase {
     this.db.prepare(`DELETE FROM admin_sessions WHERE expires_at <= ?`).run(now);
   }
 
-  /**
-   * Writes a consistent copy of the live database. A plain file copy of a WAL database taken while
-   * writes continue can be torn; VACUUM INTO reads one transaction-consistent snapshot.
-   */
-  public backupTo(destPath: string): void {
-    this.db.prepare(`VACUUM INTO ?`).run(destPath);
+  /** Read a committed WAL snapshot in a separate process and revoke logins only in the archive. */
+  public async backupTo(destPath: string): Promise<void> {
+    if (this.dbPath === ':memory:') throw new Error('No on-disk database to back up');
+    const script = fileURLToPath(new URL('../../deploy/backup-sqlite.mjs',import.meta.url));
+    await promisify(execFile)(process.execPath,[script,'snapshot',this.dbPath,destPath],{windowsHide:true});
   }
 
   public checkpoint(): void {

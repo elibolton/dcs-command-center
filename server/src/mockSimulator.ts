@@ -1,3 +1,4 @@
+import type { MissionInfo, WeatherSettings } from './missionEdit.js';
 import { Coalition, UnitCategory, WeatherInfo } from './types.js';
 import { WorldStateManager } from './worldState.js';
 
@@ -80,6 +81,7 @@ interface SimServer {
   missionTime: number;
   startTime: number;
   weather: WeatherInfo;
+  applied?: WeatherSettings;
   blueBullseye: { lat: number; lon: number };
   redBullseye: { lat: number; lon: number };
   units: SimUnit[];
@@ -134,6 +136,7 @@ interface SimServer {
     csars: Array<{
       id: string;
       pilotName: string;
+      coalition: 'blue' | 'red';
       freq: string;
       lat: number;
       lon: number;
@@ -461,6 +464,7 @@ function buildSyriaFootholdServer(): SimServer {
       csars: [
         {
           id: 'csar-1',
+          coalition: 'blue',
           pilotName: 'Downed Pilot "Viper 1-3"',
           freq: '251.5 MHz / ADF 385 kHz',
           lat: 35.98,
@@ -813,6 +817,7 @@ function buildAfghanistanFootholdServer(): SimServer {
       csars: [
         {
           id: 'csar-af1',
+          coalition: 'blue',
           pilotName: 'Downed Pilot "Hawg 3-2"',
           freq: '251.5 MHz / ADF 385 kHz',
           lat: 32.38,
@@ -865,14 +870,38 @@ export class MockDcsSimulator {
 
   constructor(private readonly state: WorldStateManager) {}
 
+  public loadMissionWeather(id: string, info: MissionInfo): void {
+    const srv = this.servers.find(s => s.serverId === id);
+    if (!srv) return;
+    srv.startTime = info.startTime;
+    const w = info.weather;
+    if (w) {
+      srv.applied = w;
+      const qnhHpa = w.qnhHpa ?? srv.weather.qnhHpa;
+      srv.weather = {
+        windDir: w.wind?.ground.dir ?? srv.weather.windDir,
+        windKts: w.wind ? Math.round(w.wind.ground.speed / 0.514444) : srv.weather.windKts,
+        tempC: w.temperatureC ?? srv.weather.tempC,
+        qnhHpa, qnhInHg: Math.round(qnhHpa * 2.953) / 100,
+        cloudBaseFt: w.clouds ? Math.round(w.base / 0.3048) : 0,
+      };
+    }
+    this.pushMeta(srv);
+    this.pushDrawingsAndWeather(srv);
+  }
+
   public start(): void {
-    console.log("[MockDCS] Starting 2-server simulator (Leka's Foothold Syria + Caucasus Training)");
+    console.log("[MockDCS] Starting 3-server simulator (Leka's Foothold Syria + Caucasus Training)");
     for (const srv of this.servers) {
       this.pushMeta(srv);
       this.pushStatic(srv);
       this.pushUnits(srv, 'air');
       this.pushUnits(srv, 'ground');
-      if (srv.foothold) this.pushFoothold(srv);
+      // First campaign packets arrive on the regular 4-second scan, after the roster.
+      const joins = srv.units.filter(u => u.player).map((u, i) => ({
+        kind: 'player_join', actor: u.player, actorCoalition: u.coalition,
+        ucid: `ucid-${u.player.toLowerCase()}-00${i + 1}`, t: srv.missionTime - 200,
+      }));
       this.state.ingestPacket(
         {
           v: 2,
@@ -880,10 +909,13 @@ export class MockDcsSimulator {
           type: 'events',
           seq: ++srv.seq,
           items: [
+            ...joins,
             {
               id: 1,
               t: srv.missionTime - 180,
               kind: 'takeoff',
+              actorPlayer: Boolean(srv.units[0].player),
+              actorCategory: srv.units[0].cat,
               actor: srv.units[0].player || srv.units[0].name,
               actorType: srv.units[0].type,
               actorCoalition: 'blue',
@@ -943,6 +975,8 @@ export class MockDcsSimulator {
                   kind: 'hit',
                   actor: w.launcher,
                   actorCoalition: w.coalition,
+                  targetPlayer: Boolean(target.player),
+                  targetCategory: target.cat,
                   target: target.player || target.name,
                   targetType: target.type,
                   targetCoalition: target.coalition,
@@ -1133,6 +1167,23 @@ export class MockDcsSimulator {
       cloudBaseFt: 4500, cloudTopFt: 7200, cloudPreset: 'Preset7', cloudDensity: 6, precip: 0,
       fog: false, fogVisM: 0, fogTopFt: 0, visibilityM: 80000, dust: false, turbulence: 0,
     };
+    const w = srv.applied;
+    if (w) {
+      const { windDir, windKts, tempC, qnhHpa, cloudBaseFt } = srv.weather;
+      for (const point of grid) {
+        const layer = w.wind && [w.wind.ground, w.wind.at2000, w.wind.at8000, w.wind.at8000][point[2]];
+        point[3] = layer?.dir ?? windDir;
+        point[4] = layer ? Math.round(layer.speed / 0.514444) : windKts;
+      }
+      for (const field of weatherGrid.fields) {
+        const altitude = srv.airbases.find(a => a.name === field.name)?.alt ?? 0;
+        Object.assign(field, { windDir, windKts, tempC, qnhHpa, elevFt: Math.round(altitude / 0.3048),
+          qfeHpa: Math.round(qnhHpa * (1 - altitude / 44330) ** 5.255) });
+      }
+      Object.assign(weatherGrid, { cloudBaseFt, cloudTopFt: 0, cloudPreset: w.clouds ?? '',
+        cloudDensity: 0, precip: w.clouds?.startsWith('Rainy') ? 1 : 0, visibilityM: w.visibility,
+        fog: !!w.fog, fogVisM: w.fog?.visibility ?? 0, fogTopFt: Math.round((w.fog?.thickness ?? 0) / 0.3048) });
+    }
     this.state.ingestPacket({ v: 2, serverId: srv.serverId, type: 'weather_grid', seq: ++srv.seq, items: [weatherGrid] }, true);
   }
 
@@ -1140,11 +1191,12 @@ export class MockDcsSimulator {
     const players = srv.units
       .filter((u) => u.player)
       .map((u, i) => ({
-        id: i + 1,
+        id: i + 2,
         ucid: `ucid-${u.player.toLowerCase()}-00${i + 1}`,
         name: u.player,
         coalition: u.coalition,
-        slot: u.type,
+        slot: String(600 + i),
+        aircraft: u.type,
         ping: 24 + ((i * 11) % 45),
       }));
 
@@ -1161,8 +1213,9 @@ export class MockDcsSimulator {
         weather: srv.weather,
         blueBullseye: srv.blueBullseye,
         redBullseye: srv.redBullseye,
-        players,
+        players: [{ id: 1, name: 'Server', coalition: 'neutral', slot: '0' }, ...players],
         type: 'meta',
+        isFoothold: Boolean(srv.foothold),
         seq: ++srv.seq,
       },
       true

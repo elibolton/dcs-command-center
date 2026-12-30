@@ -1,3 +1,5 @@
+import { useContext } from 'react';
+import { DisplayContext, altitude } from '../lib/display';
 import type { ReactNode } from 'react';
 import { LatLon } from '../types';
 import {
@@ -10,6 +12,7 @@ import {
 import { RulerState } from './TacticalMap';
 
 interface CoordBarProps {
+  side?: string;
   cursor: LatLon | null;
   blueBullseye?: LatLon;
   ruler: RulerState;
@@ -18,7 +21,8 @@ interface CoordBarProps {
   notice?: ReactNode;
 }
 
-export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: CoordBarProps) {
+export function CoordBar({ side, cursor, blueBullseye, ruler, onClearRuler, notice }: CoordBarProps) {
+  const display = useContext(DisplayContext);
   const rulerEnd = ruler.end ?? ruler.liveCursor;
   const rulerDistNm =
     ruler.active && ruler.start && rulerEnd
@@ -38,6 +42,7 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
         <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-amber-400/60 bg-slate-950/92 px-3.5 py-1 font-mono text-xs text-amber-200 shadow-xl backdrop-blur-md">
           {rulerDistNm !== null && rulerBrg !== null ? (
             <>
+              {rulerEnd?.alt != null && <span>ALT {altitude(rulerEnd.alt, display.metric)} MSL</span>}
               <span className="font-bold">BRG {formatBearing(rulerBrg)}°T</span>
               <span className="text-slate-400">({formatBearing((rulerBrg + 180) % 360)}° RECIP)</span>
               <span className="font-bold text-amber-300">{rulerDistNm.toFixed(1)} NM</span>
@@ -72,7 +77,7 @@ export function CoordBar({ cursor, blueBullseye, ruler, onClearRuler, notice }: 
               <>
                 <span className="hidden sm:inline text-slate-500">|</span>
                 <span className="hidden sm:inline text-sky-300">
-                  BULLS{' '}
+                  {side === 'red' ? 'RED' : 'BLUE'} BULLS{' '}
                   {formatBearing(
                     initialBearingDeg(blueBullseye.lat, blueBullseye.lon, cursor.lat, cursor.lon)
                   )}

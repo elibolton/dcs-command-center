@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react';
+import { unitName, DisplayContext, windSpeed, cloudHeight } from '../lib/display';
+import { feedLabel } from '../lib/feedHealth';
+import { useContext, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Clock,
@@ -10,7 +12,7 @@ import {
   Server,
   Settings,
   Shield,
-  Sparkles,
+  History,
   Trophy,
   Users,
   Wifi,
@@ -23,9 +25,12 @@ import { formatBearing, formatMissionClock } from '../lib/geo';
 import { moveActive, SearchResult, searchMap } from '../lib/search';
 
 interface TopBarProps {
+  onReplay: () => void;
   activeView: AppView;
   onChangeView: (view: AppView) => void;
   connected: boolean;
+  ageMs: number | null;
+  replay: boolean;
   servers: ServerSummary[];
   activeServerId: string | null;
   summary: ServerSummary | null;
@@ -42,9 +47,9 @@ interface TopBarProps {
 }
 
 export function TopBar({
-  activeView,
+  onReplay, activeView,
   onChangeView,
-  connected,
+  connected, ageMs, replay,
   servers,
   activeServerId,
   summary,
@@ -58,6 +63,7 @@ export function TopBar({
   onJumpToZone,
   onToggleFootholdPanel,
 }: TopBarProps) {
+  const {metric} = useContext(DisplayContext);
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   /** Highlighted search result (arrow keys) */
@@ -75,54 +81,55 @@ export function TopBar({
     setQuery('');
   };
 
-  // The relay is up but this DCS server stopped sending (crashed, restarting, mission loading)
-  const quiet = Boolean(summary && !summary.online);
-  const lastDataTime = summary?.lastSeen
-    ? new Date(summary.lastSeen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : 'unknown';
+  const label = feedLabel(connected, replay, ageMs, summary?.online, summary?.paused);
+  const age = ageMs === null ? '' : ageMs < 60_000 ? `${Math.floor(ageMs / 1000)}s` : `${Math.floor(ageMs / 60_000)}m`;
+  const last = age ? `Last DCS update ${age} ago` : 'Waiting for a snapshot';
 
   return (
     <header data-hud="header" className="pointer-events-auto absolute top-3 left-3 right-3 z-30 flex flex-wrap items-center justify-between gap-2 md:flex-nowrap rounded-xl bg-slate-950/90 px-3 py-1.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       {/* Left: Brand + View Switcher + Server Switcher. Shrinks first so nothing overlaps. */}
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden max-md:basis-full">
-        <div className="flex shrink-0 items-center gap-1.5 pr-2 border-r border-slate-800 max-sm:hidden">
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden max-md:basis-full max-[704px]:flex-wrap">
+        <div className="flex shrink-0 items-center gap-1.5 pr-2 border-r border-slate-800 max-[704px]:hidden">
           <Radio className="h-4 w-4 text-sky-400" />
           <span className="hidden xl:inline text-xs font-bold tracking-widest uppercase text-slate-100">
             DCS CMD
           </span>
         </div>
 
-        {/* Unified Suite Navigation: MAP | STATS | ADMIN | SETUP */}
+        {/* Workspace navigation */}
         <nav className="flex shrink-0 items-center rounded-lg bg-slate-900 p-0.5 text-xs font-medium">
           {(
             [
               ['map', 'MAP', MapIcon],
-              ['stats', 'STATS', Trophy],
+              ['campaign', 'CAMPAIGN', Flag],
+              ['stats', 'PILOTS', Trophy],
+              ['replay', 'REPLAYS', History],
               ['admin', 'ADMIN', Settings],
-              ['setup', 'SETUP', Sparkles],
+
             ] as const
           ).map(([id, label, Icon]) => (
             <button
               key={id}
-              onClick={() => onChangeView(id)}
+              aria-current={(replay ? id === 'replay' : activeView === id) ? 'page' : undefined}
+              onClick={() => id === 'replay' ? onReplay() : onChangeView(id)}
               title={label.charAt(0) + label.slice(1).toLowerCase()} aria-label={label.charAt(0) + label.slice(1).toLowerCase()}
               className={`flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors ${
-                activeView === id ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+                (replay ? id === 'replay' : activeView === id) ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">{label.charAt(0) + label.slice(1).toLowerCase()}</span>
+              <span className="hidden 2xl:inline">{label.charAt(0) + label.slice(1).toLowerCase()}</span>
             </button>
           ))}
         </nav>
 
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 xl:flex-initial">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 max-[704px]:order-3 max-[704px]:basis-full xl:flex-initial">
           <Server className="hidden h-3.5 w-3.5 shrink-0 text-slate-400 sm:block" />
           <select
-            aria-label="Select DCS Server"
+            aria-label="Select DCS Server" title={summary?.serverName}
             value={activeServerId ?? ''}
             onChange={(e) => onSelectServer(e.target.value)}
-            className="w-full min-w-0 max-w-[220px] truncate rounded-lg border-0 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-100 ring-1 ring-slate-800 focus:outline-none focus:ring-sky-500"
+            className="w-full min-w-0 max-[704px]:max-w-[calc(100%-9rem)] sm:max-w-[220px] truncate rounded-lg border-0 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-100 ring-1 ring-slate-800 focus:outline-none focus:ring-sky-500"
           >
             {servers.length === 0 ? (
               <option value="">Waiting for DCS servers...</option>
@@ -144,21 +151,21 @@ export function TopBar({
         </div>
 
         {summary && (
-          <div className="hidden xl:flex items-center gap-3 pl-2 border-l border-slate-800 text-xs text-slate-300 min-w-0">
-            <span className="max-w-[170px] truncate font-medium text-slate-200" title={summary.missionName}>
+          <div className="flex shrink-0 items-center gap-3 pl-2 max-[704px]:ml-auto border-l border-slate-800 text-xs text-slate-300 min-w-0">
+            <span className="hidden min-[1650px]:inline max-w-[170px] truncate font-medium text-slate-200" title={summary.missionName}>
               {summary.missionName}
             </span>
-            <span className="flex shrink-0 items-center gap-1 font-mono text-sky-300">
+            <span title="Mission time" aria-label="Mission time" className="flex shrink-0 items-center gap-1 font-mono text-sky-300">
               <Clock className="h-3.5 w-3.5 text-slate-400" />
               {formatMissionClock(summary.startTime, summary.missionTime)}
             </span>
             {weather && (
               <span
-                className="hidden 2xl:flex shrink-0 items-center gap-1 font-mono text-[11px] text-slate-400"
-                title={`Temp ${weather.tempC}°C · Cloud Base ${weather.cloudBaseFt} ft`}
+                className="hidden min-[1840px]:flex shrink-0 items-center gap-1 font-mono text-[11px] text-slate-400"
+                title={`Temp ${weather.tempC}°C · Cloud Base ${cloudHeight(weather.cloudBaseFt,metric)}`}
               >
                 <Wind className="h-3 w-3 text-slate-500" />
-                {formatBearing(weather.windDir)}°/{weather.windKts}kt · {weather.qnhInHg.toFixed(2)}
+                {formatBearing(weather.windDir)}°/{windSpeed(weather.windKts,metric)} · {weather.qnhInHg.toFixed(2)}
               </span>
             )}
           </div>
@@ -166,8 +173,8 @@ export function TopBar({
       </div>
 
       {/* Right: Foothold Command Toggle + Search + Live Counters + Connection Badge. Its own row on phones */}
-      <div className="flex shrink-0 items-center gap-2 max-md:w-full">
-        {foothold?.active && (
+      <div className="flex shrink-0 items-center gap-2 min-[705px]:max-md:w-full max-[704px]:absolute max-[704px]:right-3 max-[704px]:bottom-2 max-[704px]:gap-1">
+        {activeView === 'map' && foothold?.active && (
           <button
             onClick={onToggleFootholdPanel}
             className={`flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-bold transition-colors ${
@@ -178,11 +185,11 @@ export function TopBar({
             title="Open Leka's Foothold Campaign & Admin Command" aria-label="Open Leka's Foothold Campaign & Admin Command"
           >
             <Flag className="h-3.5 w-3.5 text-sky-400" />
-            <span className="font-mono">
+            <span className="hidden min-[705px]:inline font-mono">
               {foothold.blueZones}/{foothold.totalZones}
             </span>
             {foothold.alerts.length > 0 && (
-              <span className="flex items-center gap-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[11px] text-amber-300">
+              <span className="hidden min-[705px]:flex items-center gap-0.5 rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[11px] text-amber-300">
                 <AlertTriangle className="h-2.5 w-2.5" />
                 {foothold.alerts.length}
               </span>
@@ -191,7 +198,7 @@ export function TopBar({
         )}
 
         {/* Search */}
-        <div className="relative max-md:min-w-0 max-md:flex-1">
+        {activeView === 'map' && <div className="relative max-[704px]:hidden max-md:min-w-0 max-md:flex-1 md:max-xl:w-44">
           <div className="flex items-center rounded-lg bg-slate-900 px-2 py-1 ring-1 ring-slate-800 focus-within:ring-sky-500">
             <Search className="h-3.5 w-3.5 text-slate-400 mr-1.5 shrink-0" />
             <input
@@ -260,7 +267,7 @@ export function TopBar({
                       {r.kind === 'unit' ? r.unit.player || r.unit.name : r.zone.name}
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      {r.kind === 'unit' ? `${r.unit.type} · ${r.unit.group}` : `Foothold zone · level ${r.zone.level}/${r.zone.maxLevel}`}
+                      {r.kind === 'unit' ? `${unitName(r.unit.type)} · ${r.unit.group}` : `Foothold zone · level ${r.zone.level}/${r.zone.maxLevel}`}
                     </div>
                   </div>
                   {(() => {
@@ -283,11 +290,11 @@ export function TopBar({
               ))}
             </div>
           )}
-        </div>
+        </div>}
 
         {/* Counters */}
         {summary && (
-          <div className="hidden items-center gap-3 font-mono text-xs text-slate-300 lg:flex">
+          <div className="hidden items-center gap-3 font-mono text-xs text-slate-300 min-[1650px]:flex">
             <span className="flex items-center gap-1" title="Active Players">
               <Users className="h-3.5 w-3.5 text-emerald-400" />
               {summary.playerCount}
@@ -304,27 +311,30 @@ export function TopBar({
         )}
 
         {/* Connection to the Command Center, and whether the DCS server is still sending */}
-        <div
+        <button type="button" popoverTarget="server-details" aria-label="Server details" className="shrink-0">
+        <span
           role="status"
-          title={
-            !connected
-              ? 'No connection to the Command Center: reconnecting'
-              : quiet
-                ? `No data from this DCS server since ${lastDataTime}`
-                : 'Receiving live data'
-          }
-          className={`flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-            !connected
-              ? 'bg-red-500/15 text-red-300 border border-red-500/30'
-              : quiet
-                ? 'bg-amber-500/15 text-amber-200 border border-amber-500/30'
-                : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+          title={`${connected ? 'Relay connected' : 'Reconnecting to relay'} · ${last}`}
+          className={`flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+            label === 'Replay' ? 'bg-sky-500/15 text-sky-300 border-sky-500/30' :
+            !connected ? 'bg-red-500/15 text-red-300 border-red-500/30' :
+            label !== 'Live' ? 'bg-amber-500/15 text-amber-200 border-amber-500/30' :
+              'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
           }`}
         >
           {connected ? <Wifi className="h-3 w-3" aria-hidden="true" /> : <WifiOff className="h-3 w-3" aria-hidden="true" />}
-          <span className="hidden sm:inline">
-            {!connected ? 'Offline' : quiet ? `No data since ${lastDataTime}` : 'Live'}
-          </span>
+          <span>{label}</span>
+          {age && !replay && <span aria-label={last} className="hidden min-[705px]:inline font-mono opacity-80">{age}</span>}
+        </span>
+        </button>
+        <div id="server-details" popover="auto" className="fixed inset-auto right-3 top-(--hud-top) w-72 max-w-[92vw] space-y-1.5 break-words rounded-lg border border-slate-600 bg-slate-950 p-4 text-xs text-slate-200 shadow-xl">
+          <strong>{summary?.serverName || activeServerId || 'Waiting for DCS'}</strong>
+          <p>{last}</p>
+          {summary && <>
+            <p>{summary.missionName} · {summary.theatre}</p>
+            <p>Mission time · {formatMissionClock(summary.startTime,summary.missionTime)}</p>
+            <p>{summary.playerCount} pilots · {summary.airCount} air · {summary.groundCount} surface</p>
+          </>}
         </div>
       </div>
     </header>

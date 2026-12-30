@@ -11,3 +11,10 @@ export function resolveChatPrefix(raw: string | undefined, alongsideDcsServerBot
   console.warn(`[Chat] CHAT_COMMAND_PREFIX "${value}" isn't 1-3 symbols (no letters, digits or spaces); using "${fallback}".`);
   return fallback;
 }
+
+/** Old hooks can omit audience. Keep both bots' private commands out of the bridge. */
+export function isPublicDcsChat(chat: { all?: boolean; isCommand?: boolean; message: string }, prefix: string): boolean {
+  const text = chat.message.trimStart();
+  return chat.all === true && !chat.isCommand && !text.startsWith(prefix)
+    && !/^[!-](?:linkme|911|vote|yes|no|forgive|help)(?:\s|$)/i.test(text);
+}

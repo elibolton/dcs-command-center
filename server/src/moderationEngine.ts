@@ -1,3 +1,4 @@
+import { discordText } from './discordFormat.js';
 import crypto from 'node:crypto';
 import { DcsCommandBridge } from './commandBridge.js';
 import { CommandDatabase } from './database.js';
@@ -20,6 +21,7 @@ interface PendingTkEntry {
 }
 
 export interface ModerationCallbacks {
+  onAssistance?: (title: string, detail: string, caller: { serverId:string; ucid?:string }) => Promise<boolean>;
   onAlert: (title: string, detail: string, color?: number) => void;
   /** A pilot just linked their DCS profile to Discord (reserved slots re-check their roles) */
   onLinked?: (ucid: string, discordId: string) => void;
@@ -30,6 +32,10 @@ export interface ModerationCallbacks {
 export class ModerationEngine {
   private linkCodes = new Map<string, LinkCodeEntry>();
   private pendingTksByVictim = new Map<string, PendingTkEntry>();
+  forgetPendingPenalties(ucid: string) {
+    for (const [key, penalty] of this.pendingTksByVictim)
+      if (penalty.actorUcid === ucid) this.pendingTksByVictim.delete(key);
+  }
   private tkKickThreshold = Number(process.env.TK_KICK_THRESHOLD ?? 30);
   // A single friendly-player TK (15 pts) only warns; a second one before points decay moves them to spectators.
   private tkSpectateThreshold = Number(process.env.TK_SPECTATE_THRESHOLD ?? 20);
@@ -75,7 +81,7 @@ export class ModerationEngine {
     if (cmd === '-help') {
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
-        target: author,
+        ...(ucid ? { targetUcid: ucid } : { targetName: author }),
         message: `Commands: ${p}911 <msg> (page admins), ${p}linkme <CODE> (link Discord), ${p}forgive (forgive teamkill)${this.callbacks.helpExtra?.(serverId) ?? ''}`,
       });
       return true;
@@ -89,8 +95,8 @@ export class ModerationEngine {
         const waitMin = Math.ceil((ModerationEngine.CALL_911_COOLDOWN_MS - (now - last)) / 60_000);
         this.commandBridge.sendCommand(serverId, {
           action: 'send_chat_to',
-          target: author,
-          message: `[911] Admins were already paged — you can page again in ${waitMin} min.`,
+          ...(ucid ? { targetUcid: ucid } : { targetName: author }),
+          message: `[911] Please wait before trying again. Cooldown remaining: ${waitMin} min.`,
         });
         return true;
       }
@@ -104,16 +110,23 @@ export class ModerationEngine {
         target: '',
         detail,
       });
-      this.commandBridge.sendCommand(serverId, {
-        action: 'send_chat_to',
-        target: author,
-        message: '[911] Your alert has been sent to server admins on Discord.',
+      const reply = (message: string) => this.commandBridge.sendCommand(serverId, {
+        action: 'send_chat_to', ...(ucid ? { targetUcid: ucid } : { targetName: author }), message,
       });
-      this.callbacks.onAlert(
-        `🚨 911 Admin Call — ${serverName}`,
-        `**${author}**${ucid ? ` (\`${ucid}\`)` : ''}: ${detail}`,
-        0xef4444
-      );
+      void (async () => {
+        let timer: NodeJS.Timeout | undefined;
+        let sent = false;
+        try {
+          const result = this.callbacks.onAssistance?.(`🚨 911 Admin Call — ${serverName}`, `**${discordText(author)}**: ${discordText(detail)}`, { serverId, ucid: ucid || undefined });
+          if (result) sent = await Promise.race([
+            result,
+            new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 15_000); }),
+          ]);
+        } catch { /* Delivery was not confirmed. Never echo the report into general chat. */ }
+        finally { clearTimeout(timer); }
+        reply(sent ? '[911] Posted to the admin role on Discord.'
+          : '[911] Discord delivery could not be confirmed. Contact an admin another way.');
+      })();
       return true;
     }
 
@@ -124,7 +137,7 @@ export class ModerationEngine {
         this.linkCodes.delete(code);
         this.commandBridge.sendCommand(serverId, {
           action: 'send_chat_to',
-          target: author,
+          ...(ucid ? { targetUcid: ucid } : { targetName: author }),
           message: '[Link] Invalid or expired code. Run /linkme in Discord to get a fresh code.',
         });
         return true;
@@ -132,7 +145,7 @@ export class ModerationEngine {
       if (!ucid) {
         this.commandBridge.sendCommand(serverId, {
           action: 'send_chat_to',
-          target: author,
+          ...(ucid ? { targetUcid: ucid } : { targetName: author }),
           message: '[Link] Could not read your DCS UCID — try again in a moment.',
         });
         return true;
@@ -142,20 +155,20 @@ export class ModerationEngine {
       this.callbacks.onLinked?.(ucid, entry.discordId);
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
-        target: author,
+        ...(ucid ? { targetUcid: ucid } : { targetName: author }),
         message: `[Link] Success! Linked DCS profile to Discord user ${entry.discordTag}.`,
       });
       return true;
     }
 
     if (cmd === '-forgive') {
-      const key = `${serverId}:${author.toLowerCase()}`;
+      const key = JSON.stringify([serverId, ucid?.toLowerCase()]);
       const pending = this.pendingTksByVictim.get(key);
       if (!pending || pending.expiresAt < Date.now()) {
         this.pendingTksByVictim.delete(key);
         this.commandBridge.sendCommand(serverId, {
           action: 'send_chat_to',
-          target: author,
+          ...(ucid ? { targetUcid: ucid } : { targetName: author }),
           message: '[TK] No recent teamkill to forgive.',
         });
         return true;
@@ -190,7 +203,7 @@ export class ModerationEngine {
     });
     this.callbacks.onAlert(
       `👁️ Watchlist Alert — ${serverName}`,
-      `Watched player **${playerName}** (\`${ucid}\`) connected.\nNote: *${watch.note || 'No note'}*`,
+      `Watched player **${discordText(playerName)}** connected.\nNote: *${discordText(watch.note || 'No note')}*`,
       0xf59e0b
     );
   }
@@ -199,16 +212,17 @@ export class ModerationEngine {
     serverId: string,
     serverName: string,
     ev: MissionEvent,
-    ucidLookup: (name: string) => string | undefined
+    ucidLookup: (name: string, role?: 'actor' | 'target') => string | undefined
   ): void {
     if (ev.kind !== 'kill') return;
-    if (!ev.actor || !ev.target || ev.actor === ev.target) return;
+    if (!ev.actor || !ev.target || ev.actorMapObject || ev.targetMapObject || ev.actorPlayer === false) return;
     if (ev.actorCoalition === 'neutral' || ev.actorCoalition !== ev.targetCoalition) return;
 
-    const actorUcid = ucidLookup(ev.actor);
+    const actorUcid = ucidLookup(ev.actor, 'actor');
     if (!actorUcid) return; // only punish human players
 
-    const victimUcid = ucidLookup(ev.target);
+    const victimUcid = ev.targetPlayer === false ? undefined : ucidLookup(ev.target, 'target');
+    if (victimUcid === actorUcid || (ev.actor === ev.target && !victimUcid)) return;
     const points = victimUcid ? 15 : 5;
     const totalPoints = this.db.addTkPoints(actorUcid, ev.actor, points);
     const inf = this.db.addInfraction({
@@ -221,7 +235,7 @@ export class ModerationEngine {
     });
 
     if (victimUcid) {
-      this.pendingTksByVictim.set(`${serverId}:${ev.target.toLowerCase()}`, {
+      this.pendingTksByVictim.set(JSON.stringify([serverId, victimUcid.toLowerCase()]), {
         infractionId: inf.id,
         serverId,
         actor: ev.actor,
@@ -232,7 +246,7 @@ export class ModerationEngine {
       });
       this.commandBridge.sendCommand(serverId, {
         action: 'send_chat_to',
-        target: ev.target,
+        targetUcid: victimUcid,
         message: `[TK] You were teamkilled by ${ev.actor}. Type ${this.commandPrefix}forgive within 60s to forgive.`,
       });
     }
@@ -241,21 +255,21 @@ export class ModerationEngine {
     if (totalPoints >= this.tkKickThreshold) {
       this.commandBridge.sendCommand(serverId, {
         action: 'kick',
-        target: ev.actor,
+        targetUcid: actorUcid,
         reason: `Auto-kicked for friendly fire threshold (${totalPoints} TK pts)`,
       });
       actionNote = `\n🔨 Auto-kicked for exceeding ${this.tkKickThreshold} TK points.`;
     } else if (totalPoints >= this.tkSpectateThreshold) {
       this.commandBridge.sendCommand(serverId, {
         action: 'spectate',
-        target: ev.actor,
+        targetUcid: actorUcid,
       });
       actionNote = `\n⚠️ Moved to spectators (${totalPoints}/${this.tkKickThreshold} TK pts).`;
     }
 
     this.callbacks.onAlert(
       `⚠️ Friendly Fire — ${serverName}`,
-      `**${ev.actor}** killed friendly **${ev.target}** with \`${ev.weapon || 'weapon'}\` (+${points} TK pts, total ${totalPoints}).${actionNote}`,
+      `**${discordText(ev.actor)}** killed friendly **${discordText(ev.target)}** with \`${ev.weapon || 'weapon'}\` (+${points} TK pts, total ${totalPoints}).${actionNote}`,
       0xf97316
     );
   }

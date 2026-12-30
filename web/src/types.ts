@@ -1,284 +1,38 @@
-export type Coalition = 'blue' | 'red' | 'neutral';
-export type UnitCategory = 'plane' | 'heli' | 'ground' | 'ship';
-export type AirbaseCategory = 'airdrome' | 'helipad' | 'ship';
+import type { Coalition, LatLon, WeatherInfo, PlayerInfo, TrailPoint, UnitState, WeaponState, MapDrawing, WeatherGrid, Detection, LaserSpot, AirbaseState, MapMark, FootholdZone, FootholdConnection, PlayerContribution, FootholdJtac, FootholdCsar, FootholdSideMission, CtldCrate, MissionEvent } from '../../server/src/types';
+export type {
+  Coalition,
+  UnitCategory,
+  AirbaseCategory,
+  LatLon,
+  WeatherInfo,
+  PlayerInfo,
+  TrailPoint,
+  UnitState,
+  WeaponState,
+  MapDrawing,
+  WeatherGrid,
+  Detection,
+  LaserSpot,
+  AirbaseState,
+  MapMark,
+  FootholdZoneDefenders,
+  FootholdZone,
+  FootholdConnection,
+  PlayerContribution,
+  FootholdJtac,
+  FootholdCsar,
+  FootholdSideMission,
+  CtldCrate,
+  MissionEventKind,
+  MissionEvent
+} from '../../server/src/types';
+
 export type FogMode = 'off' | 'hide_red' | 'hide_blue';
 export type FogSetting = FogMode | 'auto';
 
-export type BasemapMode = 'dark' | 'f10' | 'topo' | 'satellite';
+export type BasemapMode = 'dark' | 'f10' | 'topo' | 'satellite' | 'contrast';
 
-export interface LatLon {
-  lat: number;
-  lon: number;
-}
-
-export interface WeatherInfo {
-  windDir: number;
-  windKts: number;
-  tempC: number;
-  qnhHpa: number;
-  qnhInHg: number;
-  cloudBaseFt: number;
-}
-
-export interface PlayerInfo {
-  id: number | string;
-  ucid?: string;
-  name: string;
-  coalition: Coalition;
-  slot?: string;
-  ping?: number;
-}
-
-/** Trail point: lon, lat and altitude in metres MSL (older servers send no altitude). */
-export type TrailPoint = [lon: number, lat: number, alt?: number];
-
-export interface UnitState {
-  id: string;
-  name: string;
-  group: string;
-  type: string;
-  player: string;
-  coalition: Coalition;
-  cat: UnitCategory;
-  lat: number;
-  lon: number;
-  alt: number;
-  hdg: number;
-  spd: number;
-  vs: number;
-  fuel: number;
-  life: number;
-  radar: boolean;
-  /** Id of the unit this one's radar is locked on to */
-  tgt?: string;
-  updatedAt: number;
-  /** Fog of war: contact lost, this is the last-known position */
-  fogStale?: boolean;
-  fogLastSeen?: number;
-}
-
-export interface WeaponState {
-  id: string;
-  type: string;
-  coalition: Coalition;
-  launcher: string;
-  lat: number;
-  lon: number;
-  alt: number;
-  hdg: number;
-  spd: number;
-  /** DCS weapon category: 1 missile, 2 rocket, 3 bomb */
-  cat?: number;
-  /** Vertical speed, m/s */
-  vs?: number;
-  /** Id and name of the unit it is guiding on */
-  tgt?: string;
-  tgtName?: string;
-  /** Predicted impact point (bombs and rockets) */
-  impact?: { lat: number; lon: number };
-  /** Seconds to impact */
-  itt?: number;
-  /** Predicted fall path to the impact point: lon, lat, alt (m MSL) */
-  ipath?: Array<[number, number, number]>;
-  /** The impact point is rough: GPS and glide weapons steer and fly further than a free fall */
-  iapprox?: boolean;
-  /** Guidance: laser, gps, tv, ir, radar, command */
-  guid?: string;
-  /** Cluster bomb: submunitions spread around the impact point */
-  cluster?: boolean;
-  /** Laser spot the weapon is most likely guiding on, and its code */
-  laser?: string;
-  laserCode?: string;
-  updatedAt: number;
-}
-
-/** A mission editor drawing or trigger zone, in lon/lat */
-export interface MapDrawing {
-  id: string;
-  /** Editor layer: Red, Blue, Neutral, Common, Author, or "Trigger zones" */
-  layer: string;
-  kind: 'line' | 'polygon' | 'text' | 'icon' | 'zone';
-  pts: Array<[number, number]>;
-  closed: boolean;
-  /** DCS colour strings, "0xRRGGBBAA" */
-  color: string;
-  fill: string;
-  width: number;
-  style: string;
-  text: string;
-  size: number;
-}
-
-/** Wind on a grid at a few altitudes, and weather at each airfield */
-export interface WeatherGrid {
-  levelsFt: number[];
-  /** lon, lat, level index, wind from (deg true), knots */
-  grid: Array<[number, number, number, number, number]>;
-  fields: Array<{
-    name: string;
-    lat: number;
-    lon: number;
-    elevFt: number;
-    tempC: number;
-    qfeHpa: number;
-    qnhHpa: number;
-    windDir: number;
-    windKts: number;
-  }>;
-  cloudBaseFt: number;
-  cloudTopFt: number;
-  cloudPreset: string;
-  cloudDensity: number;
-  precip: number;
-  fog: boolean;
-  fogVisM: number;
-  fogTopFt: number;
-  visibilityM: number;
-  dust: boolean;
-  turbulence: number;
-}
-
-/** One side has detected an enemy unit. m: sensors, any of r radar, v visual, o optical, i IRST, w RWR, d datalink */
-export interface Detection {
-  side: Coalition;
-  tgt: string;
-  m: string;
-  /** The group that detected it (a radar one when there is one) */
-  by: string;
-}
-
-/** A laser designator or IR pointer spot (JTACs, CTLD, MOOSE or any other script) */
-export interface LaserSpot {
-  id: string;
-  /** Laser code, e.g. "1688"; empty for an IR pointer */
-  code: string;
-  ir: boolean;
-  coalition: Coalition;
-  /** Who is lasing */
-  src: string;
-  srcType: string;
-  lat: number;
-  lon: number;
-  alt: number;
-  /** Position of the designator, when known */
-  srcLat?: number;
-  srcLon?: number;
-  srcAlt?: number;
-  updatedAt: number;
-}
-
-export interface AirbaseState {
-  id: string;
-  name: string;
-  coalition: Coalition;
-  cat: AirbaseCategory;
-  lat: number;
-  lon: number;
-  alt: number;
-}
-
-export interface MapMark {
-  id: string;
-  coalition: Coalition;
-  author: string;
-  text: string;
-  lat: number;
-  lon: number;
-}
-
-export interface FootholdZoneDefenders {
-  total: number;
-  sam: number;
-  armor: number;
-  infantry: number;
-  air: number;
-  unitIds: string[];
-}
-
-export interface FootholdZone {
-  name: string;
-  lat: number;
-  lon: number;
-  altM: number;
-  radiusM: number;
-  side: Coalition;
-  level: number;
-  maxLevel: number;
-  active: boolean;
-  criticalAlive: number;
-  criticalTotal: number;
-  flavorText?: string;
-  isFrontline: boolean;
-  needsCapture: boolean;
-  needsRepair: boolean;
-  defenders: FootholdZoneDefenders;
-}
-
-export interface FootholdConnection {
-  from: string;
-  to: string;
-}
-
-export interface PlayerContribution {
-  credits: number;
-  rank?: string;
-}
-
-export interface FootholdJtac {
-  id: string;
-  name: string;
-  laserCode: string;
-  targetName: string;
-  targetType?: string;
-  lat: number;
-  lon: number;
-  alt: number;
-}
-
-export interface FootholdCsar {
-  id: string;
-  pilotName: string;
-  freq: string;
-  lat: number;
-  lon: number;
-  zoneName?: string;
-}
-
-export interface FootholdSideMission {
-  id: string;
-  title: string;
-  kind: string;
-  reward: number;
-  zoneName?: string;
-  lat?: number;
-  lon?: number;
-}
-
-export interface CtldCrate {
-  id: string;
-  name: string;
-  coalition: Coalition;
-  lat: number;
-  lon: number;
-}
-
-export interface PilotRecord {
-  ucid?: string; // admin-only; omitted on public stats routes
-  lastName: string;
-  firstSeen: number;
-  lastSeen: number;
-  flightSec: number;
-  killsAir: number;
-  killsGround: number;
-  killsSam: number;
-  killsShip: number;
-  totalKills: number;
-  deaths: number;
-  ejections: number;
-  takeoffs: number;
-  landings: number;
-  footholdRank: string;
-}
+export type PilotRecord = Omit<import('../../server/src/types').PilotRecord, 'ucid' | 'discordId' | 'tkPoints'>;
 
 export interface CombatLogEntry {
   id: number;
@@ -332,15 +86,7 @@ export interface InfractionRecord {
   forgiven: boolean;
 }
 
-export interface ScheduleStatus {
-  serverId: string;
-  restartIntervalHours: number;
-  waitUntilEmpty: boolean;
-  autoUpdateHourUtc: number | null;
-  nextRestartAt: number | null;
-  pendingRestart: boolean;
-  waitingForEmpty: boolean;
-}
+export type { ScheduleStatus } from '../../server/src/types';
 
 export interface MissionFileInfo {
   name: string;
@@ -355,6 +101,8 @@ export interface BackupRecord {
   createdAt: number;
   sizeBytes: number;
   itemsIncluded: string[];
+  status?: 'verified' | 'partial' | 'unknown';
+  skipped?: string[];
 }
 
 export interface LogLineEntry {
@@ -420,6 +168,7 @@ export interface ManagedServerStatus {
   fogOfWar?: FogSetting;
   /** Discord channel this server's mission log is posted to */
   discordLogChannelId?: string;
+  discordStatusChannelId?: string;
   /** This server's own two-way Discord chat channel */
   discordChatChannelId?: string;
   adopted?: boolean;
@@ -443,11 +192,12 @@ export interface HostTelemetry {
   memTotalGb: number;
   uptimeSec: number;
   dcsUpdating: boolean;
+  dcsUpdateError?: string;
   /** Logical CPUs, for CPU affinity */
   cpuCount?: number;
 }
 
-export type AppView = 'map' | 'stats' | 'admin' | 'setup';
+export type AppView = 'campaign' | 'map' | 'stats' | 'admin' | 'setup';
 
 export interface SupportAsset {
   unitId: string;
@@ -502,37 +252,9 @@ export interface FootholdState {
   alerts: FootholdAlert[];
 }
 
-export type MissionEventKind =
-  | 'shot'
-  | 'hit'
-  | 'kill'
-  | 'crash'
-  | 'dead'
-  | 'eject'
-  | 'takeoff'
-  | 'land'
-  | 'pilot_dead'
-  | 'base_captured'
-  | 'player_join'
-  | 'player_leave';
-
-export interface MissionEvent {
-  id: string;
-  t: number;
-  receivedAt: number;
-  kind: MissionEventKind;
-  actor: string;
-  actorType?: string;
-  actorCoalition: Coalition;
-  target?: string;
-  targetType?: string;
-  targetCoalition?: Coalition;
-  weapon?: string;
-  lat?: number;
-  lon?: number;
-}
-
 export interface ServerSummary {
+  missionSession?: number;
+  paused?: boolean;
   serverId: string;
   serverName: string;
   online: boolean;
@@ -598,8 +320,8 @@ export interface ServerDelta {
 }
 
 export type WsServerMessage =
-  | { type: 'servers'; servers: ServerSummary[] }
-  | { type: 'snapshot'; data: ServerSnapshot }
+  | { type: 'servers'; ts?: number; servers: ServerSummary[] }
+  | { type: 'snapshot'; ts?: number; data: ServerSnapshot }
   | { type: 'delta'; data: ServerDelta }
   | { type: 'pong'; ts: number }
   | { type: 'auth'; admin: boolean; revoked?: boolean };

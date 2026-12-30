@@ -1,6 +1,10 @@
+import {RadioControl} from './Radio';
+import { integrations, matchesIntegration } from '../lib/integrations';
 import { useCallback, useEffect, useState } from 'react';
 import { Github, Package, Plus, RefreshCw, Trash2 } from 'lucide-react';
 
+type Integration={name:string;server:string;version:string;testedBuild?:string;health:string;latest?:string;upload:boolean;
+  recordings:{name:string;size:number;modified:number}[]};
 interface TargetStatus {
   key: string;
   label: string;
@@ -56,6 +60,26 @@ const BLANK = { name: '', source: 'local' as 'local' | 'github', localPath: '', 
 
 /** Mods from the mods folder or GitHub releases, installed per server or into the DCS install */
 export function AdminModsTab({ authHeaders, onFlash }: Props) {
+  const [inventory,inspect]=useState<Integration[]>([]);
+  const [transferring,transfer]=useState(false);
+  async function refreshInventory(){
+    const res=await fetch('/api/admin/v1/integrations',{headers:authHeaders()}).catch(()=>null);
+    if(!res?.ok){inspect([]);setError('Integration inventory unavailable');return}
+    const list=await res.json();
+    inspect(Array.isArray(list)?list:[]);
+  }
+  async function upload(server:string,file:Integration['recordings'][number]){
+    if(prompt('Recording may reveal both sides. Type '+server+' to send '+file.name+' to its configured archive')!==server)return;
+    transfer(true);
+    try{
+      const r=await fetch('/api/admin/v1/integrations',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},
+        body:JSON.stringify({...file,server,confirm:server})});
+      const result=await r.json();
+      if(!r.ok)throw Error(result.error);
+      onFlash('Recording archived and verified · '+result.sha256.slice(0,12));
+    }catch(err){setError(err instanceof Error?err.message:'Check archive before retrying')}
+    finally{transfer(false)}
+  }
   const [data, setData] = useState<ModsData | null>(null);
   const [form, setForm] = useState(BLANK);
   const [adding, setAdding] = useState(false);
@@ -137,6 +161,41 @@ export function AdminModsTab({ authHeaders, onFlash }: Props) {
         </button>
       </div>
 
+      <RadioControl auth={authHeaders}/>
+      <details className="rounded-lg border border-slate-700 p-3 text-xs" onToggle={e=>{if(e.currentTarget.open)void refreshInventory()}}>
+        <summary className="cursor-pointer font-semibold text-slate-100">Integration catalogue · {integrations.length} tools</summary>
+        <p className="my-3 text-slate-400">Matches use managed package names. Check the version on each target. Version and tested builds for external installations are operator records. Heartbeats show freshness only.</p>
+        <button className="ui-control" onClick={()=>void refreshInventory()}>Refresh inventory</button>
+        <div className="divide-y divide-slate-800">
+          {integrations.map(([title,category,check])=>{
+            const matches=data.mods.filter(m=>matchesIntegration(title,m.name));
+            return <section key={title} className="grid gap-2 py-3 sm:grid-cols-[9rem_1fr_1fr]">
+              <div><h3 className="font-semibold text-slate-100">{title}</h3><span className="text-slate-400">{category}</span></div>
+              <div className="space-y-2 break-words">
+                {inventory.filter(i=>i.name===title).map(i=><div key={i.server}>
+                  <strong>{i.server} · {i.version}</strong><div>{i.health}</div>
+                  <div>Tested DCS build · {i.testedBuild||'Unverified'}</div>
+                  <div>Latest known · {i.latest||'Unknown'}</div>
+                  {i.recordings.map(f=><button className="ui-control block max-w-full whitespace-normal break-all" key={f.name}
+                    disabled={!i.upload||transferring||Date.now()-f.modified<120000} onClick={()=>void upload(i.server,f)}>
+                    Archive {f.name} · {(f.size/1048576).toFixed(1)} MB
+                  </button>)}
+                </div>)}
+                {!matches.length && <span className="text-slate-400">No managed package found</span>}
+                {matches.map(m=><div key={m.id}>
+                  <strong>{m.name}</strong> · {m.version || 'Version unknown'}
+                  <div>{m.source==='local'?'Manual updates':m.latestVersion?'Latest release '+m.latestVersion:'Release not checked'}</div>
+                  {m.job && <div className="text-amber-300">{m.job.error || m.job.kind}</div>}
+                  {m.targets.map(t=><div key={t.key} className={t.error?'text-rose-300':STATE_TEXT[t.state][1]}>
+                    {t.label} · {t.error || STATE_TEXT[t.state][0] || 'Not installed'} {t.version}
+                  </div>)}
+                </div>)}
+              </div>
+              <p className="leading-relaxed text-slate-300">{check}</p>
+            </section>;
+          })}
+        </div>
+      </details>
       {adding && (
         <div className="space-y-2 rounded-lg border border-sky-500/30 bg-slate-900/70 p-3 text-xs">
           <div className="flex flex-wrap gap-3">

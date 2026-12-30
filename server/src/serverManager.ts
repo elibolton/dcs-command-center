@@ -1,3 +1,4 @@
+import { FleetConfigError, readFleet } from './fleetConfig.js';
 import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +28,8 @@ import {
 } from './dcsProcess.js';
 
 export interface DcsServerManagerOptions {
+  reserveMods?: () => Promise<() => void>;
+  prepareMods?: (id: string) => Promise<void>;
   configFilePath?: string;
   /**
    * Another tool (DCSServerBot) owns the DCS processes: never start, stop, restart or update DCS,
@@ -47,8 +50,7 @@ export interface DcsServerManagerOptions {
   /** Runs before DCS_updater.exe, once the servers are stopped (e.g. take mods out of the install). */
   beforeDcsUpdate?: () => Promise<void>;
   /**
-   * Runs just before the Command Center launches a server (mods waiting to be installed, real-world
-   * weather). Errors are logged and the server starts anyway.
+   * Optional pre-launch work such as real-world weather. Errors are logged and startup continues.
    */
   beforeStart?: (serverId: string) => Promise<void>;
 }
@@ -71,6 +73,7 @@ interface ManagedRuntime {
   freezeAlerted: boolean;
   /** Automatic restarts in a row that didn't keep the server up (see RECOVERY_DELAYS_MS) */
   recoveryAttempts: number;
+  recoveryExhausted?: boolean;
   recoveryTimer?: NodeJS.Timeout;
   /** CPU affinity: what was last applied (pid:mask:priority), and how it went */
   affinityKey?: string;
@@ -107,7 +110,21 @@ export const EXTERNAL_CONTROL_DETAIL =
   'DCSServerBot starts, stops, restarts and updates this server (ALONGSIDE_DCSSERVERBOT=true), so the Command Center leaves it alone. Use DCSServerBot for that.';
 
 export class DcsServerManager {
-  public readonly externalControl: boolean;
+  private alongside: boolean;
+  public get externalControl(): boolean { return this.alongside; }
+
+  public setExternalControl(value: boolean): void {
+    this.alongside = value;
+    if (!value) return;
+    for (const timer of this.autoStartTimers) clearTimeout(timer);
+    this.autoStartTimers = [];
+    for (const rt of this.servers.values()) this.resetRecovery(rt);
+  }
+
+  public awaitingDiscovery(serverId: string): boolean {
+    const rt = this.servers.get(serverId);
+    return !!rt && !rt.config.simulated && !this.lastScan && !rt.desiredRunning;
+  }
   private servers = new Map<string, ManagedRuntime>();
   private watchdogTimer?: NodeJS.Timeout;
   private cpuSampleTimer?: NodeJS.Timeout;
@@ -115,6 +132,9 @@ export class DcsServerManager {
   private prevCpuTotals: { idle: number; total: number } | null = null;
   private cachedCpuPct = 0;
   private dcsUpdating = false;
+  private updateError?: string;
+  private readonly reserveMods?: DcsServerManagerOptions['reserveMods'];
+  private readonly prepareMods?: DcsServerManagerOptions['prepareMods'];
   private listeners = new Set<ServerLifecycleListener>();
   private configFilePath?: string;
   private processScanner: ProcessScanner;
@@ -131,8 +151,10 @@ export class DcsServerManager {
     private readonly worldState: WorldStateManager,
     options?: DcsServerManagerOptions
   ) {
+    this.reserveMods = options?.reserveMods;
+    this.prepareMods = options?.prepareMods;
     this.configFilePath = options?.configFilePath;
-    this.externalControl = options?.externalControl === true;
+    this.alongside = options?.externalControl === true;
     this.processScanner = options?.processScanner ?? (() => scanWindowsDcsProcesses());
     this.processKiller = options?.processKiller ?? defaultKiller;
     this.pidAlive = options?.isPidAlive ?? defaultIsPidAlive;
@@ -150,17 +172,23 @@ export class DcsServerManager {
     this.configFilePath = filePath;
   }
 
-  private persistConfigs(): void {
-    if (!this.configFilePath) return;
+  private changeConfigs(change: () => void): void {
     const configs = this.getConfigs();
-    if (configs.length === 0 || configs.every((c) => c.simulated)) return;
+    if (!this.configFilePath || configs.every(c => c.simulated)) {
+      change();
+      return;
+    }
+    readFleet(this.configFilePath);
+    const before = configs.map(c => ({ ...c }));
     try {
-      // Write-then-rename so a crash mid-write can never leave a truncated servers.json
+      change();
       const tmp = `${this.configFilePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(configs, null, 2) + '\n', 'utf8');
       fs.renameSync(tmp, this.configFilePath);
     } catch (err) {
+      for (const config of before) this.servers.get(config.serverId)!.config = config;
       console.error(`[ServerManager] Failed persisting ${this.configFilePath}:`, err);
+      throw new FleetConfigError(`Could not save ${this.configFilePath}. Check file permissions and free space.`);
     }
   }
 
@@ -206,7 +234,7 @@ export class DcsServerManager {
     this.servers.clear();
     for (const loaded of configs) {
       // With DCSServerBot in charge, nothing here may start or restart DCS on its own
-      const cfg = this.externalControl ? { ...loaded, autoStart: false, autoRestart: false } : loaded;
+      const cfg = loaded;
       const prev = existing.get(cfg.serverId);
       if (prev && !cfg.simulated && !prev.config.simulated) {
         // Keep the same runtime object: the running process's exit handler, timers and the start/stop
@@ -271,8 +299,8 @@ export class DcsServerManager {
    * our configured `-w <savedGamesName>` profiles, preventing duplicate launches.
    */
   public async adoptRunningProcesses(): Promise<number> {
-    const running = await this.processScanner();
-    if (running === null) return 0; // scan failed: change nothing
+    const running = await this.processScanner().catch(() => null);
+    if (this.dcsUpdating || running === null || running.some(p => !p.CommandLine?.trim())) return 0;
     const now = Date.now();
     this.lastScan = { at: now, pids: new Set(running.map((p) => p.ProcessId)) };
     if (running.length === 0) return 0;
@@ -323,6 +351,7 @@ export class DcsServerManager {
    */
   public async runAutoStart(staggerMs = 15_000): Promise<void> {
     await this.adoptRunningProcesses();
+    if (this.externalControl) return;
 
     const toLaunch = Array.from(this.servers.values()).filter(
       (rt) => !rt.config.simulated && rt.config.autoStart === true && rt.state === 'stopped'
@@ -345,14 +374,7 @@ export class DcsServerManager {
   }
 
   public static readConfigFile(filePath: string): ManagedServerConfig[] {
-    if (!fs.existsSync(filePath)) return [];
-    try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      return Array.isArray(parsed) ? (parsed as ManagedServerConfig[]) : [];
-    } catch (err) {
-      console.error(`[ServerManager] Failed reading ${filePath}:`, err);
-      return [];
-    }
+    return readFleet(filePath);
   }
 
   public startWatchdog(): void {
@@ -361,23 +383,34 @@ export class DcsServerManager {
   }
 
   /** Restarts a crashed server after a delay that grows with each crash in a row, then gives up. */
-  private scheduleAutoRecovery(rt: ManagedRuntime): void {
-    if (rt.config.autoRestart !== true) return;
+  private scheduleAutoRecovery(rt: ManagedRuntime, frozen = false): void {
+    if (this.externalControl || rt.config.autoRestart !== true) return;
     clearTimeout(rt.recoveryTimer);
+    rt.recoveryTimer = undefined;
     if (rt.startedAt && Date.now() - rt.startedAt >= RECOVERY_STABLE_MS) rt.recoveryAttempts = 0;
     if (rt.recoveryAttempts >= RECOVERY_DELAYS_MS.length) {
-      rt.lastError = `Crashed again after ${rt.recoveryAttempts} automatic restarts in a row, so auto-recovery stopped. Check dcs.log, then start the server by hand.`;
+      rt.recoveryExhausted = true;
+      rt.lastError = `Server unhealthy after ${rt.recoveryAttempts} automatic restarts in a row, so auto-recovery stopped. Check dcs.log, then start the server by hand.`;
       this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
       return;
     }
     const delay = RECOVERY_DELAYS_MS[rt.recoveryAttempts++];
-    rt.recoveryTimer = setTimeout(() => {
+    const recover = () => {
+      if (this.dcsUpdating) {
+        rt.recoveryTimer = setTimeout(recover, 5000);
+        return;
+      }
       rt.recoveryTimer = undefined;
       // Skip if an admin stopped/started it, or turned recovery off, in the meantime
-      if (rt.config.autoRestart === true && rt.desiredRunning && rt.state === 'crashed' && !this.dcsUpdating) {
+      if (frozen && !this.isFrozen(rt, Date.now())) {
+        rt.freezeAlerted = false;
+        return;
+      }
+      if (rt.config.autoRestart === true && rt.desiredRunning && !rt.busy && rt.state === (frozen ? 'running' : 'crashed')) {
         void this.restartServer(rt.config.serverId, true);
       }
-    }, delay);
+    };
+    rt.recoveryTimer = setTimeout(recover, delay);
   }
 
   /** Someone started, stopped or restarted the server on purpose: forget earlier crashes. */
@@ -385,6 +418,7 @@ export class DcsServerManager {
     clearTimeout(rt.recoveryTimer);
     rt.recoveryTimer = undefined;
     rt.recoveryAttempts = 0;
+    rt.recoveryExhausted = false;
   }
 
   /** Exposed for tests; normally driven by the watchdog interval. */
@@ -396,6 +430,7 @@ export class DcsServerManager {
       if (!this.lastScan || Date.now() - this.lastScan.at >= SCAN_INTERVAL_MS) {
         await this.adoptRunningProcesses();
       }
+      if (this.dcsUpdating) return;
       const now = Date.now();
       for (const rt of this.servers.values()) {
         if (rt.config.simulated || !rt.desiredRunning || rt.busy) continue;
@@ -433,6 +468,12 @@ export class DcsServerManager {
    * itself may be at fault while DCS (and a live Foothold campaign) runs fine. Only force a restart
    * when the DCS process has also stopped consuming CPU; otherwise alert once and leave it running.
    */
+  private isFrozen(rt: ManagedRuntime, now: number): boolean {
+    const summary = this.worldState.getSummary(rt.config.serverId);
+    return !!summary && !summary.paused && now - summary.lastSeen > FREEZE_TIMEOUT_MS &&
+      rt.cpu?.sampled === true && rt.cpu.stalledSince !== null && now - rt.cpu.stalledSince >= CPU_STALL_CONFIRM_MS;
+  }
+
   private checkFreeze(rt: ManagedRuntime, now: number): void {
     const summary = this.worldState.getSummary(rt.config.serverId);
     const uptime = rt.startedAt ? now - rt.startedAt : 0;
@@ -444,20 +485,22 @@ export class DcsServerManager {
       now - summary!.lastSeen > FREEZE_TIMEOUT_MS;
 
     if (!silent) {
+      if (rt.recoveryExhausted && summary && now - summary.lastSeen < FREEZE_TIMEOUT_MS && uptime >= RECOVERY_STABLE_MS) {
+        this.resetRecovery(rt);
+        rt.lastError = undefined;
+      }
       rt.freezeAlerted = false;
       return;
     }
 
-    const cpuStalled =
-      rt.cpu?.sampled === true &&
-      rt.cpu.stalledSince !== null &&
-      now - rt.cpu.stalledSince >= CPU_STALL_CONFIRM_MS;
+    const cpuStalled = this.isFrozen(rt, now);
 
-    if (cpuStalled && rt.config.autoRestart === true) {
-      rt.state = 'crashed';
+    if (cpuStalled && !this.externalControl && rt.config.autoRestart === true) {
+      if (rt.recoveryTimer || rt.recoveryExhausted) return;
+      rt.freezeAlerted = true;
       rt.lastError = 'Frozen: telemetry silent > 120s and DCS process CPU flat > 60s — auto-recovering';
       this.emit(rt.config.serverId, rt.config.serverName, 'crashed', rt.lastError);
-      void this.restartServer(rt.config.serverId, true);
+      this.scheduleAutoRecovery(rt, true);
       return;
     }
 
@@ -495,10 +538,11 @@ export class DcsServerManager {
       ramMb: r.ramMb,
       startedAt: r.startedAt,
       restarts: r.restarts,
-      autoStart: r.config.autoStart === true,
-      autoRestart: r.config.autoRestart === true,
+      autoStart: !this.externalControl && r.config.autoStart === true,
+      autoRestart: !this.externalControl && r.config.autoRestart === true,
       fogOfWar: r.config.fogOfWar ?? 'auto',
       discordLogChannelId: r.config.discordLogChannelId,
+      discordStatusChannelId: r.config.discordStatusChannelId,
       discordChatChannelId: r.config.discordChatChannelId,
       cpuCores: r.config.cpuCores?.length ? r.config.cpuCores : undefined,
       cpuPriority: r.config.cpuPriority,
@@ -521,40 +565,47 @@ export class DcsServerManager {
       memTotalGb: Math.round((totalMem / 1024 ** 3) * 10) / 10,
       uptimeSec: Math.round(os.uptime()),
       dcsUpdating: this.dcsUpdating,
+      dcsUpdateError: this.updateError,
       cpuCount: os.cpus().length,
     };
   }
 
   public setAutoStart(serverId: string, enabled: boolean): boolean {
     const rt = this.servers.get(serverId);
-    if (!rt || (this.externalControl && enabled)) return false;
-    rt.config.autoStart = enabled;
-    this.persistConfigs();
+    if (!rt) return false;
+    if (this.externalControl) return false;
+    this.changeConfigs(() => {
+      rt.config.autoStart = enabled;
+    });
     return true;
   }
 
   public setAutoRestart(serverId: string, enabled: boolean): boolean {
     const rt = this.servers.get(serverId);
-    if (!rt || (this.externalControl && enabled)) return false;
-    rt.config.autoRestart = enabled;
-    this.persistConfigs();
+    if (!rt) return false;
+    if (this.externalControl) return false;
+    this.changeConfigs(() => {
+      rt.config.autoRestart = enabled;
+    });
     return true;
   }
 
   /** Saves a server's restart schedule. The DCS update hour is one setting shared by every server. */
   public setSchedule(
     serverId: string,
-    schedule: { restartIntervalHours: number; waitUntilEmpty: boolean; autoUpdateHourUtc: number | null }
+    schedule: import('./types.js').ScheduleConfig
   ): void {
     // With DCSServerBot in charge, schedules are ignored: leave the saved ones alone
     if (this.externalControl) return;
     const rt = this.servers.get(serverId);
-    if (rt) {
-      rt.config.restartIntervalHours = schedule.restartIntervalHours;
-      rt.config.waitUntilEmpty = schedule.waitUntilEmpty;
-    }
-    for (const s of this.servers.values()) s.config.autoUpdateHourUtc = schedule.autoUpdateHourUtc;
-    this.persistConfigs();
+    this.changeConfigs(() => {
+      if (rt) {
+        rt.config.dailyRestart = schedule.dailyRestart ?? undefined;
+        rt.config.restartIntervalHours = schedule.restartIntervalHours;
+        rt.config.waitUntilEmpty = schedule.waitUntilEmpty;
+      }
+      for (const s of this.servers.values()) s.config.autoUpdateHourUtc = schedule.autoUpdateHourUtc;
+    });
   }
 
   /** Whether any server is in the middle of a start, stop or restart. */
@@ -566,12 +617,13 @@ export class DcsServerManager {
   public setCpuSettings(serverId: string, cores: number[], priority: CpuPriority): boolean {
     const rt = this.servers.get(serverId);
     if (!rt) return false;
-    if (cores.length) rt.config.cpuCores = cores;
-    else delete rt.config.cpuCores;
-    if (priority === 'normal') delete rt.config.cpuPriority;
-    else rt.config.cpuPriority = priority;
+    this.changeConfigs(() => {
+      if (cores.length) rt.config.cpuCores = cores;
+      else delete rt.config.cpuCores;
+      if (priority === 'normal') delete rt.config.cpuPriority;
+      else rt.config.cpuPriority = priority;
+    });
     rt.affinity = undefined;
-    this.persistConfigs();
     void this.applyCpuSettings();
     return true;
   }
@@ -625,28 +677,32 @@ export class DcsServerManager {
   public setDiscordChatChannel(serverId: string, channelId: string | null): boolean {
     const rt = this.servers.get(serverId);
     if (!rt) return false;
-    if (channelId) rt.config.discordChatChannelId = channelId;
-    else delete rt.config.discordChatChannelId;
-    this.persistConfigs();
+    this.changeConfigs(() => {
+      if (channelId) rt.config.discordChatChannelId = channelId;
+      else delete rt.config.discordChatChannelId;
+    });
     return true;
   }
 
   /** Where this server's mission log goes in Discord; null stops posting it */
-  public setDiscordLogChannel(serverId: string, channelId: string | null): boolean {
+  public setDiscordLogChannel(serverId: string, channelId: string | null, purpose:'log'|'status'='log'): boolean {
     const rt = this.servers.get(serverId);
     if (!rt) return false;
-    if (channelId) rt.config.discordLogChannelId = channelId;
-    else delete rt.config.discordLogChannelId;
-    this.persistConfigs();
+    this.changeConfigs(() => {
+      const key = purpose==='log' ? 'discordLogChannelId' : 'discordStatusChannelId';
+      if (channelId) rt.config[key] = channelId;
+      else delete rt.config[key];
+    });
     return true;
   }
 
   public setFogOfWar(serverId: string, value: 'auto' | 'off' | 'hide_red' | 'hide_blue'): boolean {
     const rt = this.servers.get(serverId);
     if (!rt) return false;
-    if (value === 'auto') delete rt.config.fogOfWar;
-    else rt.config.fogOfWar = value;
-    this.persistConfigs();
+    this.changeConfigs(() => {
+      if (value === 'auto') delete rt.config.fogOfWar;
+      else rt.config.fogOfWar = value;
+    });
     return true;
   }
 
@@ -675,6 +731,7 @@ export class DcsServerManager {
   }
 
   public async stopServer(serverId: string): Promise<ActionResult> {
+    if (this.dcsUpdating) return { ok: false, detail: UPDATING_DETAIL };
     if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     const rt = this.servers.get(serverId);
     if (!rt) return { ok: false, detail: `Unknown server ${serverId}` };
@@ -691,7 +748,7 @@ export class DcsServerManager {
     if (this.dcsUpdating) return { ok: false, detail: UPDATING_DETAIL };
     return this.withLock(rt, async () => {
       if (!isAutoRecovery) this.resetRecovery(rt);
-      const stopped = await this.stopInternal(rt);
+      const stopped = await this.stopInternal(rt, true);
       if (!stopped.ok) return stopped;
       rt.restarts += 1;
       await sleep(this.restartDelayMs ?? (rt.config.simulated ? 350 : 2000));
@@ -715,6 +772,8 @@ export class DcsServerManager {
     rt.freezeAlerted = false;
 
     if (rt.config.simulated) {
+      const blocked = await this.checkMods(rt);
+      if (blocked) return blocked;
       await this.runBeforeStart(rt);
       rt.state = 'running';
       rt.startedAt = Date.now();
@@ -724,11 +783,19 @@ export class DcsServerManager {
     }
 
     // Duplicate-process guard: check if this Saved Games profile is already running
-    if (rt.config.savedGamesName) {
-      const running = await this.processScanner();
-      const existing = running?.find((p) =>
-        matchProfileInCommandLine(p.CommandLine, rt.config.savedGamesName)
-      );
+    {
+      const profile = rt.config.savedGamesName || 'DCS';
+      let running: WindowsProcessEntry[] | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        running = await this.processScanner().catch(() => null);
+        if (running && running.every(p => p.CommandLine?.trim())) break;
+        running = null;
+      }
+      if (!running) {
+        rt.lastError = 'Cannot verify running DCS processes. Check Windows CIM access and the service account permissions, then retry Start.';
+        return { ok: false, detail: rt.lastError };
+      }
+      const existing = running.find(p => matchProfileInCommandLine(p.CommandLine, profile));
       if (existing) {
         rt.pid = existing.ProcessId;
         rt.ramMb = existing.WorkingSetSize ? Math.round(existing.WorkingSetSize / (1024 * 1024)) : undefined;
@@ -759,6 +826,8 @@ export class DcsServerManager {
     }
 
     rt.state = 'starting';
+    const blocked = await this.checkMods(rt);
+    if (blocked) return blocked;
     await this.runBeforeStart(rt);
     let child: ChildProcess;
     try {
@@ -770,6 +839,7 @@ export class DcsServerManager {
     } catch (err) {
       rt.state = 'crashed';
       rt.lastError = `Failed to launch DCS: ${err instanceof Error ? err.message : String(err)}`;
+      this.emit(serverId, rt.config.serverName, 'crashed', rt.lastError);
       return { ok: false, detail: rt.lastError };
     }
 
@@ -799,7 +869,7 @@ export class DcsServerManager {
     child.on('exit', (code) => {
       // A late 'exit' from a previous process must never clobber the one that replaced it
       if (rt.proc !== child) return;
-      const unexpected = rt.desiredRunning && !this.dcsUpdating;
+      const unexpected = rt.desiredRunning && rt.state !== 'stopping';
       rt.proc = null;
       rt.pid = null;
       rt.cpu = undefined;
@@ -829,9 +899,9 @@ export class DcsServerManager {
    * Graceful first (lets DCS finish writes and close cleanly), force-kill only after a timeout,
    * and only report "stopped" once the process is actually gone.
    */
-  private async stopInternal(rt: ManagedRuntime): Promise<ActionResult> {
+  private async stopInternal(rt: ManagedRuntime, temporary = false): Promise<ActionResult> {
     const serverId = rt.config.serverId;
-    rt.desiredRunning = false;
+    if (!temporary) rt.desiredRunning = false;
 
     if (rt.config.simulated) {
       rt.state = 'stopped';
@@ -883,6 +953,16 @@ export class DcsServerManager {
   private beforeDcsUpdate?: () => Promise<void>;
   private beforeStart?: (serverId: string) => Promise<void>;
 
+  private async checkMods(rt: ManagedRuntime): Promise<ActionResult | undefined> {
+    try {
+      await this.prepareMods?.(rt.config.serverId);
+    } catch (err) {
+      rt.state = 'stopped';
+      rt.lastError = String(err);
+      return { ok: false, detail: rt.lastError };
+    }
+  }
+
   private async runBeforeStart(rt: ManagedRuntime): Promise<void> {
     if (!this.beforeStart) return;
     try {
@@ -909,84 +989,92 @@ export class DcsServerManager {
     if (this.hasBusyServer()) {
       return { ok: false, detail: 'A server is starting or stopping. Try the DCS update again when it has finished.' };
     }
-    this.dcsUpdating = true;
-
-    const previouslyRunning = Array.from(this.servers.values())
-      // One waiting for its automatic restart comes back after the update too
-      .filter((r) => r.state === 'running' || (r.state === 'crashed' && r.recoveryTimer !== undefined))
-      .map((r) => r.config.serverId);
-
-    const allSimulated = Array.from(this.servers.values()).every((r) => r.config.simulated);
-
-    try {
-      for (const id of previouslyRunning) {
-        const rt = this.servers.get(id)!;
-        this.emit(id, rt.config.serverName, 'updating', 'Stopping server for DCS World update');
-        if (!rt.config.simulated) {
-          const res = await this.withLock(rt, () => this.stopInternal(rt));
-          if (!res.ok) {
-            this.dcsUpdating = false;
-            return { ok: false, detail: `Update aborted — could not stop ${rt.config.serverName}: ${res.detail}` };
-          }
+    const servers = [...this.servers.values()];
+    const native = servers.filter(rt => !rt.config.simulated);
+    const updaters = [...new Set(native.map(rt => rt.config.updaterExePath).filter((s): s is string => !!s))];
+    if (!servers.length) return { ok: false, detail: 'No managed DCS servers.' };
+    if (native.length) {
+      if (process.platform !== 'win32') return { ok: false, detail: 'DCS updates require a Windows host.' };
+      if (!updaters.length) return { ok: false, detail: 'DCS_updater.exe is not configured.' };
+      for (const exe of updaters) {
+        try {
+          if (!fs.statSync(exe).isFile()) throw new Error('Not a file');
+          fs.accessSync(exe, fs.constants.X_OK);
+        } catch {
+          return { ok: false, detail: `DCS_updater.exe not available (${exe}). No servers stopped.` };
         }
+      }
+    }
+
+    this.dcsUpdating = true;
+    this.updateError = undefined;
+    const stopped: ManagedRuntime[] = [];
+    const failures: string[] = [];
+    let release: (() => void) | undefined;
+    let preparing = false;
+    let stage = 'reserving mod files';
+    try {
+      release = await this.reserveMods?.();
+      for (const rt of servers) {
+        if (rt.state !== 'running' || (native.length && rt.config.simulated)) continue;
+        const { serverId, serverName } = rt.config;
+        stage = `stopping ${serverName}`;
+        this.emit(serverId, serverName, 'updating', 'Stopping server for DCS World update');
+        try {
+          const result = await this.withLock(rt, () => this.stopInternal(rt, true));
+          if (!result.ok) throw new Error(result.detail);
+        } catch (err) {
+          // A killer can throw after terminating the process. Only relaunch confirmed stops.
+          if (!rt.pid || !this.pidAlive(rt.pid)) stopped.push(rt);
+          else rt.state = 'running';
+          throw err;
+        }
+        stopped.push(rt);
         rt.state = 'updating';
       }
+      stage = 'removing install mods';
+      preparing = true;
+      await this.beforeDcsUpdate?.();
+      for (const exe of updaters) {
+        stage = `running ${exe}`;
+        const result = await runCommand(exe, ['--quiet', 'update']);
+        if (result.error || result.code !== 0) throw new Error(result.error || `exit code ${result.code ?? 'unknown'}`);
+      }
     } catch (err) {
-      this.dcsUpdating = false;
-      throw err;
-    }
-
-    if (allSimulated || process.platform !== 'win32') {
-      setTimeout(() => {
-        this.dcsUpdating = false;
-        for (const id of previouslyRunning) {
-          const rt = this.servers.get(id);
-          if (rt) {
-            rt.state = 'running';
-            rt.startedAt = Date.now();
-            this.emit(id, rt.config.serverName, 'updated', 'DCS update check complete — server online');
+      failures.push(`Update failed while ${stage}: ${String(err)}`);
+    } finally {
+      try {
+        if (preparing) {
+          try {
+            await this.afterDcsUpdate?.();
+          } catch (err) {
+            failures.push(`Post-update restoration failed: ${String(err)}`);
           }
         }
-      }, 2500);
-      return { ok: true, detail: 'Simulated DCS_updater.exe --quiet update running (completes in ~2.5s)' };
+        for (const [i, rt] of stopped.entries()) {
+          const { serverId, serverName, simulated } = rt.config;
+          if (i && !simulated) await sleep(UPDATE_RELAUNCH_STAGGER_MS);
+          rt.state = 'stopped';
+          if (!rt.desiredRunning) continue;
+          try {
+            const res = await this.withLock(rt, () => this.startInternal(rt));
+            if (!res.ok) failures.push(`Could not restart ${serverName}: ${res.detail}`);
+            this.emit(serverId, serverName, 'updated', `${failures.length ? 'Update incomplete' : 'Update complete'}. ${res.detail}`);
+          } catch (err) {
+            rt.state = 'stopped';
+            failures.push(`Could not restart ${serverName}: ${String(err)}`);
+          }
+        }
+      } finally {
+        try { release?.(); } finally { this.dcsUpdating = false; }
+      }
     }
-
-    const updaterPath = Array.from(this.servers.values()).find((r) => r.config.updaterExePath)?.config.updaterExePath;
-    if (!updaterPath || !fs.existsSync(updaterPath)) {
-      this.dcsUpdating = false;
-      void this.relaunchAfterUpdate(previouslyRunning, 'Updater not found');
-      return { ok: false, detail: `DCS_updater.exe not found (${updaterPath || 'not configured'})` };
+    if (failures.length) {
+      this.updateError = failures.join(' | ');
+      console.error('[ServerManager]', this.updateError);
+      return { ok: false, detail: this.updateError };
     }
-
-    try {
-      await this.beforeDcsUpdate?.();
-    } catch (err) {
-      console.error('[ServerManager] Pre-update step failed:', err);
-    }
-    const result = await runCommand(updaterPath, ['--quiet', 'update']);
-    try {
-      await this.afterDcsUpdate?.();
-    } catch (err) {
-      console.error('[ServerManager] Post-update hook failed:', err);
-    }
-    this.dcsUpdating = false;
-    const detail = result.error
-      ? `DCS_updater.exe failed to run: ${result.error}`
-      : `DCS_updater.exe finished with exit code ${result.code ?? 'unknown'}`;
-    // Relaunch in the background, staggered so several multi-GB DCS instances never load at once
-    void this.relaunchAfterUpdate(previouslyRunning, detail);
-    return { ok: !result.error && result.code === 0, detail };
-  }
-
-  private async relaunchAfterUpdate(serverIds: string[], reason: string): Promise<void> {
-    for (let i = 0; i < serverIds.length; i++) {
-      if (i > 0) await sleep(UPDATE_RELAUNCH_STAGGER_MS);
-      const rt = this.servers.get(serverIds[i]);
-      if (!rt) continue;
-      if (rt.state === 'updating') rt.state = 'stopped';
-      const res = await this.startServer(serverIds[i]);
-      this.emit(serverIds[i], rt.config.serverName, 'updated', `${reason} — ${res.detail}`);
-    }
+    return { ok: true, detail: native.length ? 'DCS update completed.' : 'Simulated DCS update completed.' };
   }
 
   public close(): void {

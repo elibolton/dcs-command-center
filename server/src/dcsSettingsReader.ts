@@ -3,7 +3,8 @@ import path from 'node:path';
 import { DcsServerSettingsSummary } from './types.js';
 
 function unescapeLuaString(s: string): string {
-  return s.replace(/\\\\/g, '\\').replace(/\\"/g, '"').replace(/\\n/g, '\n');
+  return s.replace(/\\([\\\"nrt])/g, (_, c: string) =>
+    c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c);
 }
 
 /**

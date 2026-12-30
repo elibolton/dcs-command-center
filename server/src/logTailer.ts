@@ -13,42 +13,30 @@ function classifyLine(line: string): LogLineEntry['level'] {
 export class DcsLogTailer {
   constructor(private readonly getConfigs: () => ManagedServerConfig[]) {}
 
-  private resolveLogPath(cfg: ManagedServerConfig): string | null {
-    if (cfg.savedGamesPath) {
-      const p = path.join(cfg.savedGamesPath, 'Logs', 'dcs.log');
-      if (fs.existsSync(p)) return p;
-    }
-    if (cfg.savedGamesName) {
-      const p = path.join(os.homedir(), 'Saved Games', cfg.savedGamesName, 'Logs', 'dcs.log');
-      if (fs.existsSync(p)) return p;
-    }
-    return null;
-  }
-
-  public getTail(serverId: string, maxLines = 150): { source: string; lines: LogLineEntry[] } {
-    const cfg = this.getConfigs().find((c) => c.serverId === serverId);
-    if (cfg && !cfg.simulated) {
-      const logPath = this.resolveLogPath(cfg);
-      if (logPath) {
-        const stat = fs.statSync(logPath);
-        const readBytes = Math.min(stat.size, 96 * 1024); // read last 96 KB efficiently
-        const fd = fs.openSync(logPath, 'r');
-        const buf = Buffer.alloc(readBytes);
+  public getTail(serverId: string, maxLines = 150): {
+    source: string; status: 'missing' | 'unreadable' | 'empty' | 'live' | 'simulated'; lines: LogLineEntry[];
+  } {
+    const cfg = this.getConfigs().find(c => c.serverId === serverId);
+    if (!cfg?.simulated) {
+      const root = cfg?.savedGamesPath || (cfg?.savedGamesName && path.join(os.homedir(), 'Saved Games', cfg.savedGamesName));
+      if (!root) return {source: 'No Saved Games folder configured', status: 'missing', lines: []};
+      const source = path.join(root, 'Logs', 'dcs.log');
+      try {
+        const fd = fs.openSync(source, 'r');
         try {
-          fs.readSync(fd, buf, 0, readBytes, stat.size - readBytes);
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile()) return {source, status: 'unreadable', lines: []};
+          const count = Math.min(stat.size, 96 * 1024);
+          const buf = Buffer.alloc(count);
+          const read = fs.readSync(fd, buf, 0, count, stat.size - count);
+          const rows = buf.toString('utf8', 0, read).split(/\r?\n/).filter(Boolean).slice(-maxLines);
+          return {source, status: rows.length ? 'live' : 'empty',
+            lines: rows.map((text, idx) => ({lineNo: idx + 1, level: classifyLine(text), text}))};
         } finally {
           fs.closeSync(fd);
         }
-        const rawLines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
-        const sliced = rawLines.slice(-maxLines);
-        return {
-          source: logPath,
-          lines: sliced.map((text, idx) => ({
-            lineNo: idx + 1,
-            level: classifyLine(text),
-            text,
-          })),
-        };
+      } catch (err) {
+        return {source, status: (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable', lines: []};
       }
     }
 
@@ -68,7 +56,7 @@ export class DcsLogTailer {
     ];
 
     return {
-      source: cfg?.simulated ? `Simulated dcs.log (${serverId})` : 'dcs.log not found yet',
+      source: `Simulated dcs.log (${serverId})`, status: 'simulated',
       lines: mockLines.map((text, idx) => ({
         lineNo: idx + 1,
         level: classifyLine(text),

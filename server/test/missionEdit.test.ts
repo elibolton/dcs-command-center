@@ -248,3 +248,50 @@ describe('MissionEditor', () => {
     expect(() => editor.apply(saves, { time: 'day' })).toThrow(/Foothold/);
   });
 });
+
+it('previews a stopped startup preset and recovers both originals after a failed launch',async()=>{
+  const {MissionPresets}=await import('../src/missionPresets.js');
+  const file=fs.realpathSync(writeMiz()),settings=path.join(fs.realpathSync(dir),'serverSettings.lua');
+  const original=fs.readFileSync(file),config='cfg = {\n  ["password"] = "old",\n}';
+  fs.writeFileSync(settings,config);
+  const store=new Map(),calls:number[]=[];
+  const db={getSetting:(k:string)=>store.get(k),setSetting:(k:string,v:unknown)=>store.set(k,structuredClone(v))};
+  const load=()=>new MissionPresets(db,path.join(dir,'backup'),()=>({file,settings}),(_,h)=>{calls.push(h);return true});
+  const p=load(),passwordKey='DCS_PRESET_PASSWORD_FIXTURE';
+  const request={action:'preview',time:'night',weather:'rain',hours:6,passwordKey,
+    rules:[{field:'group',name:'VIP',pattern:'VIP',ucids:['a'.repeat(32)]}]};
+  function preview(){
+    const value=p.change('s',request);
+    if(!('token' in value))throw new Error();
+    return {action:'queue',confirm:'s',token:value.token};
+  }
+  const old=process.env[passwordKey];
+  try{
+    process.env[passwordKey]='private-secret';
+    const first=preview();
+    expect(fs.readFileSync(file)).toEqual(original);
+    fs.appendFileSync(settings,' ');
+    expect(()=>p.change('s',first)).toThrow(/changed/);
+    fs.writeFileSync(settings,config);
+    p.change('s',preview());
+    p.begin('s');
+    expect(fs.readFileSync(settings,'utf8')).toContain('private-secret');
+    expect(JSON.stringify([...store])).not.toContain('private-secret');
+    expect(fs.readFileSync(file)).not.toEqual(original);
+    expect(p.confirm('s','wrong.miz')).toBe(false);
+    expect(calls).toEqual([]);
+    load().rollback('s');
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(fs.readFileSync(settings,'utf8')).toBe(config);
+    p.change('s',preview());p.begin('s');
+    expect(p.confirm('s',file)).toBe(true);
+    expect(calls).toEqual([6]);
+    expect(p.slots('s',file)).toHaveLength(1);
+    expect(load().status('s').savedFile).toBe(path.basename(file));
+    expect(load().change('s',{action:'reuse',file:path.basename(file)})).toMatchObject({intervalHours:6,reservations:['VIP']});
+    expect(()=>load().change('s',{action:'reuse',file:'wrong.miz'})).toThrow();
+    expect(p.slots('s','other.miz')).toHaveLength(0);
+    p.rollback('s');
+    expect(fs.readFileSync(file)).not.toEqual(original);
+  }finally{if(old===undefined)delete process.env[passwordKey];else process.env[passwordKey]=old}
+});

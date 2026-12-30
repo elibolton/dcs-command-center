@@ -25,7 +25,7 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
   if (!replay.active) {
     return (
       <button
-        onClick={replay.open}
+        onClick={()=>replay.open()}
         className="pointer-events-auto order-2 flex items-center gap-1.5 rounded-full bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-lg ring-1 ring-slate-700 backdrop-blur-md hover:ring-sky-500/60"
         title="Replay the last hour" aria-label="Replay the last hour"
       >
@@ -40,13 +40,20 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
   const end = index?.end ?? null;
   const span = start !== null && end !== null ? Math.max(1, end - start) : 1;
   const pct = start !== null ? ((replay.t - start) / span) * 100 : 0;
+  const link = new URL(location.pathname,location.origin);
+  if (index) {
+    link.searchParams.set('server',index.serverId);
+    link.searchParams.set('replay',String(Math.floor(replay.t)));
+    if (index.missionSession!=null) link.searchParams.set('session',String(index.missionSession));
+    if (replay.archive) link.searchParams.set('archive',replay.archive);
+  }
   const markers = (index?.events ?? []).filter((e) => EVENT_COLOR[e.event.kind]);
 
   return (
     <div className="replay-open pointer-events-auto -order-1 w-[min(720px,100%)] rounded-xl bg-slate-950/92 px-3 py-2 shadow-2xl ring-1 ring-sky-500/40 backdrop-blur-md">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-slate-300">
         <span className="flex items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-sky-200">
-          <History className="h-3 w-3" /> Replay
+          <History className="h-3 w-3" /> {replay.archive ? `Archive · ${index?.missionName ?? ""}` : "Replay · Recorded tracks only"}
         </span>
         <button
           onClick={() => replay.seek(replay.t - 30_000)}
@@ -81,6 +88,15 @@ export function ReplayBar({ replay }: { replay: ReplayState }) {
             </button>
           ))}
         </div>
+        {index && start!==null && <a href={link.toString()} target="_blank" rel="noreferrer"
+          title="Open this time in a new tab or copy the link" className="text-sky-200 underline">
+          {replay.archive?'Owner link':'Time link'}
+        </a>}
+        {markers.length>0 && <select aria-label="Seek to engagement" value="" className="max-w-40 rounded bg-slate-900 p-1"
+          onChange={e=>{replay.setPlaying(false);replay.seek(Number(e.target.value));}}>
+          <option value="" disabled>Events ({markers.length})</option>
+          {markers.map((e,i)=><option key={i} value={e.t}>{clock(e.t)} · {e.event.kind} · {e.event.actor} {e.event.target}</option>)}
+        </select>}
         <span className="ml-auto font-mono text-[11px] text-slate-200">
           {start !== null ? clock(replay.t) : '--:--:--'}
           {end !== null && <span className="ml-1.5 text-slate-500">{ago(end - replay.t)}</span>}

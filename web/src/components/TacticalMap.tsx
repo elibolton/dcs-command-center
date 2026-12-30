@@ -17,8 +17,6 @@ import {
 } from '../types';
 import {
   createCirclePolygon,
-  metersToFeet,
-  msToKnots,
 } from '../lib/geo';
 import { registerTacticalIcons } from '../lib/icons';
 import { buildMgrsGrid } from '../lib/mgrsGrid';
@@ -50,7 +48,12 @@ export interface RulerState {
   liveCursor: LatLon | null;
 }
 
+import { type Display, altitude, speed, unitName } from '../lib/display';
 interface TacticalMapProps {
+  flightPlan?:import('../../../server/src/flightPlans').FlightPlan;
+  display: Display;
+  ownship: string | null;
+  playbackTime?: number;
   active: boolean;
   revision: number;
   /** Changes only when units at rest change (see useTelemetry) */
@@ -107,12 +110,16 @@ export function TacticalMap(props: TacticalMapProps) {
   const latestPropsRef = useRef(props);
   latestPropsRef.current = props;
   /** What the units-at-rest source was last built from */
+  const groupCache=useRef<{revision:number;server:string|null;focused:string|null;ownship:string|null;
+    enabled:boolean;units:Map<string,UnitState>;groups:Map<string,string>;signature:string}|null>(null);
   const staticKeyRef = useRef<unknown[] | null>(null);
 
+  const [tileIssue, setTileIssue] = useState<BasemapMode>();
   // Initialize MapLibre once
   useEffect(() => {
     if (!containerRef.current) return;
     const preset = getTheaterPreset(props.theatre);
+    const mapStart = performance.now();
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: INITIAL_STYLE,
@@ -122,6 +129,20 @@ export function TacticalMap(props: TacticalMapProps) {
       attributionControl: { compact: true },
       // Labels fading in after every update kept the map repainting at the screen's full refresh rate
       fadeDuration: 0,
+    });
+
+    // Keep failed background imagery separate from DCS feed health.
+    const background = (id?:string) => {
+      const mode=latestPropsRef.current.basemap;
+      return id?.startsWith('basemap-'+(mode==='contrast'?'dark':mode));
+    };
+    map.on('error', event=>{
+      const {sourceId} = event as {sourceId?:string};
+      if (background(sourceId)) setTileIssue(latestPropsRef.current.basemap);
+    });
+    map.on('sourcedata', event=>{
+      if (background(event.sourceId) && event.isSourceLoaded && event.tile?.state==='loaded')
+        setTileIssue(undefined);
     });
 
     // MapLibre's own keyboard controls (focus the map, then arrows / + / -): say so to screen readers
@@ -152,6 +173,8 @@ export function TacticalMap(props: TacticalMapProps) {
     map.once('idle', foldCredits);
 
     map.on('load', () => {
+      performance.mark('dcs-map-ready');
+      performance.measure('dcs-map-startup', { start: mapStart, end: 'dcs-map-ready' });
       registerTacticalIcons(map);
 
       addTacticalLayers(map);
@@ -218,7 +241,9 @@ export function TacticalMap(props: TacticalMapProps) {
     map.on('click', (e) => {
       const p = latestPropsRef.current;
       if (p.ruler.active) {
-        p.onRulerClick({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+        const id = map.queryRenderedFeatures(e.point, { layers: ['units-symbol', 'units-static-symbol'] })[0]?.properties?.id;
+        const unit = id ? p.units.get(String(id)) : undefined;
+        p.onRulerClick({ lat: e.lngLat.lat, lon: e.lngLat.lng, alt: unit?.alt });
         return;
       }
       const floating = p.view3d ? air3dRef.current?.pick(e.point) : null;
@@ -380,8 +405,8 @@ export function TacticalMap(props: TacticalMapProps) {
     const map = mapRef.current;
     if (!map || !mapReady) return;
     setGeoSource(map, 'drawings', buildDrawingFeatures(props.drawings, { drawings: props.filters.drawings, zones: props.filters.triggerZones }));
-    setGeoSource(map, 'wind', props.filters.wind ? buildWindFeatures(props.weatherGrid, props.windLevel) : []);
-  }, [mapReady, props.drawings, props.filters.drawings, props.filters.triggerZones, props.filters.wind, props.weatherGrid, props.windLevel]);
+    setGeoSource(map, 'wind', props.filters.wind ? buildWindFeatures(props.weatherGrid, props.windLevel, props.display.metric) : []);
+  }, [mapReady, props.drawings, props.filters.drawings, props.filters.triggerZones, props.filters.wind, props.weatherGrid, props.windLevel, props.display.metric]);
 
   // Static / change-driven layers: Airbases, Bullseye, Marks (never re-tiled on animation frames)
   useEffect(() => {
@@ -471,8 +496,18 @@ export function TacticalMap(props: TacticalMapProps) {
         });
       }
     }
+    if(props.flightPlan){
+      const route:number[][]=[];
+      props.flightPlan.points.forEach((p,i)=>{
+        const coordinates=[p.lon,p.lat];
+        if(p.kind!=='threat')route.push(coordinates);
+        rulerFeatures.push({type:'Feature',geometry:{type:'Point',coordinates},
+          properties:{brief:(i+1)+' · '+p.kind+' · '+p.name,kind:p.kind}});
+      });
+      rulerFeatures.push({type:'Feature',geometry:{type:'LineString',coordinates:route},properties:{brief:'route'}});
+    }
     setGeoSource(map, 'ruler', rulerFeatures);
-  }, [mapReady, props.active, props.ruler]);
+  }, [mapReady, props.active, props.ruler, props.flightPlan]);
 
   // Foothold layers (only update when foothold snapshot/delta, selection, or filters change)
   useEffect(() => {
@@ -514,6 +549,7 @@ export function TacticalMap(props: TacticalMapProps) {
             properties: {
               name: z.name,
               side: z.side,
+              priority: z.name === props.selectedZoneName ? 0 : z.needsCapture || z.isFrontline ? 1 : 2,
               label: props.filters.labels ? `${z.name}\n${statusTag}` : z.name,
             },
           });
@@ -612,7 +648,7 @@ export function TacticalMap(props: TacticalMapProps) {
         if (u.cat === 'ground' && !props.filters.ground) continue;
         if (u.cat === 'ship' && !props.filters.ship) continue;
 
-        const sam = matchSamSpec(u.type);
+        const sam = matchSamSpec(u.type, u.cat);
         if (sam) {
           samRingFeatures.push({
             type: 'Feature',
@@ -665,7 +701,8 @@ export function TacticalMap(props: TacticalMapProps) {
       const seenBy = filters.sensors ? detectionsByTarget(latestPropsRef.current.detections) : null;
       const sensorRings: GeoJSON.Feature[] = [];
 
-      const now = Date.now();
+      const playback = latestPropsRef.current.playbackTime;
+      const now = playback ?? Date.now();
       const altItems: AltitudeItem[] = [];
       const floatItems: FloatItem[] = [];
       const floatTrails: FloatTrail[] = [];
@@ -675,8 +712,34 @@ export function TacticalMap(props: TacticalMapProps) {
       const trailFeatures: GeoJSON.Feature[] = [];
       // Units at rest only change when the data, filters, selection or the map style do: rebuilding
       // thousands of them 30 times a second was most of the frame
+      const { display, ownship } = latestPropsRef.current;
+      const level = Math.floor(map.getZoom()) + display.density;
+      // Pick one symbol per ground group at regional scale. Preserve individual
+      // emitters, locks, player vehicles and the focused unit at every zoom.
+      const currentProps=latestPropsRef.current;
+      const enabled=display.groups && filters.ground && level < 11;
+      const cached=groupCache.current;
+      if(!cached||cached.server!==currentProps.serverId||cached.units!==units||cached.revision!==currentProps.revision||
+        cached.enabled!==enabled||cached.focused!==selectedUnitId||cached.ownship!==ownship){
+        const groups=new Map<string,string>();
+        if(enabled){
+          for (const u of units.values()) {
+            if (u.cat !== 'ground' || !u.group || u.radar || u.tgt || u.player || u.fogStale) continue;
+            const key = u.coalition + ':' + u.group;
+            const current = groups.get(key);
+            if (!current || u.id === selectedUnitId ||
+                (current !== selectedUnitId && (u.id === ownship || (current !== ownship && u.id < current))))
+              groups.set(key, u.id);
+          }
+        }
+        groupCache.current={server:currentProps.serverId,units,revision:currentProps.revision,enabled,focused:selectedUnitId,
+          ownship,groups,signature:JSON.stringify([...groups])};
+      }
+      const {groups,signature}=groupCache.current!;
       const staticKey = [
+        display, level, selectedUnitId, ownship,
         latestPropsRef.current.staticRevision,
+        signature,
         filters,
         view3d,
         basemap,
@@ -707,7 +770,7 @@ export function TacticalMap(props: TacticalMapProps) {
         if (isMoving) moved(u.spd);
 
         // Dead-reckoned (along the turn it is in) and blended smoothly into each new update
-        const pose = u.fogStale
+        const pose = playback !== undefined || u.fogStale
           ? { lon: u.lon, lat: u.lat, alt: u.alt, hdg: u.hdg }
           : smoother.pose(u.id, u, now, isMoving);
         const { lon, lat } = pose;
@@ -726,30 +789,28 @@ export function TacticalMap(props: TacticalMapProps) {
           }
         }
         if (u.tgt && !u.fogStale) targeting.locks.push({ id: u.id, tgt: u.tgt });
+        const grouped = u.cat === 'ground' && !!u.group && !u.radar && !u.tgt && !u.player &&
+          !u.fogStale && groups.get(u.coalition + ':' + u.group);
+        if (grouped && grouped !== u.id && u.id !== ownship && u.id !== selectedUnitId) continue;
         if (!isMoving && !rebuildStatic) continue;
 
         const isAir = u.cat === 'plane' || u.cat === 'heli';
         const callsign = u.player || u.name;
         let label = '';
+        const important = u.id === selectedUnitId || u.id === ownship;
         if (filters.labels) {
-          if (isAir) {
-            const altFt = metersToFeet(u.alt);
-            const altTag =
-              altFt >= 10000
-                ? `FL${String(Math.round(altFt / 100)).padStart(3, '0')}`
-                : `${(altFt / 1000).toFixed(1)}k`;
-            const kts = msToKnots(u.spd);
-            label = `${callsign}\n${u.type} · ${altTag} ${kts}kt`;
-          } else {
-            label = callsign;
-          }
-          if (u.fogStale && u.fogLastSeen) {
+          if (important || (isAir && level >= 10)) {
+            label = isAir ? `${callsign}\n${unitName(u.type)} · ${altitude(uAlt, display.metric)} · ${speed(u.spd, display.metric)}` : callsign;
+          } else if (grouped) {
+            if (level >= 7) label = u.group;
+          } else if (level >= (isAir || u.cat === 'ship' ? 7 : 10)) label = callsign;
+          if (label && u.fogStale && u.fogLastSeen) {
             const mins = Math.max(1, Math.round((now - u.fogLastSeen) / 60000));
             label = `${label}\nlast seen ${mins} min ago`;
           }
         }
 
-        const iconSize = isAir ? (u.player ? 1.0 : 0.88) : u.cat === 'ship' ? 0.85 : 0.72;
+        const iconSize = display.iconScale * (isAir ? (u.player ? 1.0 : 0.88) : u.cat === 'ship' ? 0.85 : 0.72);
         if (view3d && isAir && !u.fogStale) {
           // Floats at its altitude: drawn by the 3D layer instead of the ground symbol layer
           altItems.push({ id: u.id, lon, lat, altM: uAlt, coalition: u.coalition, kind: 'air', selected: u.id === selectedUnitId });
@@ -763,6 +824,7 @@ export function TacticalMap(props: TacticalMapProps) {
             icon: iconForUnit(u),
             scale: iconSize,
             selected: u.id === selectedUnitId,
+            priority: u.id === ownship ? 1 : u.player ? 2 : 3,
             label: label || undefined,
             labelColor: labelColors[u.coalition],
           });
@@ -788,8 +850,8 @@ export function TacticalMap(props: TacticalMapProps) {
             icon: iconForUnit(u),
             iconSize,
             rotate: isDirectional ? uHdg : 0,
-            label: u.fogStale && label ? `${label} (last seen)` : label,
-            minor: !isAir && u.cat !== 'ship' && !u.player,
+            label: u.fogStale && !u.fogLastSeen && label ? `${label} (last seen)` : label,
+            priority: important ? 0 : u.player ? 1 : isAir ? 2 : 3,
             stale: Boolean(u.fogStale),
           },
         });
@@ -817,7 +879,7 @@ export function TacticalMap(props: TacticalMapProps) {
           moved(w.spd);
           const dt = Math.max(0, (now - w.updatedAt) / 1000);
           // Newer hooks send climb rate: bombs fall and missiles loft between updates
-          const wp = smoother.pose(w.id, w, now);
+          const wp = playback !== undefined ? w : smoother.pose(w.id, w, now);
           const { lon, lat } = wp;
           const wAlt = Math.max(0, wp.alt);
           const isSelected = w.id === selectedWeaponId;
@@ -1033,7 +1095,15 @@ export function TacticalMap(props: TacticalMapProps) {
     props.followUnit,
     props.view3d,
     props.batterySaver,
+    props.display,
+    props.ownship,
   ]);
 
-  return <div ref={containerRef} className="w-full h-full" />;
+  return <>
+    <div ref={containerRef} className="w-full h-full" />
+    {props.active && tileIssue===props.basemap &&
+      <div role="status" className="pointer-events-none absolute left-1/2 top-(--panel-top) z-10 w-max max-w-[76vw] -translate-x-1/2 rounded-lg bg-slate-950/95 px-3 py-2 text-center text-xs text-amber-200 shadow-xl">
+        Map tiles unavailable · Try another view in Layers
+      </div>}
+  </>;
 }

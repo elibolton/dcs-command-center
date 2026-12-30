@@ -1,3 +1,7 @@
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { DomainEvents } from './domainEvents.js';
+import { FleetConfigError } from './fleetConfig.js';
+import { ingestToken, ingestHost, isPlaceholderSecret } from './ingestToken.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,12 +21,19 @@ try {
 
 import { BackupManager } from './backupManager.js';
 import { HookUpdater } from './hookUpdater.js';
-import { resolveChatPrefix } from './chatPrefix.js';
+import { isPublicDcsChat, resolveChatPrefix } from './chatPrefix.js';
 import { AppUpdater } from './appUpdate.js';
 import { DcsCommandBridge } from './commandBridge.js';
 import { CommandDatabase } from './database.js';
 import { DcsDiscordBot } from './discordBot.js';
 import { DcsLogTailer } from './logTailer.js';
+import {HostCoordinator,HostAgent,parseGrants} from './remoteHosts.js';
+import {Integrations,inventory} from './integrations.js';
+import {Radio,radioConfigs} from './radio.js';
+import {MissionPresets} from './missionPresets.js';
+import { Extensions } from './extensions.js';
+import { StaffPortal, credentials } from './staff.js';
+import { Playlist } from './playlist.js';
 import { MissionManager } from './missionManager.js';
 import { MockDcsSimulator } from './mockSimulator.js';
 import { ModerationEngine } from './moderationEngine.js';
@@ -43,6 +54,7 @@ import { FootholdStatsReader } from './footholdStats.js';
 import { UdpIngestServer } from './udpIngest.js';
 import { WorldStateManager } from './worldState.js';
 import { WsBroadcastHub } from './wsHub.js';
+import { ReplayArchive } from './replayArchive.js';
 import { ReplayRecorder } from './replay.js';
 import {
   HttpError,
@@ -61,10 +73,8 @@ import { handlePublicRoutes } from './routes/publicRoutes.js';
 
 const HTTP_PORT = Number(process.env.PORT ?? 8080);
 const UDP_PORT = Number(process.env.UDP_PORT ?? 41234);
-const INGEST_TOKEN = process.env.INGEST_TOKEN ?? '';
+const INGEST_TOKEN = ingestToken(process.env.INGEST_TOKEN);
 let adminPassword = process.env.ADMIN_PASSWORD ?? '';
-/** The values shipped in deploy/.env.example: well known, so never accepted as real secrets */
-const isPlaceholderSecret = (v: string) => /^change-?me/i.test(v.trim());
 if (isPlaceholderSecret(adminPassword)) {
   console.error(
     '[Security] ADMIN_PASSWORD is still the example value from .env.example. It is ignored: sign in with the setup code in data/setup-code.txt and set a real password.'
@@ -155,22 +165,42 @@ function isAdminAuthorized(req: http.IncomingMessage): boolean {
 
 // Core subsystems
 const state = new WorldStateManager();
-const recorder = new ReplayRecorder();
-const db = new CommandDatabase(DB_PATH);
-const commandBridge = new DcsCommandBridge(INGEST_TOKEN || undefined);
+
+const events = new DomainEvents();
+const db = new CommandDatabase(DB_PATH, events.source('moderation'));
+const recorder = new ReplayRecorder((()=>{
+  const mb=Number(process.env.REPLAY_ARCHIVE_MB);
+  if(!mb) return;
+  try { return new ReplayArchive(path.join(DATA_DIR,'replay-archive.db'),mb); }
+  catch { console.warn('[Replay] Archive unavailable. Check storage and REPLAY_ARCHIVE_MB.'); }
+})());
+const commandBridge = new DcsCommandBridge(INGEST_TOKEN, (id) => state.getHookProtocol(id),
+  id => ({ session: state.getMissionSession(id), file: state.getMissionFile(id) }));
 const serverManager: DcsServerManager = new DcsServerManager(state, {
   configFilePath: ENABLE_MOCK ? undefined : SERVERS_CONFIG_PATH,
   externalControl: ALONGSIDE_DCSSERVERBOT,
   // DCS updates overwrite MissionScripting.lua; put Foothold saving back before servers relaunch
   afterDcsUpdate: async () => {
-    ensureFootholdPersistence('after DCS update');
-    await modManager.afterDcsUpdate();
+    try {
+      await modManager.afterDcsUpdate();
+    } finally {
+      ensureFootholdPersistence('after DCS update');
+    }
   },
   // DCS's updater would flag or overwrite mods in the install: take them out first
   beforeDcsUpdate: (): Promise<void> => modManager.beforeDcsUpdate(),
+  reserveMods: () => modManager.reserveForUpdate(),
+  prepareMods: async id => {
+    await modManager.beforeStart(id);
+    if(presets.waiting(id))presets.rollback(id);
+    presets.begin(id);
+  },
   beforeStart: async (serverId) => {
-    await modManager.beforeStart(serverId);
-    await missionTools.beforeStart(serverId);
+    if(!presets.waiting(serverId))await missionTools.beforeStart(serverId);
+    if (mockSim && serverManager.getConfigs().some(c => c.simulated && c.serverId === serverId)) {
+      const file = missionTools.currentMission(serverId);
+      if (file) mockSim.loadMissionWeather(serverId, missionEditor.readInfo(file));
+    }
   },
 });
 
@@ -205,34 +235,42 @@ function ensureFootholdPersistence(when: string): void {
     }
   }
 }
-const scheduler = new ServerScheduler(state, commandBridge, serverManager);
+const scheduler = new ServerScheduler(state, commandBridge, serverManager, db);
 const missionManager = new MissionManager(MISSIONS_FALLBACK_DIR, () => serverManager.getConfigs());
 const backupManager = new BackupManager(
   BACKUPS_DIR,
   DB_PATH,
   () => serverManager.getConfigs(),
-  (dest) => db.backupTo(dest)
+  (dest) => db.backupTo(dest),
+  message => {
+    console.warn('[Backup]', message);
+    void discordBot.operationalAlert('failure','Backup needs attention', message.slice(0, 3900), 0xef4444);
+  },
+  process.env.RECOVERY_KEY_FILE && !ENABLE_MOCK ? {
+    keyFile:process.env.RECOVERY_KEY_FILE,env:path.resolve(__dirname,'../../.env'),
+    servers:SERVERS_CONFIG_PATH,mods:MODS_DIR
+  } : undefined
 );
 const logTailer = new DcsLogTailer(() => serverManager.getConfigs());
 const setupManager = new SetupManager(path.resolve(__dirname, '../..'), ENABLE_MOCK);
 // Without a shared token anyone who can reach the port could forge kills, chat and joins (which feed
-// moderation and stats), so tokenless ingest only listens on this machine unless UDP_BIND says otherwise.
-const INGEST_TOKEN_IS_REAL = Boolean(INGEST_TOKEN) && !isPlaceholderSecret(INGEST_TOKEN);
-if (INGEST_TOKEN && !INGEST_TOKEN_IS_REAL) {
-  console.error('[Security] INGEST_TOKEN is still the example value from .env.example: UDP ingest stays on 127.0.0.1. Set a real token.');
+// moderation and stats), so tokenless ingest always stays on loopback.
+const UDP_BIND = ingestHost(INGEST_TOKEN, process.env.UDP_BIND);
+if (!INGEST_TOKEN && (process.env.INGEST_TOKEN || process.env.UDP_BIND)) {
+  console.warn('[UDP] Missing or example INGEST_TOKEN. Ignoring UDP_BIND and listening only on 127.0.0.1. Run Setup to synchronize hook tokens.');
 }
-const UDP_BIND = process.env.UDP_BIND || (INGEST_TOKEN_IS_REAL ? '0.0.0.0' : '127.0.0.1');
-const udpIngest = new UdpIngestServer(state, { port: UDP_PORT, host: UDP_BIND, token: INGEST_TOKEN || undefined });
+const udpIngest = new UdpIngestServer(state, { port: UDP_PORT, host: UDP_BIND, token: INGEST_TOKEN });
 
 let discordBot: DcsDiscordBot;
 
 const moderation = new ModerationEngine(db, commandBridge, {
+  onAssistance: (title, detail, caller) => discordBot.sendAssistance(title, detail, caller),
   onAlert: (title, detail, color) => {
     void discordBot?.sendAlert(title, detail, color);
   },
   helpExtra: (serverId) => missionVotes.helpText(serverId),
   onLinked: (_ucid, discordId) => {
-    slotAccess.forgetRoles(discordId);
+    slotAccess.markRolesStale(discordId);
     void slotAccess.sync();
   },
 }, CHAT_PREFIX);
@@ -245,6 +283,8 @@ discordBot = new DcsDiscordBot(
     adminRoleId: process.env.DISCORD_ADMIN_ROLE_ID,
     statusChannelId: process.env.DISCORD_STATUS_CHANNEL_ID,
     alertsChannelId: process.env.DISCORD_ALERTS_CHANNEL_ID,
+    flightChannelId: process.env.DISCORD_FLIGHT_CHANNEL_ID,
+    campaignChannelId: process.env.DISCORD_CAMPAIGN_CHANNEL_ID,
     chatChannelId: process.env.DISCORD_CHAT_CHANNEL_ID,
     publicMapUrl: PUBLIC_MAP_URL,
   },
@@ -256,12 +296,16 @@ discordBot = new DcsDiscordBot(
   missionManager,
   backupManager,
   // wsHub is created further down; the bot only connects after that
-  (serverId) => wsHub.publicSnapshot(serverId)
+  (serverId) => wsHub.publicSnapshot(serverId),
+  () => chatFilterConfig(),
+  id => scheduler.getStatus(id)
 );
 
 // Reserved slots: rules from the admin console, roles from Discord, enforced by each hook
 const slotAccess = new SlotAccessManager({
-  listRules: () => db.listSlotRules(),
+  coalitionStore:db,
+  missionRules:id=>presets.slots(id,state.getMissionFile(id)),
+  listRules: () => db.credits.grants(db.listSlotRules()),
   listLinked: () => db.listLinkedPilots(),
   fetchRoles: (discordId) => discordBot.fetchMemberRoleIds(discordId),
   serverIds: () => serverManager.getConfigs().map((c) => c.serverId),
@@ -280,8 +324,7 @@ const serverMessenger = new ServerMessenger({
       online: snap.summary.online,
       name: snap.summary.serverName,
       mission: snap.summary.missionName,
-      // Player id 1 is the dedicated server itself
-      players: snap.players.filter((p) => String(p.id) !== '1').length,
+      players: snap.summary.playerCount,
     };
   },
   serverIds: () => serverManager.getConfigs().map((c) => c.serverId),
@@ -353,9 +396,7 @@ const hookUpdater = new HookUpdater(
   (process.env.HOOK_AUTO_UPDATE ?? 'true').toLowerCase() !== 'false'
 );
 const appUpdater = new AppUpdater(path.resolve(__dirname, '../..'));
-for (const cfg of managedConfigs) {
-  commandBridge.registerTarget(cfg);
-}
+commandBridge.replaceTargets(managedConfigs);
 
 if (ENABLE_MOCK) {
   db.seedMockDataIfEmpty();
@@ -363,6 +404,58 @@ if (ENABLE_MOCK) {
 }
 
 // Wire WorldState -> SQLite + Moderation + Discord
+events.on('onMissionEvent', (id, _, ev, resolve) => {
+  db.pilotTime.event(id, ev, resolve(ev.actor, 'actor'), ev.target ? resolve(ev.target, 'target') : undefined);
+});
+events.on('onMissionEvent', (id, name, ev, resolve) => db.recordEvent(id, name, ev, resolve));
+events.on('onMissionEvent', (id, _, ev) => db.debrief.event(id,ev));
+events.on('onMissionEvent', (id, _, ev) => discordBot.queueMissionEvent(id, ev));
+events.on('onMissionEvent', (serverId, serverName, ev, ucidLookup) => {
+  if (ev.kind === 'player_join') {
+    const ucid = ucidLookup(ev.actor);
+    moderation.handlePlayerJoin(serverId, serverName, ev.actor, ucid);
+    // A linked pilot's roles may have changed since we last asked Discord: check before they pick a slot
+    const joinUcid = (ucid || '').toLowerCase();
+    const linked = joinUcid ? db.listLinkedPilots().find((p) => p.ucid.toLowerCase() === joinUcid) : undefined;
+    if (linked) {
+      slotAccess.markRolesStale(linked.discordId);
+      void slotAccess.sync(serverId);
+    }
+  } else if (ev.kind === 'kill') {
+    moderation.handlePotentialTeamkill(serverId, serverName, ev, ucidLookup);
+  }
+});
+events.on('onPlayersHeartbeat',(id,_players,_ranks,_delta,_paused,session)=>{
+  db.debrief.observe(id,session,state.getSummary(id)?.missionName ?? '');
+});
+events.on('onCrewState', (...args) => db.pilotTime.crew(...args));
+events.on('onPlayersHeartbeat', (id, players, _, __, paused, session) => db.pilotTime.roster(id, session, players, paused));
+events.on('onPlayersHeartbeat', (id, players) => playlist.roster(id, players));
+events.on('onPlayersHeartbeat', (_, players, ranks, deltaSec) => {
+  for (const p of players) {
+    // Player id 1 is the dedicated server itself
+    if (!p.ucid || String(p.id) === '1') continue;
+    // Only time spent in a cockpit counts as flight time; spectators just refresh last_seen
+    const inSlot = p.coalition !== 'neutral' && Boolean(p.slot) && p.slot !== '0';
+    db.upsertPlayerSeen(p.ucid, p.name, inSlot ? deltaSec : 0, ranks[p.name]);
+  }
+});
+for (const topic of ['onServerOffline', 'onMissionReset', 'onServerEvicted'] as const) {
+  events.on(topic, id => missionVotes.invalidate(id));
+  events.on(topic, id => playlist.invalidate(id));
+  events.on(topic, id => db.pilotTime.reset(id));
+  if (topic === 'onServerOffline') continue;
+  events.on(topic, id => wsHub.forgetServer(id));
+  events.on(topic, id => recorder.clear(id));
+  events.on(topic, id => discordBot.updateCsars(id, []));
+}
+events.on('onCsars', (id, pilots) => discordBot.updateCsars(id, pilots));
+events.on('onMissionReset', async id=>{
+  const report=db.debrief.finish(id);
+  if(report && report.participants) await discordBot.postDebrief(id,report);
+});
+events.on('onZoneFlipped', (id,_,zone,from,to)=>db.debrief.capture(id,zone,from,to));
+events.on('onZoneFlipped', (_, name, zone, from, to) => discordBot.notifyZoneFlip(name, zone, from, to));
 state.setHooks({
   onChat: (chat) => {
     const srvName = state.getSummary(chat.serverId)?.serverName ?? chat.serverId;
@@ -375,67 +468,75 @@ state.setHooks({
         chat.ucid,
         chat.message
       );
-      if (!handled) missionVotes.handleCommand(chat.serverId, chat.author, chat.ucid, chat.message);
-      // Do not persist or echo private -linkme tokens to public chat logs
-      if (handled && chat.message.trim().toLowerCase().startsWith(`${CHAT_PREFIX}linkme`)) {
-        return;
-      }
+      const next = /^next(?:\s+(\S+))?$/i.exec(chat.message.trim().slice(CHAT_PREFIX.length));
+      if (!handled && next && chat.ucid && !chat.filtered) {
+        try {
+          const message = playlist.vote(chat.serverId, chat.ucid, next[1] ?? '');
+          if (message) void commandBridge.sendCommand(chat.serverId, {
+            action: 'send_chat_to', targetUcid: chat.ucid, targetName: chat.author, message,
+          });
+        } catch { console.warn('Playlist unavailable for', chat.serverId); }
+      } else if (!handled) missionVotes.handleCommand(chat.serverId, chat.author, chat.ucid, chat.message);
     }
+    if (!isPublicDcsChat(chat, CHAT_PREFIX)) return;
     const saved = db.addChatMessage(chat);
     // A hidden message stays out of Discord too (the log keeps it starred out)
     if (chat.filtered !== 'block') void discordBot.forwardDcsChatToDiscord(saved);
   },
-  onMissionEvent: (serverId, serverName, ev, ucidLookup) => {
-    db.recordEvent(serverId, serverName, ev, ucidLookup);
-    discordBot.queueMissionEvent(serverId, ev);
-    if (ev.kind === 'player_join') {
-      moderation.handlePlayerJoin(serverId, serverName, ev.actor, ev.actorType || ucidLookup(ev.actor));
-      // A linked pilot's roles may have changed since we last asked Discord: check before they pick a slot
-      const joinUcid = (ev.actorType || ucidLookup(ev.actor) || '').toLowerCase();
-      const linked = joinUcid ? db.listLinkedPilots().find((p) => p.ucid.toLowerCase() === joinUcid) : undefined;
-      if (linked) {
-        slotAccess.forgetRoles(linked.discordId);
-        void slotAccess.sync(serverId);
-      }
-    } else if (ev.kind === 'kill') {
-      moderation.handlePotentialTeamkill(serverId, serverName, ev, ucidLookup);
-    }
-  },
-  onPlayersHeartbeat: (_serverId, players, ranks, deltaSec) => {
-    for (const p of players) {
-      // Player id 1 is the dedicated server itself
-      if (!p.ucid || String(p.id) === '1') continue;
-      // Only time spent in a cockpit counts as flight time; spectators just refresh last_seen
-      const inSlot = p.coalition !== 'neutral' && Boolean(p.slot) && p.slot !== '0';
-      db.upsertPlayerSeen(p.ucid, p.name, inSlot ? deltaSec : 0, ranks[p.name]);
-    }
-  },
-  onServerEvicted: (serverId) => {
-    // wsHub is created further down; this only runs once telemetry is flowing
-    wsHub.forgetServer(serverId);
-    recorder.clear(serverId);
-  },
-  onZoneFlipped: (_serverId, serverName, zoneName, fromSide, toSide) => {
-    void discordBot.notifyZoneFlip(serverName, zoneName, fromSide, toSide);
-  },
-  // The hook's ban list lives in memory and is empty after DCS restarts: push it the moment the
-  // server reports in, instead of leaving a window of up to 30s where banned players can join.
-  onServerOnline: (serverId) => {
-    commandBridge.sendCommand(serverId, { action: 'set_chat_prefix', prefix: CHAT_PREFIX });
-    commandBridge.syncBans(db.getBanMap(), serverId);
-    void slotAccess.sync(serverId);
-    syncChatFilter(serverId);
-  },
+  onMissionEvent: events.source('onMissionEvent'),
+  onCrewState: events.source('onCrewState'),
+  onPlayersHeartbeat: events.source('onPlayersHeartbeat'),
+  onMissionReset: events.source('onMissionReset'),
+  onServerOffline: events.source('onServerOffline'),
+  onServerEvicted: events.source('onServerEvicted'),
+  onCsars: events.source('onCsars'),
+  onZoneFlipped: events.source('onZoneFlipped'),
+  onServerOnline: events.source('onServerOnline'),
   onCommandAck: (serverId, ack) => commandBridge.handleAck(serverId, ack),
-  onPlayerReady: (serverId, player) => {
-    serverMessenger.playerReady(serverId, player);
-  },
+  onPlayerReady: events.source('onPlayerReady'),
 });
+function initRadio(){
+  try{return new Radio(radioConfigs(process.env.SRS_INSTANCES_JSON))}
+  catch{console.warn('[Radio] Invalid configuration. Radio disabled.');return new Radio([])}
+}
+const radio=initRadio();
+if(radio.status().length){
+  void radio.refresh();
+  setInterval(()=>void radio.refresh(),15000).unref();
+  discordBot.radioStatus=id=>radio.summary(id);
+  events.on('onPlayersHeartbeat',(id,players,_r,_d,_paused,missionSession)=>{
+    for(const notice of radio.check(id,missionSession,players))
+      commandBridge.sendCommand(id,{action:'send_chat_to',missionSession,...notice});
+  });
+}
+const extensions=new Extensions(db,()=>serverManager.getConfigs().map(c=>c.serverId),async(m,e,message)=>{
+  if(m.action==='staff')return discordBot.sendAlert(m.name+' · '+e.server,message);
+  const live=state.getSummary(e.server);
+  if(!live?.online)return false;
+  if(m.action==='restart')return !live.playerCount && !scheduler.getStatus(e.server)?.pendingRestart &&
+    !!scheduler.queueRestartWhenEmpty(e.server);
+  if(m.action==='brief'&&e.pilot?.ucid)return commandBridge.sendCommand(e.server,{
+    action:'send_chat_to',targetUcid:e.pilot.ucid,message,missionSession:live.missionSession}).ok;
+  return m.action==='broadcast'&&commandBridge.sendCommand(e.server,{
+    action:'broadcast',message,duration:15,missionSession:live.missionSession}).ok;
+},(id,action,result)=>db.history.record('Rules',id,state.getMissionSession(id),action,result));
+events.on('onPlayerReady',(id,p)=>extensions.visit(id,p,db.getFirstSeen(p.ucid)));
+events.on('onPlayersHeartbeat',(id,p)=>extensions.roster(id,p.length));
+for(const topic of ['onMissionReset','onServerOffline','onServerEvicted'] as const)
+  events.on(topic,id=>extensions.reset(id));
+events.on('lifecycle',e=>{if(e.action==='crashed')return extensions.emit({trigger:'crashes',server:e.serverId})});
+events.on('onZoneFlipped',(server,_,zone)=>extensions.emit({trigger:'capture',server,zone}));
+events.on('onPlayerReady', (id, player) => serverMessenger.playerReady(id, player));
+// Rehydrate each part of hook state independently on first contact.
+events.on('onServerOnline', id => commandBridge.syncBans(db.getBanSync(), id));
+events.on('onServerOnline', id => commandBridge.sendCommand(id, { action: 'set_chat_prefix', prefix: CHAT_PREFIX }));
+events.on('onServerOnline', id => slotAccess.sync(id));
+events.on('onServerOnline', id => syncChatFilter(id));
 
 // Mission weather and time: votes in game, real-world weather, and the admin console
 const missionEditor = new MissionEditor(MISSION_BACKUPS_DIR);
 const realWeather = new RealWeatherService();
-const missionTools = new MissionTools({
+const missionTools: MissionTools = new MissionTools({
   editor: missionEditor,
   realWeather,
   getRealWeatherConfig: () => db.getSetting<RealWeatherConfig>('realWeather') ?? DEFAULT_REAL_WEATHER,
@@ -444,25 +545,63 @@ const missionTools = new MissionTools({
   missionName: (serverId) => state.getSummary(serverId)?.missionName,
   online: (serverId) => Boolean(state.getSummary(serverId)?.online),
   listMissions: (serverId) => missionManager.listMissions(serverId),
-  restartMission: async (serverId) => {
-    const r = await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' });
-    return { ok: r.ok, detail: r.detail };
+  identity: missionIdentity,
+  verifyMission: async (id, expected) => {
+    const result = await commandBridge.sendCommandAcked(id, {
+      action: 'check_mission', missionSession: expected.session, expectedFile: expected.file,
+    });
+    return result;
+  },
+  restartMission: async (serverId, expected) => {
+    const r = await commandBridge.sendCommandAcked(serverId, {
+      action: 'restart_mission', missionSession: expected?.session, expectedFile: expected?.file,
+    });
+    if (r.simulated && expected) mockSim?.loadMissionWeather(serverId, missionEditor.readInfo(expected.file));
+    return r;
   },
   say: (serverId, message) => void commandBridge.sendCommand(serverId, { action: 'send_chat', message }),
   log: (msg) => console.log(msg),
 });
+function missionIdentity(id: string) {
+  if (!state.getSummary(id)?.online) return;
+  const mock = serverManager.getConfigs().find(c => c.serverId === id)?.simulated;
+  if (!mock && (state.getHookProtocol(id) ?? 0) < 3) return;
+  const file = mock ? missionTools.currentMission(id) : state.getMissionFile(id);
+  const session = state.getMissionSession(id) ?? (mock ? 0 : undefined);
+  if (file && session !== undefined) return { file, session };
+}
+const playlist = new Playlist({
+  read: id => db.getSetting(`playlist:${id}`),
+  write: (id, value) => db.setSetting(`playlist:${id}`, value),
+  files: id => missionManager.listMissions(id),
+  live: id => {
+    const mission = missionIdentity(id);
+    const summary = state.getSummary(id);
+    if (!mission || !summary || state.getPilotCount(id) === null) return;
+    const enrollment=db.campaigns.active(id);
+    const protectedMission=enrollment?.mission===summary.missionName && enrollment.theatre===summary.theatre;
+    return { ...mission, campaign: protectedMission || summary.isFoothold, elapsed: summary.missionTime, pilots: state.getRoster(id) };
+  },
+});
 const missionVotes = new MissionVoteManager({
+  currentMission: missionIdentity,
   getConfig: () => db.getSetting<VoteConfig>('missionVotes') ?? DEFAULT_VOTES,
   send: (serverId, cmd) => void commandBridge.sendCommand(serverId, cmd),
-  playerCount: (serverId) => (state.getSnapshot(serverId)?.players ?? []).filter((p) => String(p.id) !== '1').length,
+  playerCount: id => state.getPilotCount(id) ?? 0,
+  eligible: id => {
+    const keys = state.getRoster(id)
+      .map(p => (p.ucid ? 'ucid:' + p.ucid : 'name:' + p.name).toLowerCase());
+    return new Set(keys.filter((key, i) => keys.indexOf(key) === i && keys.lastIndexOf(key) === i));
+  },
   blockedReason: (serverId) => missionTools.blockedReason(serverId),
-  apply: async (serverId, change, label) => {
-    const res = await missionTools.changeAndRestart(serverId, change);
+  apply: async (serverId, change, label, expected) => {
+    const res = await missionTools.changeAndRestart(serverId, change, expected);
     const name = state.getSummary(serverId)?.serverName ?? serverId;
     void discordBot?.sendAlert(
-      res.ok ? `🗳️ Vote passed — ${name}` : `🗳️ Vote passed but failed to apply — ${name}`,
+      res.outcome === 'unconfirmed' ? `🗳️ Vote passed, reload unconfirmed — ${name}` :
+        res.ok ? `🗳️ Vote passed — ${name}` : `🗳️ Vote passed but failed to apply — ${name}`,
       `${label}: ${res.detail}`,
-      res.ok ? 0x38bdf8 : 0xef4444
+      res.outcome === 'unconfirmed' ? 0xf59e0b : res.ok ? 0x38bdf8 : 0xef4444
     );
     return res;
   },
@@ -499,34 +638,80 @@ const modManager: ModManager = new ModManager({
     return Boolean(state.getSummary(serverId)?.online);
   },
 });
+const presets=new MissionPresets(db,path.join(DATA_DIR,'private-preset-backups'),id=>{
+  const cfg=serverManager.getConfigs().find(c=>c.serverId===id);
+  const root=cfg&&savedGamesRoot(cfg),file=missionTools.startupMission(id);
+  if(!root||!file||!path.isAbsolute(file)||!missionManager.listMissions(id).some(m=>path.resolve(m.fullPath)===path.resolve(file))
+     ||serverManager.getConfigs().some(c=>c.serverId!==id&&missionTools.startupMission(c.serverId)===file))
+    throw new HttpError(409,'Requires a dedicated startup mission in the managed folder');
+  return {file,settings:path.join(root,'Config','serverSettings.lua')};
+},(id,hours)=>!!scheduler.updateSchedule(id,{restartIntervalHours:hours,waitUntilEmpty:true}));
+events.on('onPlayersHeartbeat',(id,_p,_r,_d,_paused,session)=>{
+  if(session!=null&&presets.confirm(id,state.getMissionFile(id))){
+    db.history.record('Mission presets',id,session,'Launch','Confirmed');
+    void slotAccess.sync(id);
+  }
+});
+events.on('lifecycle',e=>{
+  if(e.action!=='stopped'&&e.action!=='crashed')return;
+  const status=serverManager.listStatuses().find(s=>s.serverId===e.serverId);
+  if(!status||status.pid||!presets.waiting(e.serverId))return;
+  presets.rollback(e.serverId);
+  db.history.record('Mission presets',e.serverId,undefined,'Unconfirmed launch','Restored');
+});
 const modUpdateTimer = setInterval(() => void modManager.checkUpdates(), 12 * 3600_000);
 
 scheduler.setNotifier((title, detail) => {
-  void discordBot.sendAlert(title, detail, 0x38bdf8);
+  const failure=/failed|skipped|error/i.test(title);
+  void discordBot.operationalAlert(failure?'failure':'schedule',title,detail,failure?0xef4444:0x38bdf8);
 });
 
-serverManager.onLifecycleEvent((ev) => {
-  // A server just stopped: mods waiting for it can be copied now
-  if (ev.action === 'stopped' || ev.action === 'crashed') void modManager.reconcile().catch((err) => console.error('[Mods]', err));
+serverManager.onLifecycleEvent(events.source('lifecycle'));
+events.on('lifecycle', ev => db.history.record('Process monitor', ev.serverId,
+  state.getMissionSession(ev.serverId), 'Server lifecycle', ev.action));
+events.on('moderation', entry => db.history.record('Moderation', entry.serverId,
+  state.getMissionSession(entry.serverId), entry.kind, 'Recorded', `Incident #${entry.id}`));
+events.on('lifecycle', ev => {
+  if (ev.action === 'stopped' || ev.action === 'crashed') {
+    missionVotes.invalidate(ev.serverId);
+    void modManager.reconcile().catch((err) => console.error('[Mods]', err));
+  }
+});
+events.on('lifecycle', ev => {
   const color =
     ev.action === 'crashed'
       ? 0xef4444
       : ev.action === 'recovered' || ev.action === 'updated'
         ? 0x22c55e
         : 0x38bdf8;
-  void discordBot.sendAlert(`🖥️ ${ev.serverName} — ${ev.action.toUpperCase()}`, ev.detail, color);
+  void discordBot.operationalAlert(ev.action==='crashed'?'failure':'lifecycle',`🖥️ ${ev.serverName} — ${ev.action.toUpperCase()}`, ev.detail, color);
 });
 
 // Periodically purge expired temp-bans & sync active bans to all live DCS servers
 const banSyncTimer = setInterval(() => {
   commandBridge.broadcastToAll({ action: 'set_chat_prefix', prefix: CHAT_PREFIX });
-  commandBridge.syncBans(db.getBanMap());
+  commandBridge.syncBans(db.getBanSync());
 }, 30_000);
 // Reserved slots: re-sent every minute (the hook forgets them when DCS restarts); roles are cached 10 min
 const slotSyncTimer = setInterval(() => {
   void slotAccess.sync();
   syncChatFilter();
 }, 60_000);
+const debriefStart=Date.now();
+async function dispatchReports(){
+  if(extensions.watches('victory'))for(const {serverId:server,online} of state.getAllSummaries()){
+    if(!online)continue;
+    const f=wsHub.publicSnapshot(server)?.foothold;
+    if(f?.active&&f.totalZones)await extensions.emit({trigger:'victory',server,value:f.blueZones*100/f.totalZones});
+  }
+  if(!extensions.watches('sortie')&&!discordBot.deliversFlights())return;
+  for(const report of db.debrief.claimFlights(debriefStart)){
+    await extensions.emit({trigger:'sortie',server:report.server,value:report.minutes,
+      report:`${report.aircraft} · ${report.minutes} min · ${report.outcome}`});
+    await discordBot.postDebrief(report.server,report);
+  }
+}
+const debriefTimer=setInterval(()=>void dispatchReports().catch(()=>console.warn('[Debrief] Delivery failed')),30000);
 const announcementTimer = setInterval(() => serverMessenger.tick(), 60_000);
 
 // Keep the database from growing forever: chat/combat logs are trimmed daily, career stats are kept.
@@ -536,6 +721,9 @@ function runMaintenance(): void {
   try {
     const removed = db.pruneOldLogs(CHAT_RETENTION_DAYS, COMBAT_RETENTION_DAYS);
     db.purgeExpiredAdminSessions();
+    db.debrief.prune(COMBAT_RETENTION_DAYS);
+    db.cases.prune(Number(process.env.ACTION_RETENTION_DAYS ?? 90));
+    db.history.prune(Number(process.env.ACTION_RETENTION_DAYS ?? 90));
     if (removed.chat + removed.combat > 0) {
       console.log(`[DB] Pruned ${removed.chat} chat and ${removed.combat} combat log rows.`);
     }
@@ -567,6 +755,7 @@ const routeContext: RouteContext = {
   missionEditor,
   missionTools,
   missionVotes,
+  playlist,
   realWeather,
   modManager,
   syncChatFilter: () => syncChatFilter(),
@@ -582,12 +771,51 @@ const routeContext: RouteContext = {
   hashToken,
 };
 
+function remoteHosts(){
+  try{
+    const grants=parseGrants(process.env.REMOTE_HOSTS_JSON);
+    if(grants.length)return new HostCoordinator(grants,line=>db.history.record('Remote host',undefined,undefined,line.host,line.message));
+  }catch{console.warn('[Hosts] Invalid REMOTE_HOSTS_JSON. Remote access disabled.')}
+}
+const coordinator=remoteHosts();
+function localIntegrations(){
+  try{
+    return new Integrations(inventory(process.env.INTEGRATIONS_JSON),id=>{
+      const s=serverManager.listStatuses().find(s=>s.serverId===id);
+      return !serverManager.externalControl&&!serverManager.hasBusyServer()&&s?.state==='stopped'&&!s.pid&&!state.getSummary(id)?.online;
+    });
+  }catch{console.warn('[Integrations] Invalid inventory. Check INTEGRATIONS_JSON.')}
+}
+const integrations=localIntegrations();
+function startHostAgent(){
+  if(!process.env.REMOTE_AGENT_JSON)return;
+  try{
+    const [grant]=parseGrants('['+process.env.REMOTE_AGENT_JSON+']');
+    const agent=new HostAgent(process.env.REMOTE_COORDINATOR_ORIGIN??'',grant,
+      ()=>serverManager.listStatuses().map(({serverId:id,state:status})=>({
+        id,state:status,session:state.getMissionSession(id),pilots:state.getPilotCount(id)??undefined,
+        pending:serverManager.externalControl||!!scheduler.getStatus(id)?.pendingRestart||serverManager.hasBusyServer()
+      })),id=>!!scheduler.queueRestartWhenEmpty(id));
+    let offline=false;
+    const tick=()=>void agent.tick().then(()=>{offline=false},()=>{
+      if(!offline)console.warn('[Hosts] Coordinator unavailable. Local operations continue.');
+      offline=true;
+    });
+    setInterval(tick,8000).unref();tick();
+  }catch{console.warn('[Hosts] Invalid local agent configuration. Agent disabled.')}
+}
+const staff = new StaffPortal(routeContext, credentials(process.env));
+
 const httpServer = http.createServer((req, res) => {
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
   handleRequest(req, res).catch((err: unknown) => {
+    if (err instanceof FleetConfigError && !res.headersSent) {
+      sendJson(res, 409, { ok: false, error: err.message });
+      return;
+    }
     const status = err instanceof HttpError ? err.status : 500;
     if (!(err instanceof HttpError)) {
-      console.error(`[HTTP] Unhandled error on ${req.method} ${req.url}:`, err);
+      console.error(`[HTTP] Unhandled error on ${req.method} ${req.url?.split("?")[0]}:`, err);
     }
     if (!res.headersSent) {
       sendJson(res, status, { ok: false, error: err instanceof HttpError ? err.message : 'Internal server error' });
@@ -608,6 +836,87 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
   const p = url.pathname;
 
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && /^\/api\/(admin|setup)\//.test(p)
+      && p !== '/api/admin/login' && isAdminAuthorized(req)) {
+    const token = (req.headers.authorization ?? '').slice(7).trim();
+    db.history.observe(req, res, p, db.sessionLabel(hashToken(token)),
+      serverManager.getConfigs().map(c => c.serverId), id => state.getMissionSession(id));
+  }
+
+  if (p === '/api/admin/staff' || p.startsWith('/api/staff/')) {
+    await staff.handle(req,res,url);
+    return;
+  }
+  if(p==='/api/admin/v1/integrations'){
+    res.setHeader('Cache-Control','no-store');
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session required');
+    if(method==='GET')return sendJson(res,200,await integrations?.status()??[]);
+    if(!integrations||method!=='POST')throw new HttpError(405,'Use GET');
+    const body=await readJsonBody(req);
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+    const receipt=await integrations.upload(body);
+    db.history.record('Owner',String(body.server),undefined,'Tacview transfer','Verified',receipt.sha256);
+    return sendJson(res,200,receipt);
+  }
+  if(p==='/api/radio'&&method==='GET'){
+    res.setHeader('Cache-Control','no-store');
+    return sendJson(res,200,radio.visible(id=>{
+      const summary=wsHub.publicSummaries().find(s=>s.serverId===id);
+      return summary?.online&&summary.fogOfWar==='off'?state.getRoster(id).map(p=>p.name):[];
+    }));
+  }
+  if(p==='/api/admin/v1/radio'){
+    res.setHeader('Cache-Control','no-store');
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session required');
+    if(method==='GET')return sendJson(res,200,radio.status());
+    if(method!=='POST')throw new HttpError(405,'Use POST');
+    const body=await readJsonBody(req);
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+    await radio.act(body);
+    db.history.record('Owner',String(body.server),undefined,'SRS '+body.action,'Requested');
+    return sendJson(res,200,{ok:true});
+  }
+  if(coordinator&&p.startsWith('/api/hosts/v1/')){
+    const host=p.slice('/api/hosts/v1/'.length);
+    if(method!=='POST'||!coordinator.authenticate(host,req.headers.authorization))throw new HttpError(403,'Invalid host');
+    res.setHeader('Cache-Control','no-store');
+    return sendJson(res,200,coordinator.receive(host,await readJsonBody(req)));
+  }
+  if(p==='/api/admin/v1/hosts'){
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session required');
+    res.setHeader('Cache-Control','no-store');
+    if(method==='GET')return sendJson(res,200,coordinator?.status()??{hosts:[],log:[]});
+    if(!coordinator||method!=='POST')throw new HttpError(405,'Unavailable');
+    const body=await readJsonBody(req);
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+    coordinator.queueBatch(body.targets);
+    return sendJson(res,200,coordinator.status());
+  }
+  if(p==='/api/admin/v1/mission-preset'){
+    res.setHeader('Cache-Control','no-store');
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session required');
+    const id=url.searchParams.get('serverId')??'';
+    if(!serverManager.getConfigs().some(c=>c.serverId===id))throw new HttpError(404,'Unknown server');
+    if(method==='GET')return sendJson(res,200,presets.status(id));
+    if(method!=='POST')throw new HttpError(405,'Use POST');
+    const body=await readJsonBody(req);
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+    const status=serverManager.listStatuses().find(s=>s.serverId===id);
+    if(serverManager.externalControl||serverManager.hasBusyServer()||status?.state!=='stopped'||status.pid||state.getSummary(id)?.online)
+      throw new HttpError(409,'Requires a stopped, locally managed server');
+    const result=presets.change(id,body);
+    db.history.record('Owner',id,undefined,'Mission preset',String(body.action));
+    return sendJson(res,200,result);
+  }
+  if(p==='/api/admin/v1/extensions'){
+    res.setHeader('Cache-Control','no-store');
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session required');
+    if(method==='GET')return sendJson(res,200,extensions.list());
+    if(method!=='POST')throw new HttpError(405,'Use POST');
+    const body=await readJsonBody(req);
+    if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+    return sendJson(res,200,extensions.change(body));
+  }
   // --- Public APIs ---
   if ((await handlePublicRoutes(routeContext, req, res, url)) !== NOT_HANDLED) return;
 
@@ -664,6 +973,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             body.adminPassword = adminPassword;
           }
         }
+        if (serverManager.hasBusyServer() || serverManager.getHostTelemetry().dcsUpdating) {
+          return sendJson(res, 409, { ok: false, error: 'Wait for the current server action before changing configuration.' });
+        }
         const { effectiveIngestToken, ...result } = setupManager.applySetup(body, serverManager.getConfigs());
         let sessionToken: string | undefined;
         // Hot-reload servers, UDP ingest/command token, and admin password live in production mode
@@ -685,12 +997,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             refreshSetupCode(); // password is now set -> retire the one-time setup code
           }
           if (result.managedConfigs.length > 0) {
+            serverManager.setExternalControl(body.alongsideDcsServerBot === true);
             serverManager.loadConfigs(result.managedConfigs);
             void serverManager.adoptRunningProcesses();
             scheduler.initFromConfigs(result.managedConfigs);
-            for (const cfg of result.managedConfigs) {
-              commandBridge.registerTarget(cfg);
-            }
+            commandBridge.replaceTargets(result.managedConfigs);
             hookUpdater.syncAll();
           }
         }
@@ -765,6 +1076,57 @@ const wsHub = new WsBroadcastHub(httpServer, state, {
   fogSetting: (serverId) => serverManager.getConfigs().find((c) => c.serverId === serverId)?.fogOfWar,
   recorder,
 });
+const delay = monitorEventLoopDelay({ resolution: 20 });
+delay.enable();
+let previousWrites = db.totalChanges();
+const crashCounts = new Map<string, number>();
+events.on('lifecycle', e => {
+  if (e.action === 'crashed') crashCounts.set(e.serverId, (crashCounts.get(e.serverId) ?? 0) + 1);
+});
+let sampling = false;
+async function sampleHealth() {
+  if (sampling) return;
+  sampling = true;
+  try {
+    const disk = await fs.promises.statfs(DATA_DIR).catch(() => null);
+    if (shuttingDown) return;
+    const at = Date.now();
+    const host = serverManager.getHostTelemetry();
+    const writes = db.totalChanges();
+    const shared = {
+      at, hostname: host.hostname, cpu: host.cpuLoadPct, memory: host.memUsedPct,
+      freeGb: disk ? Math.round(disk.bavail * disk.bsize / 2 ** 30 * 10) / 10 : undefined,
+      delayMs: Math.round(delay.percentile(99) / 1e6), changes: writes - previousWrites, ...wsHub.traffic(),
+    };
+    delay.reset();
+    previousWrites = writes;
+    const managed = serverManager.listStatuses();
+    const ids = new Set([...managed, ...state.getAllSummaries()].map(s => s.serverId));
+    for (const serverId of ids) {
+      const s = state.getSummary(serverId);
+      if (s?.online && !s.paused) db.pilotTime.sampleRoute(serverId, state.getFogInputs(serverId)?.units ?? [], at);
+      if (db.campaigns.active(serverId)) {
+        const snapshot=state.getSnapshot(serverId);
+        if(snapshot?.summary.online) db.campaigns.sample(serverId,snapshot,at);
+        void discordBot.weeklyCampaign(serverId,at).catch(()=>console.warn('[Campaign] Weekly summary failed'));
+      }
+      const processMb = managed.find(m => m.serverId === serverId)?.ramMb;
+      const warning = db.health.record({
+        ...shared, serverId, processMb, online: !!s?.online, paused: !!s?.paused,
+        fps: s?.online ? s.simFps : undefined, hookMs: s?.online ? s.hookMs : undefined,
+        players: s?.online ? s.playerCount : undefined, ageSec: s?.lastSeen ? Math.round((at - s.lastSeen) / 1000) : undefined,
+        replayFrames: recorder.frameCount(serverId), replayTrackMb: recorder.trackBytes(serverId) / 1048576,
+        crashes: crashCounts.get(serverId) ?? 0,
+      });
+      crashCounts.delete(serverId);
+      if (warning) void discordBot.sendAlert(`Health warning · ${serverId}`, warning);
+    }
+    db.health.prune(at);
+    db.pilotTime.pruneRoutes(at);
+  } catch (err) { console.warn('[Health] Sample failed', err); }
+  finally { sampling = false; }
+}
+const healthTimer = setInterval(() => void sampleHealth(), 60_000);
 const mockSim = ENABLE_MOCK ? new MockDcsSimulator(state) : null;
 
 async function main() {
@@ -775,11 +1137,19 @@ async function main() {
   serverManager.startWatchdog();
   void serverManager.runAutoStart();
   scheduler.start();
+  startHostAgent();
   hookUpdater.start();
   backupManager.startScheduled(Number(process.env.BACKUP_INTERVAL_HOURS ?? 6));
   if (mockSim) {
     mockSim.start();
+    for (const cfg of managedConfigs.filter(c => c.simulated)) {
+      const file = missionTools.currentMission(cfg.serverId);
+      try {
+        if (file && missionEditor.status(file).edited) mockSim.loadMissionWeather(cfg.serverId, missionEditor.readInfo(file));
+      } catch (err) { console.warn('[MockDCS] Could not read sample mission', err); }
+    }
   }
+  void sampleHealth();
   // Serve the map & admin console first; Discord is optional and must never block or abort startup.
   httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
     console.log(
@@ -807,8 +1177,11 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`[Process] ${signal} received — shutting down (DCS servers keep running).`);
   // Never hang on a stuck connection or timer: exit regardless after 8s
   setTimeout(() => process.exit(0), 8000).unref();
+  clearInterval(healthTimer);
+  delay.disable();
   clearInterval(banSyncTimer);
   clearInterval(slotSyncTimer);
+  clearInterval(debriefTimer);
   clearInterval(announcementTimer);
   clearInterval(voteTimer);
   clearInterval(modUpdateTimer);
@@ -818,7 +1191,7 @@ async function shutdown(signal: string): Promise<void> {
   scheduler.close();
   backupManager.close();
   serverManager.close();
-  discordBot.close();
+  const offlineCards = discordBot.close().catch(err => console.warn('[Discord] Could not finalize status cards', err));
   wsHub.close();
   // Stop accepting requests and drop idle keep-alive sockets, then close storage last
   await new Promise<void>((resolve) => {
@@ -831,7 +1204,9 @@ async function shutdown(signal: string): Promise<void> {
   });
   await udpIngest.close().catch(() => undefined);
   commandBridge.close();
+  await offlineCards;
   try {
+    recorder.archive?.close();
     db.close();
   } catch {
     // already closed

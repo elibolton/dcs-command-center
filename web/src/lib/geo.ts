@@ -58,8 +58,9 @@ export function formatDms(value: number, isLat: boolean): string {
 export function formatDdm(value: number, isLat: boolean): string {
   const hemi = isLat ? (value >= 0 ? 'N' : 'S') : value >= 0 ? 'E' : 'W';
   const abs = Math.abs(value);
-  const d = Math.floor(abs);
-  const mins = (abs - d) * 60;
+  const thousandths = Math.round(abs * 60000);
+  const d = Math.floor(thousandths / 60000);
+  const mins = (thousandths % 60000) / 1000;
   const degPad = isLat ? 2 : 3;
   return `${hemi}${String(d).padStart(degPad, '0')}°${mins.toFixed(3).padStart(6, '0')}'`;
 }

@@ -165,10 +165,23 @@ describe('SlotAccessManager', () => {
     await mgr.refreshRoles();
     expect(lookups()).toBe(2);
     expect(mgr.allowedCounts()).toEqual({ 1: 1 });
-    mgr.forgetRoles('d-a');
+    mgr.markRolesStale('d-a');
     await mgr.refreshRoles();
     expect(lookups()).toBe(3);
+    expect(mgr.allowedCounts()).toEqual({ 1: 1 });
+    expect(mgr.status().staleRoles).toBe(1);
+    advance(19 * 60_000);
+    await mgr.sync();
     expect(mgr.allowedCounts()).toEqual({ 1: 0 });
+    answer = new Set([ROLE_VIP]);
+    advance(2 * 60_000);
+    await mgr.sync();
+    expect(mgr.allowedCounts()).toEqual({ 1: 1 });
+    answer = new Set();
+    mgr.markRolesStale('d-a');
+    await mgr.sync();
+    expect(mgr.allowedCounts()).toEqual({ 1: 0 });
+    expect(mgr.status().staleRoles).toBe(0);
   });
 });
 
@@ -205,4 +218,32 @@ describe('reserved slots in the database and on the wire', () => {
     expect(ids[0]).toBe(ids[1]);
     bridge.close();
   });
+});
+
+it('requires exactly one verified side, keeps cooldown after relinking and never grants opposite-side access',async()=>{
+  const {setPolicy}=await import('../src/coalitions.js');
+  const db=new CommandDatabase(':memory:');
+  const red='100000000000000001',blue='100000000000000002';
+  const discordId='200000000000000001';
+  let roles:Set<string>|null=new Set([red]),now=10000,ucid='a'.repeat(32);
+  const manager=new SlotAccessManager({coalitionStore:db,listRules:()=>[],listLinked:()=>[{ucid,discordId}],
+    serverIds:()=>['a','b'],chatPrefix:'!',send:()=>{},now:()=>now,fetchRoles:async()=>roles});
+  async function side(){
+    manager.markRolesStale(discordId);
+    await manager.sync();
+    return manager.partsFor('a').map(p=>p.allow[ucid]).find(Boolean);
+  }
+  try{
+    expect(()=>setPolicy(db,'a',{confirm:'a',red,blue:red,hours:1})).toThrow();
+    setPolicy(db,'a',{confirm:'a',red,blue,hours:1});
+    expect(await side()).toBe('-1');
+    expect(manager.partsFor('b')[0].rules).toEqual([]);
+    roles=new Set([red,blue]);expect(await side()).toBeUndefined();
+    roles=new Set([blue]);expect(await side()).toBeUndefined();
+    ucid='b'.repeat(32);expect(await side()).toBeUndefined();
+    now+=3600000;expect(await side()).toBe('-2');
+    roles=null;expect(await side()).toBeUndefined();
+    setPolicy(db,'a',{disable:true,confirm:'a'});
+    expect(manager.partsFor('a')[0].rules).toEqual([]);
+  }finally{db.close()}
 });

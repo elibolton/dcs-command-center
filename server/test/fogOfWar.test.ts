@@ -47,6 +47,7 @@ describe('resolveFogMode', () => {
   it('defaults to hiding red on Foothold missions only', () => {
     expect(resolveFogMode(undefined, true)).toBe('hide_red');
     expect(resolveFogMode(undefined, false)).toBe('off');
+    expect(resolveFogMode('auto', undefined)).toBe('hide_red');
     expect(resolveFogMode('auto', true)).toBe('hide_red');
     expect(resolveFogMode('off', true)).toBe('off');
     expect(resolveFogMode('hide_blue', false)).toBe('hide_blue');
@@ -387,6 +388,26 @@ describe('filterFoothold', () => {
       { id: 'a3', severity: 'info' as const, kind: 'critical_damaged' as const, title: '', detail: '', zoneName: 'Kutaisi' },
     ],
   };
+
+  it('removes opposing and unknown CSAR reports together with their location alerts', () => {
+    const csars = (['blue', 'red', undefined] as const).map((coalition, i) =>
+      ({ id: String(i), coalition, pilotName: 'Pilot', freq: '100', lat: 1, lon: 2 }));
+    const alerts = csars.map(c => ({ id: 'csar-' + c.id, severity: 'warn' as const, kind: 'csar_active' as const,
+      title: 'Rescue', detail: c.freq, lat: c.lat, lon: c.lon }));
+    const visible = filterFoothold({ ...f, csars, alerts }, 'red', () => true);
+    expect(visible.csars).toEqual([csars[0]]);
+    expect(visible.alerts).toEqual([alerts[0]]);
+    expect(filterFoothold({ ...f, csars, alerts }, 'blue', () => true).csars).toEqual([csars[1]]);
+  });
+
+  it('recounts neutral garrisons using only current detections', () => {
+    const red = unit({ id: 'r1', cat: 'ground', coalition: 'red', type: 'Patriot' });
+    const blue = unit({ id: 'b1', cat: 'ground', coalition: 'blue' });
+    const neutral = { ...f.zones[0], side: 'neutral' as const, defenders: def(['r1', 'b1']) };
+    const out = filterFoothold({ ...f, zones: [neutral] }, 'red', id => id === 'b1', [red, blue]);
+    expect(out.zones[0].defenderVisibility).toBe('detected');
+    expect(out.zones[0].defenders).toEqual({ total: 1, sam: 0, armor: 1, infantry: 0, air: 0, unitIds: ['b1'] });
+  });
 
   it("hides the hidden side's defenders, support aircraft, crates and alerts", () => {
     const out = filterFoothold(f, 'red', (id) => id.startsWith('b'));

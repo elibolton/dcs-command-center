@@ -10,7 +10,7 @@ export function searchMap(query: string, units: Iterable<UnitState>, zones: Foot
   const q = query.trim().toLowerCase();
   if (!q) return [];
   const out: SearchResult[] = [];
-  for (const z of zones) {
+  for (const z of [...zones].sort((a, b) => Number(b.name.toLowerCase() === q) - Number(a.name.toLowerCase() === q))) {
     if (out.length >= 4) break;
     if (z.name.toLowerCase().includes(q)) out.push({ kind: 'zone', id: `zone:${z.name}`, zone: z });
   }

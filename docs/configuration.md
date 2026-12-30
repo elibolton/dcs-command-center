@@ -34,8 +34,8 @@ Values with `#`, spaces or quotes need quoting: `ADMIN_PASSWORD='my#pass'`.
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
 | `UDP_PORT` | `41234` | Port the hooks send telemetry to. Must match `port` in each hook config. |
-| `INGEST_TOKEN` | none | Shared secret with the hooks (`token` in each hook config). Setup generates one. |
-| `UDP_BIND` | `127.0.0.1`, or `0.0.0.0` with a token | Address the telemetry port listens on |
+| `INGEST_TOKEN` | none | Shared secret with the hooks (`token` in each hook config). Both installers generate one when missing or set to an example. |
+| `UDP_BIND` | `127.0.0.1`, or `0.0.0.0` with a token | Address the telemetry port listens on. Ignored without a real token. |
 
 ### Storage and backups
 
@@ -46,6 +46,8 @@ Values with `#`, spaces or quotes need quoting: `ADMIN_PASSWORD='my#pass'`.
 | `BACKUP_INTERVAL_HOURS` | `6` | How often to back up |
 | `BACKUP_KEEP` | `14` | How many backups to keep |
 | `CHAT_RETENTION_DAYS` | `90` | Chat history kept (`0` = forever) |
+| `REPLAY_ARCHIVE_MB` | off | Optional full tactical [archive](using.md#replay-archive), 16–16384 MiB for all servers. Set aside extra journal space. Lowering the limit may require moving the old database while stopped. |
+| `ACTION_RETENTION_DAYS` | `90` | Administrative history retention. Set to `0` to keep history indefinitely. |
 | `COMBAT_RETENTION_DAYS` | `90` | Combat log kept (`0` = forever). Career stats are always kept. |
 | `MODS_DIR` | `./data/mods` | The mods folder: put mod folders and `.zip` files here |
 
@@ -65,11 +67,14 @@ All optional. Without `DISCORD_TOKEN`, there's no bot.
 | :--- | :--- |
 | `DISCORD_TOKEN` | The bot's token (Discord developer portal → your app → Bot → Reset Token) |
 | `DISCORD_CLIENT_ID` | The app's Application ID |
-| `DISCORD_GUILD_ID` | Your Discord server's ID. Slash commands appear there straight away. |
-| `DISCORD_ADMIN_ROLE_ID` | The role allowed to use admin commands |
+| `STAFF_ORIGIN` | Optional HTTPS origin such as `https://map.example.org` with no trailing slash or path. Leave unset to disable the staff portal. |
+| `DISCORD_CLIENT_SECRET` | OAuth client secret for the staff portal. Keep it on the host, separate from the bot token. See [staff access](using.md#staff-access). |
+| `DISCORD_GUILD_ID` | Required for administrative commands. Without this ID only public commands are registered. |
+| `DISCORD_ADMIN_ROLE_ID` | The admin role receives 911 pages. If omitted, Discord administrators can still use admin commands in the configured server, but 911 paging is unavailable. |
 | `DISCORD_STATUS_CHANNEL_ID` | Channel for the live status messages |
-| `DISCORD_ALERTS_CHANNEL_ID` | Channel for alerts |
-| `DISCORD_CHAT_CHANNEL_ID` | Channel mirrored with in-game chat |
+| `DISCORD_CAMPAIGN_CHANNEL_ID` | Optional campaign and CSAR announcements. Leave empty to use the alerts channel. When set, use a separate channel from private 911 reports. |
+| `DISCORD_ALERTS_CHANNEL_ID` | Use a private text channel separate from chat and status for 911. Give the admin role access and let the bot mention that role. |
+| `DISCORD_CHAT_CHANNEL_ID` | Channel mirrored with public game chat. Team messages, commands and messages with unknown scope stay out of the bridge. |
 
 To copy an ID, turn on Developer Mode in Discord (Settings → Advanced), then right-click the server,
 role or channel.
@@ -119,7 +124,7 @@ A list of your DCS servers, in the Command Center's folder. Example:
 | `restartIntervalHours` | Scheduled restart every this many hours (`0` = off) |
 | `waitUntilEmpty` | Hold a scheduled restart until no one is flying |
 | `autoUpdateHourUtc` | Hour (UTC) of the daily DCS update check, or `null` for none. One update covers all servers. |
-| `fogOfWar` | `auto` (hide red on Foothold missions), `off`, `hide_red` or `hide_blue` |
+| `fogOfWar` | `auto` (hide red on Foothold and unclassified missions), `off`, `hide_red` or `hide_blue` |
 | `cpuCores` | Logical CPUs the server may use, for example `[2, 3, 4, 5]`. Unset: all of them |
 | `cpuPriority` | `normal` (when unset), `above_normal` or `high` |
 

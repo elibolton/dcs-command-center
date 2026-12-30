@@ -1,7 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModDef, ModManager, forbiddenReason } from '../src/modManager.js';
 import { buildZip } from '../src/zipArchive.js';
 
@@ -17,7 +18,7 @@ beforeEach(() => {
   fetchImpl = (async () => new Response('', { status: 500 })) as typeof fetch;
   for (const p of ['sg1', 'sg2', 'install', 'mods']) fs.mkdirSync(path.join(dir, p), { recursive: true });
 });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+afterEach(() => { vi.restoreAllMocks(); fs.rmSync(dir, { recursive: true, force: true }); });
 
 function manager(): ModManager {
   return new ModManager({
@@ -171,7 +172,7 @@ describe('mod manager', () => {
     expect(fs.existsSync(path.join(dir, 'sg2/Scripts/b.lua'))).toBe(false);
   });
 
-  it('finishes removing a mod even if a backup went missing', async () => {
+  it('removes mod-only files but keeps the journal and overwritten file when a backup goes missing', async () => {
     write('mods/A/Scripts/a.lua', 'new');
     write('mods/A/Scripts/b.lua', 'b');
     write('sg1/Scripts/a.lua', 'old');
@@ -182,7 +183,11 @@ describe('mod manager', () => {
     fs.rmSync(path.join(dir, 'mods/.cc/backups'), { recursive: true, force: true });
     await m.setTargets(a.id, { servers: [] });
     expect(fs.existsSync(path.join(dir, 'sg1/Scripts/b.lua'))).toBe(false);
-    expect(m.list()[0].targets.every((t) => t.state === 'not_installed')).toBe(true);
+    expect(fs.readFileSync(path.join(dir, 'sg1/Scripts/a.lua'), 'utf8')).toBe('new');
+    expect(m.list()[0].targets.find(t => t.key === 'sg:s1')).toMatchObject({
+      state: 'remove_pending', error: expect.stringContaining('a.lua'),
+    });
+    await expect(m.beforeStart('s1')).rejects.toThrow(/Unfinished mod recovery/);
   });
 
   it('reinstalls a folder mod after its files change', async () => {
@@ -226,5 +231,133 @@ describe('mod manager', () => {
     m.update(def.id);
     await settle(m);
     expect(fs.readFileSync(path.join(dir, 'sg1/Scripts/pack.lua'), 'utf8')).toBe('pack v1.1');
+  });
+});
+
+describe('mod journal and update reservation', () => {
+  const file = () => path.join(dir, 'install', 'original.lua');
+  const read = () => fs.readFileSync(file(), 'utf8');
+  const journal = () => path.join(dir, 'mods/.cc/installs.json');
+  async function fixture() {
+    write('mods/Fix/original.lua', 'modified');
+    write('install/original.lua', 'original');
+    const m = manager();
+    m.add({name: 'Fix', localPath: 'Fix', target: 'install'});
+    await settle(m);
+    return m;
+  }
+
+  it('recovers after the process dies between replacing the file and committing the install', async () => {
+    await fixture();
+    defs[0].enabled = true;
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { ModManager } from '${new URL('../src/modManager.ts', import.meta.url).href}';
+      const rename = fs.promises.rename;
+      fs.promises.rename = async (src, dest) => {
+        await rename(src, dest);
+        if (dest === ${JSON.stringify(file())}) process.exit(77);
+      };
+      await new ModManager({
+        modsDir: ${JSON.stringify(path.join(dir, 'mods'))}, getDefs: () => ${JSON.stringify(defs)},
+        servers: () => [{ serverId: 's1', serverName: 'One' }],
+        roots: () => ({ install: ${JSON.stringify(path.join(dir, 'install'))} }), isRunning: () => false
+      }).reconcile();
+    `], {encoding: 'utf8', timeout: 10000});
+    expect(child.status, child.stderr).toBe(77);
+    expect(read()).toBe('modified');
+    expect(fs.readFileSync(journal(), 'utf8')).toContain('installing');
+    const restarted = manager();
+    await restarted.reconcile();
+    expect(read()).toBe('modified');
+    await restarted.remove('fix');
+    expect(read()).toBe('original');
+  }, 15000);
+
+  it('leaves the target intact if the journal cannot be written', async () => {
+    const m = await fixture();
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('ENOSPC'); });
+    await m.setTargets('fix', {enabled: true});
+    expect(read()).toBe('original');
+    expect(m.list()[0].targets[0].error).toContain('ENOSPC');
+  });
+
+  it('retains immutable backups when disk exhaustion is followed by a failed rollback', async () => {
+    const m = await fixture();
+    write('mods/Fix/second.lua', 'new');
+    const rename = fs.promises.rename;
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (src, dest) => {
+      if (String(dest).endsWith('second.lua')) throw new Error('ENOSPC');
+      if (read() === 'modified') throw new Error('locked');
+      await rename(src, dest);
+    });
+    await m.setTargets('fix', {enabled: true});
+    expect(m.list()[0].targets[0].error).toMatch(/ENOSPC.*locked/);
+    expect(read()).toBe('modified');
+    vi.restoreAllMocks();
+    await manager().setTargets('fix', {enabled: false});
+    expect(read()).toBe('original');
+    expect(fs.existsSync(path.join(dir, 'install/second.lua'))).toBe(false);
+  });
+
+  it('never deletes an overwritten file when a required backup is missing or corrupt', async () => {
+    const m = await fixture();
+    await m.setTargets('fix', {enabled: true});
+    const backups = path.join(dir, 'mods/.cc/backups');
+    const bucket = path.join(backups, fs.readdirSync(backups)[0]);
+    const bak = path.join(bucket, fs.readdirSync(bucket)[0], 'original.lua');
+    fs.writeFileSync(bak, 'corrupted');
+    await expect(m.beforeDcsUpdate()).rejects.toThrow(/verification/);
+    fs.unlinkSync(bak);
+    await expect(m.beforeDcsUpdate()).rejects.toThrow(/ENOENT/);
+    expect(read()).toBe('modified');
+    expect(m.list()[0].targets[0].state).toBe('remove_pending');
+  });
+
+  it('preserves the backup until a removal commit succeeds', async () => {
+    const m = await fixture();
+    await m.setTargets('fix', {enabled: true});
+    const commit = fs.renameSync;
+    let attempts = 0;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (++attempts === 2) throw new Error('ENOSPC');
+      commit(from, to);
+    });
+    await m.setTargets('fix', {enabled: false});
+    expect(read()).toBe('original');
+    expect(fs.readFileSync(journal(), 'utf8')).toContain('removing');
+    await manager().reconcile();
+    expect(read()).toBe('original');
+    expect(JSON.parse(fs.readFileSync(journal(), 'utf8'))).toEqual({});
+  });
+
+  it('refuses an unreadable journal and releases the update reservation', async () => {
+    const m = await fixture();
+    await m.setTargets('fix', {enabled: true});
+    const valid = fs.readFileSync(journal());
+    fs.writeFileSync(journal(), '{');
+    await expect(m.reserveForUpdate()).rejects.toThrow(/journal/);
+    expect(read()).toBe('modified');
+    fs.writeFileSync(journal(), valid);
+    const release = await m.reserveForUpdate();
+    release();
+    await m.remove('fix');
+    expect(read()).toBe('original');
+  });
+
+  it('keeps automatic reconciliation and admin changes out until restoration finishes', async () => {
+    const m = await fixture();
+    await m.setTargets('fix', {enabled: true});
+    const release = await m.reserveForUpdate();
+    await m.beforeDcsUpdate();
+    await Promise.all([m.reconcile(), m.reconcile()]);
+    await expect(m.remove('fix')).rejects.toThrow(/update in progress/);
+    expect(read()).toBe('original');
+    write('install/original.lua', 'updated by DCS');
+    await m.afterDcsUpdate();
+    expect(read()).toBe('modified');
+    release();
+    await m.remove('fix');
+    expect(read()).toBe('updated by DCS');
   });
 });

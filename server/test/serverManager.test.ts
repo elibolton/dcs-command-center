@@ -134,8 +134,24 @@ describe('DcsServerManager lifecycle hardening', () => {
     mgr.close();
   });
 
+  it('retries a failed process query and adopts a matching server', async () => {
+    const scan = vi.fn().mockReturnValueOnce(null).mockReturnValue([dcsProc(5000, 5)]);
+    const mgr = makeManager({scan, alive: () => true});
+    expect((await mgr.startServer('s1')).detail).toContain('Adopted');
+    expect(scan).toHaveBeenCalledTimes(2);
+    mgr.close();
+  });
+
+  it('blocks a start after two failed scans and explains recovery', async () => {
+    const scan = vi.fn(() => null);
+    const mgr = makeManager({scan, alive: () => false});
+    expect(await mgr.startServer('s1')).toMatchObject({ok: false, detail: expect.stringContaining('CIM')});
+    expect(scan).toHaveBeenCalledTimes(2);
+    mgr.close();
+  });
+
   it('only force-restarts a "frozen" server when its CPU is also flat', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.useFakeTimers();
     let t = 10_000_000;
     vi.setSystemTime(t);
 
@@ -172,7 +188,9 @@ describe('DcsServerManager lifecycle hardening', () => {
       vi.setSystemTime(t);
       await mgr.checkHealth();
     }
-    await vi.waitFor(() => expect(kills.length).toBeGreaterThan(0));
+    expect(kills).toEqual([]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(kills.length).toBeGreaterThan(0);
     expect(events.some((e) => e.action === 'crashed' && e.detail.startsWith('Frozen'))).toBe(true);
     mgr.close();
   });

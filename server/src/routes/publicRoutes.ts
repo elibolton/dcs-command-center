@@ -1,8 +1,8 @@
-
+import { revision } from '../revision.js';
 import http from 'node:http';
-import { LeaderboardMetric } from '../database.js';
+import { leaderboardMetrics } from '../database.js';
 import { resolveFogMode } from '../fogOfWar.js';
-import { clientIp, gzipAsync, sendJson, takePublicBudget } from '../httpSupport.js';
+import { HttpError, queryValue, queryInt, clientIp, gzipAsync, sendJson, takePublicBudget } from '../httpSupport.js';
 import { NOT_HANDLED, RouteContext, RouteResult } from './context.js';
 
 export function publicPilot<T extends { ucid?: string; discordId?: string; tkPoints?: number }>(p: T | null | undefined) {
@@ -14,38 +14,13 @@ export function publicPilot<T extends { ucid?: string; discordId?: string; tkPoi
 /** Public combat feed delay on fog-of-war servers */
 const PUBLIC_COMBAT_DELAY_MS = 15 * 60_000;
 
-/** When each live server was first seen by the combat endpoint (reset when it goes offline) */
-const liveSince = new Map<string, number>();
-/** How long a server on the 'auto' fog setting must send without identifying as Foothold to count as fog-free */
-const FOOTHOLD_GRACE_MS = 30_000;
-
-/**
- * Servers whose public map shows everything (fog off), so their combat feed needn't be delayed. Errs
- * toward delaying: a server on 'auto' that has just connected may not have sent its Foothold packet
- * yet, so it counts as fogged for its first FOOTHOLD_GRACE_MS; a server that isn't live counts as
- * fog-free only when its setting is off for Foothold and non-Foothold missions alike.
- */
-export function serversWithoutFog({ state, serverManager }: RouteContext, now = Date.now()): string[] {
-  const configs = new Map(serverManager.getConfigs().map((c) => [c.serverId, c.fogOfWar]));
-  const ids = new Set<string>();
-  const alwaysOff = (id: string) => {
-    const setting = configs.get(id);
-    return resolveFogMode(setting, true) === 'off' && resolveFogMode(setting, false) === 'off';
-  };
+/** Only explicitly unrestricted or positively classified plain missions bypass the delay. */
+export function serversWithoutFog({ state, serverManager }: RouteContext): string[] {
+  const configs = serverManager.getConfigs();
+  const settings = new Map(configs.map((c) => [c.serverId, c.fogOfWar]));
+  const ids = new Set(configs.filter((c) => c.fogOfWar === 'off').map((c) => c.serverId));
   for (const s of state.getAllSummaries()) {
-    if (!s.online) {
-      liveSince.delete(s.serverId);
-      if (alwaysOff(s.serverId)) ids.add(s.serverId);
-      continue;
-    }
-    if (!liveSince.has(s.serverId)) liveSince.set(s.serverId, now);
-    const settled = s.isFoothold || now - liveSince.get(s.serverId)! >= FOOTHOLD_GRACE_MS;
-    if (alwaysOff(s.serverId) || (settled && resolveFogMode(configs.get(s.serverId), s.isFoothold) === 'off')) {
-      ids.add(s.serverId);
-    }
-  }
-  for (const id of configs.keys()) {
-    if (!state.getSummary(id) && alwaysOff(id)) ids.add(id);
+    if (s.online && resolveFogMode(settings.get(s.serverId), s.isFoothold) === 'off') ids.add(s.serverId);
   }
   return [...ids];
 }
@@ -76,6 +51,7 @@ export async function handlePublicRoutes(
   if (p === '/api/health' && method === 'GET') {
     return sendJson(res, 200, {
       ok: true,
+      revision,
       udpPort: udpPort,
       mockEnabled: enableMock,
       servers: state.getAllSummaries().length,
@@ -88,16 +64,21 @@ export async function handlePublicRoutes(
   // Replay: the index (time range and events), or frames for a span of up to 10 minutes.
   // Admins get the full picture; everyone else gets what the public map showed (fog of war).
   if (p === '/api/replay' && method === 'GET') {
-    const serverId = url.searchParams.get('serverId') || '';
-    if (!state.getSummary(serverId)) return sendJson(res, 404, { error: 'Unknown server' });
+    const serverId = queryValue(url, 'serverId');
+    if (!serverId) throw new HttpError(400, 'serverId required');
     const admin = isAdminAuthorized(req);
     if (!admin && !takePublicBudget(clientIp(req))) return sendJson(res, 429, { error: 'Too many replay requests' });
-    const from = Number(url.searchParams.get('from'));
-    const to = Number(url.searchParams.get('to'));
-    const body =
-      Number.isFinite(from) && Number.isFinite(to) && url.searchParams.has('from')
-        ? recorder.frames(serverId, from, to, admin)
-        : recorder.index(serverId, admin);
+    const from = queryInt(url, 'from', -1, 0, Number.MAX_SAFE_INTEGER);
+    const to = queryInt(url, 'to', -1, 0, Number.MAX_SAFE_INTEGER);
+    if ((from < 0) !== (to < 0) || (from >= 0 && to <= from)) {
+      throw new HttpError(400, 'Provide both from and to, with to after from');
+    }
+    const archiveId=url.searchParams.get('archive');
+    if (archiveId!==null && !admin) throw new HttpError(403,'Owner login required for archived replay');
+    if (archiveId===null && !state.getSummary(serverId)) throw new HttpError(404,'Unknown server');
+    const body = archiveId!==null ? recorder.archive?.read(serverId,archiveId,from,to)
+      : from >= 0 ? recorder.frames(serverId, from, to, admin) : recorder.index(serverId, admin);
+    if (!body) throw new HttpError(404,'Recording removed or unavailable');
     const json = JSON.stringify(body);
     if (json.length > 4096 && /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'Cache-Control': 'no-store' });
@@ -116,13 +97,27 @@ export async function handlePublicRoutes(
   }
 
   if (p === '/api/stats/leaderboard' && method === 'GET') {
-    const metric = (url.searchParams.get('metric') || 'total_kills') as LeaderboardMetric;
-    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 25));
+    const value = queryValue(url, 'metric') ?? 'total_kills';
+    const metric = leaderboardMetrics.find(m => m === value);
+    if (!metric) throw new HttpError(400, 'Unknown leaderboard metric');
+    const limit = queryInt(url, 'limit', 25, 1, 100);
     return sendJson(res, 200, { metric, pilots: db.getLeaderboard(metric, limit).map((p) => publicPilot(p)) });
   }
 
+  if (p === '/api/stats/flights' && method === 'GET') {
+    const id = queryValue(url, 'id');
+    if (!id || !/^[a-f0-9]{32}$/.test(id)) throw new HttpError(400, 'Invalid public profile');
+    return sendJson(res, 200, { flights: db.pilotTime.publicFlights(id) });
+  }
+
   if (p === '/api/stats/pilot' && method === 'GET') {
-    const q = url.searchParams.get('q') || '';
+    const id = queryValue(url, 'id');
+    if (id !== undefined) {
+      if (!/^[a-f0-9]{32}$/.test(id)) throw new HttpError(400, 'Invalid public profile');
+      return sendJson(res, 200, { pilot: publicPilot(db.byPublicId(id)) });
+    }
+    const q = queryValue(url, 'q');
+    if (!q || q.length > 128) throw new HttpError(400, 'q must be a callsign of up to 128 characters');
     // Callsigns only: matching UCIDs here would let anyone test whether a UCID belongs to a pilot
     return sendJson(res, 200, { pilot: publicPilot(db.findPilot(q)) });
   }
@@ -141,8 +136,8 @@ export async function handlePublicRoutes(
   }
 
   if (p === '/api/stats/combat' && method === 'GET') {
-    const limit = Math.min(150, Math.max(1, Number(url.searchParams.get('limit')) || 50));
-    const serverId = url.searchParams.get('serverId') || undefined;
+    const limit = queryInt(url, 'limit', 50, 1, 150);
+    const serverId = queryValue(url, 'serverId');
     // The public feed of fog-of-war servers runs 15 minutes behind: live it would name the hidden
     // side's units as they fight (admins get it live). Delayed unless fog is known to be off: a server
     // that hasn't reconnected since a restart is delayed too

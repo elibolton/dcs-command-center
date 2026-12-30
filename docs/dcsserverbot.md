@@ -21,7 +21,8 @@ it asks "Who starts, stops, restarts and updates DCS?" and picks DCSServerBot.
 server would fight each other, so one has to own it. With this setting:
 
 - auto-start, crash and freeze recovery, scheduled restarts and DCS updates are switched off, whatever
-  `servers.json` says;
+  `servers.json` says. Existing startup, recovery and schedule preferences stay saved. Queued work
+  is cleared when process control moves to DCSServerBot;
 - the admin console hides the start, stop, restart and update buttons;
 - the Discord `/server` command (start, stop, restart, update) answers that DCSServerBot handles it;
 - when DCSServerBot restarts a server, the Command Center shows it as stopped, then running again. It
@@ -94,7 +95,9 @@ updater only write its own two hook files.
 
 If you decide to let the Command Center run your servers instead:
 
-1. Stop DCSServerBot's service, and turn off anything that starts it with Windows.
+1. Review saved `autoStart`, `autoRestart` and schedule settings in `servers.json`. They become
+   active again when the Command Center takes control. Stop DCSServerBot's service and turn off
+   anything that starts it with Windows.
 2. In `.env`, remove `ALONGSIDE_DCSSERVERBOT=true`. Remove `CHAT_COMMAND_PREFIX` too if you want
    commands back on `-`. Or run Guided Setup again and choose "The Command Center does it".
 3. Restart the Command Center. In PowerShell as Administrator, in `C:\dcs-command-center`:
@@ -104,5 +107,59 @@ If you decide to let the Command Center run your servers instead:
 5. At each server's next restart, you can remove DCSServerBot's files from `Scripts\Hooks`. Its hook
    does nothing without the bot running, so there's no rush.
 
-The Command Center doesn't import DCSServerBot's stats, bans or Discord links. Pilot stats start counting
-from the day the Command Center first sees each player.
+Before handing over, disable duplicate chat bridges, status destinations, welcome messages,
+scheduled announcements and punishments. Enable one provider at a time and test one join,
+one broadcast and one scheduled restart. When reversing the handover, stop the Command
+Center, restore coexistence mode and check its disabled controls before restarting the old bot.
+
+## Offline data migration
+
+Use a maintenance window. Keep the production database and the old bot intact until you
+have rehearsed the switch on a copy. These commands require Node 24, the repository's
+development dependencies, PostgreSQL's `psql` client and a restricted folder outside the
+web root. Protect the export and both databases as private. They include identifiers,
+moderation records and assignments. Never put passwords on the command line.
+
+1. Initialize the Command Center database once, stop both writers and prevent automatic
+   restarts. Compare the installed schema against the reference [mission tables](https://github.com/Special-K-s-Flightsim-Bots/DCSServerBot/blob/8c441b957319da8d4179d561c10ecea8d0d04613/plugins/mission/db/tables.sql)
+   and [user statistics](https://github.com/Special-K-s-Flightsim-Bots/DCSServerBot/blob/8c441b957319da8d4179d561c10ecea8d0d04613/plugins/userstats/db/tables.sql).
+   Use a read-only source account and a new filename. Substitute the database name, user
+   and paths. From the repository root in PowerShell, run
+
+   ```powershell
+   $env:PGCLIENTENCODING = 'UTF8'
+   psql -X -qAt -v ON_ERROR_STOP=1 -U reader -d dcsserverbot -f deploy/export-dcsserverbot.sql -o C:\private\export.json
+   if ($LASTEXITCODE -ne 0) { throw 'Export failed' }
+   npm run migrate:dcsserverbot -- data/dcs-command.db C:\private\export.json
+   ```
+
+2. Check the preview. Rows are numbered from one within each section. Only manually linked
+   IDs are carried over. Closed slot duration contributes to legacy flight seconds, not
+   airborne or combat time. Aircraft and helicopter kills combine. No sorties or weapon
+   histories are inferred. Open slots, VIP and mute flags are reported separately.
+   Server-only bans, expired bans and ambiguous links are skipped. A duplicate UCID skips
+   the affected rows in that table. Existing rows are never merged or added twice.
+   Investigate differing records before proceeding. Unsupported settings and extra fields
+   are reported. Exports above 100 MiB require a smaller scoped export.
+
+3. Settings are optional. Translate the desired voting and chat policy into the export's
+   `settings` object before preview. For example, `{"missionVotes":{"passPercent":70,"minYes":3},"chatFilter":{"words":["example"]}}`.
+   Both policies are staged disabled. Never copy bot tokens, roles or arbitrary YAML.
+   Rerun preview after any edit. Use its exact `review` digest and a new directory.
+
+   ```powershell
+   npm run migrate:dcsserverbot -- data/dcs-command.db C:\private\export.json C:\private\run1 REVIEW_DIGEST
+   if ($LASTEXITCODE -ne 0) { throw 'Do not promote this candidate' }
+   ```
+
+4. Require `verified.json` and reconcile each table. Source equals inserted plus unchanged
+   plus skipped. Candidate count equals before plus inserted. The tool verifies a second
+   preview inserts nothing and checks SQLite integrity. It strips browser sessions from
+   both `before.db` and `candidate.db`. A failed directory is never a usable result.
+5. Rehearse with the candidate on an isolated host. Verify link ownership, ban expiration,
+   sample totals, staff grants and disabled settings. For cutover with all writers stopped,
+   copy the candidate under an unused filename **in the original database folder** and
+   point `DB_PATH` at its absolute path. Keep the original and its sidecars together.
+   To roll back, stop the service and point `DB_PATH` at a fresh copy of `before.db` in
+   the same folder. Changes made after cutover require separate reconciliation.
+   Do not detach or transplant live WAL files.

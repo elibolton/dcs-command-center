@@ -90,7 +90,8 @@ describe('ALONGSIDE_DCSSERVERBOT: DCSServerBot owns the DCS processes', () => {
     }
     expect(mgr.setAutoRestart('s1', true)).toBe(false);
     expect(mgr.setAutoStart('s1', true)).toBe(false);
-    expect(mgr.setAutoRestart('s1', false)).toBe(true);
+    expect(mgr.setAutoRestart('s1', false)).toBe(false);
+    expect(mgr.getConfigs()[0]).toMatchObject({autoStart: true, autoRestart: true});
     expect(kills).toEqual([]);
     mgr.close();
   });

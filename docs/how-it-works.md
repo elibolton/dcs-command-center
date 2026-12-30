@@ -32,6 +32,23 @@ flowchart LR
     Proc --> Discord["Discord"]
 ```
 
+## Upgrading to hook protocol 4
+
+Version 4 adds optional event player flags, unit IDs and categories, landing place names and
+hook timing diagnostics. A version 3 hook can still accept commands, but older event packets
+may lack enough information to distinguish pilots with identical callsigns. The server skips
+ambiguous attributions. Version 4 retains the version 3 command format.
+
+Match `serverId` and `commandPort` between each profile's `Scripts\Hooks\dcs-moving-map-config.lua`
+and `servers.json`. Give every local profile a unique ID and command port separate from the telemetry
+port. Use Guided Setup to reconcile mismatches. Install the new `dcs-moving-map-hook.lua` with the
+automatic updater or `deploy\update-hooks.ps1`, then restart each DCS process during maintenance.
+A mission reload alone does not load a new hook.
+
+Older hooks can still report telemetry. Until protocol 3 is active, commands including ban, slot rule
+and chat filter synchronization are unavailable. Verify the warning clears on each server card and test
+a chat announcement before opening the server to pilots.
+
 ## The map hook
 
 DCS loads every `.lua` file in `Saved Games\<server>\Scripts\Hooks` when the server starts. These
@@ -100,10 +117,11 @@ The Command Center:
 2. checks each field and keeps the latest picture of every server in memory;
 3. adds trails, works out zone flips, Foothold alerts and "who can see what" for fog of war;
 4. records each server's last hour in memory for replay;
-5. writes career stats (flight time, kills, deaths, landings), chat and combat log to SQLite.
+5. writes career stats (cockpit, airborne and combat time, kills, deaths, landings), chat and combat log to SQLite.
 
-Positions are never written to disk: the live picture and the replay live in memory only, and
-disappear when the Command Center restarts.
+The live ring disappears on restart. The private sortie log samples airborne routes for 30 days.
+An optional [owner archive](using.md#replay-archive) records complete frames, including units
+hidden on the public map. It is separate from the main SQLite database.
 
 ## From the Command Center to your browser
 
@@ -120,6 +138,21 @@ Not everyone gets the same data:
   browser, so they can't be dug out of it. It can be set per server: off, hide red or hide blue.
 - **Admins** (signed in) get the full picture, player IDs, moderation data and the admin console.
 - **Public pages** never include player UCIDs or Discord IDs.
+
+### Automatic fog during mission loading
+
+Every mission load gets a new session ID, including a restart of the same file. The hook includes it
+on telemetry batches so a missing reset packet does not carry the previous map into the new session.
+A new session clears the replay and previous detections.
+
+In `auto` mode the public map starts with red hidden. It can open after 30 seconds of **mission time**
+only when the updated collector explicitly reports that Foothold’s `bc` object is absent. A positive
+Foothold observation keeps fog on for the rest of the session. For missions that initialize their
+campaign later, set `hide_red` explicitly. Older hooks do not confirm plain missions, so automatic
+fog stays on until the updated hook loads at a DCS restart. Use `off` only for intentionally open maps.
+
+Hidden ship and helipad airbase markers are omitted. Detected ships still appear as unit contacts.
+Neutral zones show detected defender counts, while enemy garrisons are marked hidden.
 
 ## Commands from the Command Center to DCS
 
@@ -141,8 +174,12 @@ The hook carries out commands with DCS's own server functions. These are the onl
 | Pause or unpause | `DCS.setPause` |
 | Set the chat command prefix | stored in the hook |
 
-Each command carries an ID. The hook answers with the result, so the console can say "kick confirmed"
-rather than guessing.
+For actions that request an acknowledgment, the hook answers with the command ID and the result.
+**Sent** means the Command Center dispatched the command. **Accepted** means the hook accepted it.
+A mission load is **verified** only when telemetry shows a newer session with the requested file.
+A timeout without matching telemetry leaves the outcome **unconfirmed**. Check the live mission before
+retrying. A refusal or dispatch error is a failure. Mission edits report the disk save separately,
+so a failed reload can still leave a saved change for the next start.
 
 Bans live in the Command Center's database and are sent to every server's hook. A banned player is
 turned away when they try to connect, on every server.
@@ -154,7 +191,8 @@ the player sends it (`onPlayerTrySendChat`): it lowers the case, swaps common lo
 for a, ...) and looks for each word as a whole word. A match is starred out, or the message is hidden,
 before DCS shows it to anyone. The hook only ever sends the starred version on to the Command Center,
 which counts it against the player and kicks or bans them if the admin set limits. If the check fails,
-the message goes through as typed.
+the message goes through as typed. Host echoes are recognized by the dedicated server's player ID.
+Player messages beginning with `[Admin]`, `[Discord]`, `[Scheduler]` or `[TK]` still go through the filter.
 
 ### Reserved slots
 
@@ -171,7 +209,11 @@ moment, so picking a slot is never slow. A slot one rule lets the player into is
 another rule also matches it. A refused player stays in the slot screen and gets the rule's message in
 chat. If the check itself fails, the player is let in.
 
-If Discord can't be reached, pilots keep the roles last read. A hook that has just started has no rules
+A join triggers a fresh lookup while retaining the last verified roles. If Discord cannot answer, the
+Command Center retries after two minutes. Cached grants expire 30 minutes after the last successful
+lookup. A confirmed role removal or departure from the guild takes effect on the next rule push.
+Role checks resume after an outage. Explicit UCID grants remain independent of Discord.
+A hook that has just started has no rules
 until the Command Center sends them, which happens as soon as the server reports in.
 
 ## Managing the DCS processes
@@ -182,20 +224,29 @@ with the path to `DCS_server.exe` and its Saved Games folder name.
 - **Starting** runs `DCS_server.exe --norender --server -w <folder>`, detached, so DCS keeps running if
   the Command Center stops or updates.
 - **Servers already running** when the Command Center starts are recognised by their command line and
-  adopted, never started twice. The scan repeats every 30 seconds.
+  adopted. The watchdog scans every 30 seconds. Before a launch, an inconclusive Windows process
+  query gets one retry. If the result is still unknown, check the service account's access to Windows
+  CIM and DCS process command lines before trying Start again.
 - **Stopping** first asks DCS to close normally and waits up to 20 seconds, then ends the process if it
   hasn't. The console says which happened.
 - **Crash and freeze recovery** (optional, per server). After a crash, the server is started again. It
   counts as frozen only when telemetry has stopped **and** DCS's CPU use has stayed flat for 60 seconds.
-  Otherwise it just posts an alert. If a server keeps crashing, each restart waits longer (5 seconds, then
+  Otherwise it just posts an alert. Crashes and confirmed freezes share the same retry counter. Each restart waits longer (5 seconds, then
   up to 10 minutes). After five in a row it stops trying and says so, until someone starts the server. Ten
   minutes of running clears the count.
 - **Scheduled restarts** (optional) warn players in game 5 minutes and 1 minute ahead. They can wait
   until the server is empty, confirmed by live data. Servers an admin stopped on purpose are skipped.
-- **DCS updates** run `DCS_updater.exe --quiet update`, then start the servers again one at a time,
-  15 seconds apart. No server can be started while the update runs. The daily one runs only when every
-  server is empty. If a running server sends no live data, players can't be ruled out, so it's skipped with
-  an alert.
+  SQLite stores the next due time, warning progress, queue, retries and last result. An empty-server
+  restart requires a fresh roster after reconnecting. A failed restart retries after one minute and
+  then two minutes, with three attempts in total. Disabling the interval clears queued work. If the
+  Command Center closes during a restart, check the server card before retrying manually.
+- **DCS updates** check the configured updater files before stopping servers. The Command Center
+  reserves the mod manager, stops running servers and removes install mods. If preparation succeeds,
+  it runs `DCS_updater.exe --quiet update` for each distinct configured updater. It attempts mod
+  restoration even after a failed preparation or updater exit. Only servers stopped by this operation
+  are relaunched, 15 seconds apart. A failed second stop, for example, brings the first server back
+  and leaves the rest alone. The console shows failures and scheduled failures trigger an alert.
+  The daily update waits for confirmed empty rosters on running servers.
 
 With `ALONGSIDE_DCSSERVERBOT=true`, none of this runs: see
 [Running alongside DCSServerBot](dcsserverbot.md).
@@ -224,17 +275,18 @@ Weather choices map to DCS's own cloud presets: few, scattered, broken and overc
 and fog. Times of day follow the mission's date and map: dawn is just after sunrise there, dusk just
 before sunset.
 
-**Which file?** The hook reports the full path of the loaded mission. If it can't (an older hook), the
-Command Center uses the current entry of the server's mission list in `serverSettings.lua`. After a
-change it reloads the mission, the same as **Restart mission**.
+**Which file?** Live edits with a restart require the loaded path and session from the hook. The
+startup mission from `serverSettings.lua` can still be used for changes before DCS starts.
 
 ### Votes
 
 A player types `-vote weather rain` or `-vote time night`. The vote is open for 90 seconds (a setting)
-and ends early once everyone on the server has voted. It passes when enough of those who voted said yes
-(60% by default) and there are at least 2 yes votes, or every player when fewer are on. Then the mission
-file is changed and the mission restarts 30 seconds later. Votes wait 30 minutes between each other on a
-server (a setting), and an admin can cancel one.
+and ends early once everyone on the server has voted. Only connected pilots count. The server
+removes departed voters and recalculates the required votes from the current roster before deciding. It passes when enough of those who voted said yes
+(60% by default) and there are at least 2 yes votes, or every player when fewer are on. The admin can cancel during voting or the
+30-second countdown. The hook must confirm the original file and load session before the editor writes
+the file. It checks both again before reloading. Votes wait 30 minutes between each other on a
+server (a setting).
 
 ### Real-world weather
 
@@ -262,13 +314,27 @@ latest release, then tick where it goes.
 - **When**: right away for stopped servers. For a running server, just before the Command Center next
   starts it, or as soon as it stops. A mod in the DCS install waits until every server using that install
   is stopped.
-- **How**: each file is copied after backing up whatever was there. The Command Center records every
-  file and folder it wrote (`data\mods\.cc\installs.json`), so removing a mod deletes exactly those
-  files and puts the backups back.
+- **File protection** saves and verifies originals in a separate backup folder for each installation.
+  The Command Center records the planned files and directories in `data\mods\.cc\installs.json` before
+  changing a target. It stages replacements beside the destination and checks restored contents before
+  retiring the record and deleting the backup.
 - **Updates**: GitHub mods are checked for a newer release every 12 hours, and **Check for updates**
   checks now. **Update to …** downloads it; servers get it the same way as a new install. For a `.zip` or
   folder in the mods folder, **Reinstall** picks up a new copy.
-- **DCS updates**: mods in the DCS install are removed before the updater runs, and put back after.
+- **DCS updates** reserve mod operations through server relaunch. Wait for the update to finish before
+  changing mods. The reservation coordinates actions inside one Command Center process.
+
+### Recovering a mod operation
+
+After an interruption, the next reconciliation of a stopped target restores the original files first.
+If the mod is still enabled, the manager then installs it again. A managed server start also checks
+for pending recovery. Shared install files wait until all servers using them are stopped.
+
+If recovery stays pending, keep the journal and the entire `.cc\backups` folder together. Free disk
+space or release the file lock, then retry the operation from Mods. For a missing or corrupt original,
+restore the matching backup from a known good copy. A pending restore blocks managed startup for that
+target. Older records lack stored hashes, so verification can only compare the restored file with the
+surviving backup. An untracked legacy backup needs manual review before installing the same mod again.
 
 ## Storage
 
@@ -288,14 +354,20 @@ Chat and combat log entries older than 90 days are removed (both are settings). 
 
 ## Backups
 
-Every 6 hours (a setting), and whenever an admin asks, the Command Center makes a `.tar.gz` archive
-containing:
+By default the Command Center backs up SQLite and the Lua and JSON files under each profile's
+`Missions\Saves` directory every six hours. It includes subfolders. The archive manifest records
+the files, their SHA-256 hashes and any omissions. The manager extracts the archive into a temporary
+directory, compares the file hashes and runs SQLite's `quick_check` on the restored database.
 
-- a consistent copy of the database,
-- a copy of every server's `Missions\Saves` folder, where Foothold keeps its campaign files and ranks.
+The console marks incomplete archives **Partial**. Missing saves are detected by comparison with the
+last verified inventory for profiles still configured. A missing or empty save folder also appears as
+an omission. Unreadable files are skipped individually. If nothing can be copied, the backup fails.
+Partial or failed runs log a warning and notify the configured Discord alerts channel.
 
-It keeps the newest 14. Making a backup only reads the save files. Restoring them is always done by hand,
-on purpose: see [Running it day to day](operations.md#restoring-a-backup).
+The manager keeps 14 archives by default and preserves the last verified archive even if it falls
+outside that limit. Keep the adjacent `.tar.gz.json` file for the console's coverage display. The
+archive itself contains the manifest needed for [manual restoration](operations.md#restoring-a-backup).
+Allow temporary disk space for staging and the verification copy.
 
 ## Updates
 
@@ -321,4 +393,13 @@ Two things update automatically, both optional:
 The bot is part of the Command Center and only runs if you give it a bot token. It posts a status
 message per server and keeps it up to date, posts alerts (crashes, zone captures, CSAR, `-911` calls,
 watchlist joins), bridges a channel with in-game chat, and answers slash commands. Admin commands
-require the Discord role you choose.
+work only in the configured Discord server and require the chosen role. Without a configured
+role, Discord Administrator permission is required.
+
+Cards use the last DCS heartbeat for freshness. On graceful shutdown the bot waits for pending
+edits and attempts to mark existing cards offline before disconnecting. CSAR announcements
+use the public map snapshot and track active incident IDs and pilot names in memory per server.
+Mission changes clear that state. See the [Discord guide](using.md#discord) for visibility rules.
+
+Temporary bans carry an absolute expiry in Unix milliseconds in immediate commands and in
+the expiry map accompanying ban sync. The hook checks that time locally on connection.

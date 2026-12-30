@@ -14,6 +14,10 @@ if (-not (Test-Path $SourceHook)) {
 
 $savedGames = Join-Path $env:USERPROFILE "Saved Games"
 $dcsDirs = Get-ChildItem -Path $savedGames -Directory -Filter "DCS*" -ErrorAction SilentlyContinue
+. (Join-Path $PSScriptRoot 'hook-ports.ps1')
+$config = Join-Path $RepoRoot 'servers.json'
+$servers = if (Test-Path $config) { Get-Content $config -Raw | ConvertFrom-Json }
+$null = Get-HookPortPlan $dcsDirs $servers
 $updated = 0
 
 foreach ($dir in $dcsDirs) {

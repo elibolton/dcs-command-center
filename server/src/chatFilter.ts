@@ -1,3 +1,4 @@
+import { discordText } from './discordFormat.js';
 import type { DcsCommandPayload } from './commandBridge.js';
 
 /**
@@ -78,6 +79,28 @@ export function validateChatFilter(
   };
 }
 
+const lookalikes: Record<string, string> = { '0':'o', '1':'i', '3':'e', '4':'a', '5':'s', '7':'t', '8':'b', '@':'a', '$':'s' };
+const normalize = (text: string) => text.replace(/[A-Z0134578@$]/g, c => lookalikes[c] ?? c.toLowerCase());
+
+/** Mirror the Lua hook's ASCII word boundaries, look-alikes and prefix rules. Null means blocked. */
+export function filterBridgeText(text: string, cfg: ChatFilterConfig): string | null {
+  if (!cfg.enabled) return text;
+  const norm = normalize(text);
+  let result = text;
+  for (const raw of cfg.words) {
+    const word = normalize(raw.replace(/\*$/, ''));
+    if (!/^[a-z0-9 ]{2,40}$/.test(word)) continue;
+    const tail = raw.endsWith('*') ? '[a-z0-9]*' : '(?![a-z0-9])';
+    const re = new RegExp(`(?<![a-z0-9])${word}${tail}`, 'g');
+    for (const match of norm.matchAll(re)) {
+      if (cfg.mode === 'block') return null;
+      const i = match.index;
+      result = result.slice(0, i) + '*'.repeat(match[0].length) + result.slice(i + match[0].length);
+    }
+  }
+  return result;
+}
+
 export interface FilterSyncPart {
   enabled: boolean;
   mode: ChatFilterMode;
@@ -149,13 +172,13 @@ export class ChatFilterEnforcer {
       outcome = 'banned';
       const reason = `Chat filter: ${recent.length} filtered messages in a day`;
       this.deps.addBan(ucid, player.name, reason, cfg.banHours);
-      this.deps.broadcast({ action: 'ban_ucid', ucid, reason });
+      this.deps.broadcast({ action: 'ban_ucid', ucid, reason, expiresAt: now + cfg.banHours * 3600_000 });
       this.strikes.delete(key);
     } else if (cfg.kickAfter > 0 && lastHour >= cfg.kickAfter) {
       outcome = 'kicked';
       this.deps.send(serverId, {
         action: 'kick',
-        target: ucid || player.name,
+        ...(ucid ? { targetUcid: ucid } : { targetName: player.name }),
         reason: 'Kicked by the chat filter. Please keep chat clean.',
       });
     }
@@ -171,7 +194,7 @@ export class ChatFilterEnforcer {
     if (outcome !== 'warned') {
       this.deps.alert(
         `🧹 Chat filter — ${serverName}`,
-        `**${player.name}**${ucid ? ` (\`${ucid}\`)` : ''} was ${outcome === 'kicked' ? 'kicked' : `banned for ${cfg.banHours} h`} after ${outcome === 'kicked' ? lastHour : recent.length} filtered messages.`
+        `**${discordText(player.name)}** was ${outcome === 'kicked' ? 'kicked' : `banned for ${cfg.banHours} h`} after ${outcome === 'kicked' ? lastHour : recent.length} filtered messages.`
       );
     }
     return outcome;

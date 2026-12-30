@@ -1,38 +1,14 @@
-import type { Coalition, MissionEvent, TrailPoint, UnitCategory, UnitState, WeaponState } from '../types';
+import type { ReplayUnit, ReplayFrame, ReplayUnitInfo } from '../../../server/src/replay';
+export type {
+  ReplayUnit,
+  ReplayWeapon,
+  ReplayFrame,
+  ReplayUnitInfo,
+  ReplayIndex,
+  ReplayChunk
+} from '../../../server/src/replay';
 
-/** id, lat, lon, alt (m), hdg, ground speed (m/s) */
-export type ReplayUnit = [string, number, number, number, number, number];
-/** id, type, coalition, lat, lon, alt, hdg, ground speed, target unit id */
-export type ReplayWeapon = [string, string, Coalition, number, number, number, number, number, string];
-
-export interface ReplayFrame {
-  t: number;
-  /** Ground units and ships are in this frame (every 30 s) */
-  ground: boolean;
-  units: ReplayUnit[];
-  weapons: ReplayWeapon[];
-}
-
-export interface ReplayUnitInfo {
-  name: string;
-  type: string;
-  player?: string;
-  coalition: Coalition;
-  cat: UnitCategory;
-}
-
-export interface ReplayIndex {
-  serverId: string;
-  missionName: string;
-  start: number | null;
-  end: number | null;
-  events: Array<{ t: number; event: MissionEvent }>;
-}
-
-export interface ReplayChunk {
-  frames: ReplayFrame[];
-  info: Record<string, ReplayUnitInfo>;
-}
+import type { TrailPoint, UnitState, WeaponState } from '../types';
 
 /** Aircraft frames are 2 s apart: one missing for longer than this means the unit was gone. */
 const AIR_GAP_MS = 5_000;
@@ -71,7 +47,7 @@ function lerpHdg(a: number, b: number, f: number): number {
 /** Whether frames around t are loaded (otherwise the caller should fetch them). */
 export function hasFramesAt(frames: ReplayFrame[], t: number): boolean {
   const i = frameAtOrBefore(frames, t);
-  return i >= 0 && (i < frames.length - 1 ? frames[i + 1].t - frames[i].t <= AIR_GAP_MS : t - frames[i].t <= AIR_GAP_MS);
+  return i >= 0 && (frames[i].t === t || (i < frames.length - 1 ? frames[i + 1].t - frames[i].t <= AIR_GAP_MS : t - frames[i].t <= AIR_GAP_MS));
 }
 
 /**
@@ -94,7 +70,7 @@ export function worldAt(
   const f = b ? (t - a.t) / Math.max(1, b.t - a.t) : 0;
 
   const make = (u: ReplayUnit): UnitState | undefined => {
-    const inf = info[u[0]];
+    const inf = info[u[6] ?? u[0]];
     if (!inf) return undefined;
     return {
       id: u[0],
@@ -134,7 +110,7 @@ export function worldAt(
       const s = make(u);
       if (!s || (s.cat !== 'plane' && s.cat !== 'heli')) continue;
       const n = next.get(u[0]);
-      if (n) {
+      if (n && n[6] === u[6]) {
         s.lat = lerp(u[1], n[1], f);
         s.lon = lerp(u[2], n[2], f);
         s.alt = lerp(u[3], n[3], f);

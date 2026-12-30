@@ -174,6 +174,9 @@ describe('scheduler safety', () => {
     const { state, sched, restarts } = make(true);
     state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 1 });
     sched.queueRestartWhenEmpty('s1');
+    expect(restarts).toEqual([]);
+    state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 2, players: [] } as never);
+    sched.queueRestartWhenEmpty('s1');
     expect(restarts).toEqual(['s1']);
     sched.close();
   });
@@ -201,7 +204,7 @@ describe('scheduler safety', () => {
         isDesiredRunning: () => true,
         hasBusyServer: () => false,
         listStatuses: () => [{ serverId: 's1', serverName: 'Syria', state: 'running', simulated: false }],
-        runDcsUpdater: async () => void updates++,
+        runDcsUpdater: async () => { updates++; return { ok: false, detail: 'Updater unavailable' }; },
       };
       const sched = new ServerScheduler(state, { sendCommand: () => undefined } as never, mgr as never);
       sched.setNotifier((title, detail) => notices.push(`${title} ${detail}`));
@@ -222,6 +225,7 @@ describe('scheduler safety', () => {
       state.ingestPacket({ v: 1, serverId: 's1', type: 'meta', seq: 2, players: [player(1, 'Host')] } as never);
       await tick();
       expect(updates).toBe(1);
+      expect(notices.at(-1)).toContain('Updater unavailable');
       sched.close();
     } finally {
       vi.useRealTimers();
@@ -261,4 +265,124 @@ describe('public combat delay', () => {
     expect(busyLive).toHaveLength(50);
     expect(db.getRecentCombat(50, 'busy', { cutoff: 500_000, liveServers: [] })).toEqual([]);
   });
+});
+
+it('separates category and callsign and tracks separate aircraft losses', () => {
+  const db = new CommandDatabase(':memory:');
+  try {
+    for (const [targetType, targetCategory] of [['F/A-18C'], ['F-117A'], ['MiG-29'], ['Tornado'],
+        ['Hawk', 'plane'], ['Hawk', 'ground'], ['Tanker', 'ship'], ['Tor', 'scenery']]) {
+      db.recordEvent('s', 'S', ev({ target: 'Viktor', targetType, targetCategory }), lookup);
+    }
+    for (const actorUnitId of ['11', '12']) for (const kind of ['dead', 'pilot_dead', 'crash'] as const) {
+      db.recordEvent('s', 'S', ev({ kind, actorUnitId }), lookup);
+    }
+    expect(db.findPilot('Alpha')).toMatchObject({ killsAir: 5, killsSam: 1, killsShip: 1, totalKills: 7, deaths: 2 });
+  } finally { db.close(); }
+});
+
+it('uses literal searches and stable public row identities across ranking changes', () => {
+  const db = new CommandDatabase(':memory:');
+  try {
+    db.upsertPlayerSeen('aaa', 'Red');
+    db.upsertPlayerSeen('bbb', 'Red_1%');
+    db.upsertPlayerSeen('ccc', 'Red_1%');
+    expect(db.findPilot('RED')?.ucid).toBe('aaa');
+    expect(db.findPilot('%')?.lastName).toBe('Red_1%');
+    expect(db.findPilot('R_d')).toBeNull();
+    expect(db.findPilot('AAA')).toBeNull();
+    expect(db.findPilot('AAA', true)?.lastName).toBe('Red');
+    const ids = () => db.getLeaderboard('landings').map(p => p.publicId);
+    const start = ids();
+    expect(new Set(start).size).toBe(3);
+    db.getLeaderboard('kills_air');
+    expect(ids()).toEqual(start);
+  } finally { db.close(); }
+});
+
+it('resolves numeric names only on the matching human slot across roster changes', () => {
+  const state = new WorldStateManager();
+  const seen: unknown[] = [];
+  state.setHooks({ onMissionEvent: (_, __, e, resolve) => seen.push([e.actor, resolve(e.actor, 'actor'), resolve(e.target!, 'target'), e.targetMapObject]) });
+  const base = { serverId: 's', serverName: 'S', v: 3 };
+  for (const offset of [0, 10]) {
+    const players = [2, 3].map(id => ({ id, slot: String(id + offset), name: '123', ucid: 'u' + id, coalition: 'blue' }));
+    state.ingestPacket({ ...base, seq: offset + 1, type: 'meta', players });
+    state.ingestPacket({ ...base, seq: offset + 2, type: 'events', items: [{
+      actor: '123', actorPlayer: true, actorUnitId: players[1].slot, actorType: 'F-16C', kind: 'kill',
+      target: '123', targetPlayer: false, targetCategory: 'scenery', targetType: 'House',
+    }] });
+  }
+  expect(seen).toEqual([['123', 'u3', undefined, true], ['123', 'u3', undefined, true]]);
+});
+
+it('refuses stale penalties and records the cleared balance once', () => {
+  const db = new CommandDatabase(':memory:');
+  try {
+    db.addTkPoints(UCID_A,'Alpha',15);
+    const old = db.tkStandings()[0];
+    db.addTkPoints(UCID_A,'Alpha',5);
+    expect(db.clearTk(old.id,old.points,old.updated,'Admin','Appeal accepted')).toBeUndefined();
+    const row = db.tkStandings()[0];
+    expect(db.clearTk(row.id,row.points,row.updated,'Admin','Appeal accepted')).toBe(UCID_A);
+    expect(db.tkStandings()).toEqual([]);
+    expect(db.history.list('teamkill')).toMatchObject([{actor:'Admin',outcome:'Cleared 20',reason:'Appeal accepted'}]);
+  } finally { db.close(); }
+});
+
+it('separates ramp, airborne, combat, paused and disconnected time', () => {
+  const db = new CommandDatabase(':memory:');
+  try {
+    const players = [{ id: 2, name: 'Alpha', coalition: 'blue' as const, ucid: UCID_A, slot: '42', aircraft: 'F-16C' }];
+    const roster = (now: number, paused = false) => db.pilotTime.roster('s', 1, players, paused, now);
+    const event = (kind: MissionEvent['kind'], receivedAt: number) =>
+      db.pilotTime.event('s', ev({ kind, receivedAt }), UCID_A);
+    roster(0);
+    event('takeoff', 5000);
+    db.upsertPlayerSeen(UCID_A, 'Alpha', 0);
+    event('shot', 9000);
+    db.pilotTime.sampleRoute('s', [{ id:'42', cat:'plane', lat:35, lon:36, alt:200, updatedAt:9000 } as import('../src/types.js').UnitState], 9000);
+    roster(12000, true);
+    roster(90000);
+    event('land', 95000);
+    event('takeoff', 95500);
+    roster(96000);
+    db.pilotTime.roster('s', 1, [], false, 97000);
+    roster(150000);
+    const flights = db.pilotTime.flights('s', Number.MAX_SAFE_INTEGER);
+    expect(flights).toHaveLength(2);
+    expect(flights[1]).toMatchObject({outcome:'land', weapons:[{shots:1}], route:[{lat:35}]});
+    expect(flights[0]).toMatchObject({outcome:'disconnect', weapons:[], route:[]});
+    const id = db.findPilot('Alpha')!.publicId!;
+    expect(db.pilotTime.publicFlights(id, 100000)).toEqual([]);
+    expect(db.pilotTime.publicFlights(UCID_A)).toEqual([]);
+    const open = db.pilotTime.publicFlights(id);
+    expect(open).toHaveLength(2);
+    expect(JSON.stringify(open)).not.toMatch(/ucid|departure|arrival|route|weapon/i);
+    db.pilotTime.pruneRoutes();
+    expect(db.pilotTime.flights('s', Number.MAX_SAFE_INTEGER)[1].route).toHaveLength(0);
+    expect(db.pilotTime.totals(UCID_A)).toEqual({ connectedSec: 18, airborneSec: 12.5, combatSec: 3 });
+  } finally { db.close(); }
+});
+
+it('simulates a host, numeric slots, duplicate names, missing packets and delayed campaign data across restart', () => {
+  const state = new WorldStateManager();
+  const base = { v: 3, serverId: 'sim', missionSession: 100, missionName: 'Range', serverName: 'Test' };
+  const players = ['Server', '77', '77', 'Viktor'].map((name, i) => ({
+    id: i+1, name, slot: String(600+i), ucid: 'test'+i, coalition: 'blue', aircraft: i === 3 ? 'MiG-29A' : 'F/A-18C',
+  }));
+  state.ingestPacket({ ...base, seq: 1, type: 'meta', players }, true);
+  state.ingestPacket({ ...base, seq: 3, type: 'events', items: players.slice(1).map(p => ({
+    kind: 'player_join', actor: p.name, ucid: p.ucid,
+  })) }, true);
+  const campaign = { ...base, seq: 5, type: 'foothold_zones', items: [{ name: 'Alpha', side: 'blue', lat: 40, lon: 41 }] };
+  state.ingestPacket(campaign, true);
+  const snap = state.getSnapshot('sim')!;
+  expect(snap.players.map(p => p.name)).toEqual(['77','77','Viktor']);
+  expect(snap.events).toHaveLength(3);
+  expect(snap.foothold?.zones[0].name).toBe('Alpha');
+  state.ingestPacket({ ...base, seq: 10, type: 'meta', missionSession: 101, players: [], isFoothold: false }, true);
+  state.ingestPacket(campaign, true);
+  expect(state.getSnapshot('sim')?.foothold).toBeUndefined();
+  expect(state.getSnapshot('sim')?.events).toHaveLength(0);
 });

@@ -204,7 +204,10 @@ export function FootholdCampaign() {
     return [...(adminPilots ?? campaign.pilots)].sort((a, b) => by(b) - by(a));
   }, [campaign, adminPilots, sort]);
 
-  if (loaded && campaigns.length === 0) return null;
+  if (campaigns.length === 0) return <div role="status" className="p-6 text-sm text-slate-300">
+    {loaded ? 'No campaign data is available.' : 'Loading campaigns…'}
+    {loaded && <button className="ml-3 text-sky-300" onClick={() => void load()}>Refresh</button>}
+  </div>;
 
   return (
     <section className="overflow-hidden rounded-xl bg-slate-900/70 ring-1 ring-slate-800">

@@ -28,7 +28,10 @@ export function useDialogFocus<T extends HTMLElement>(onClose: () => void, open 
       // on <body>. If the user clicked somewhere else, leave focus there.
       const active = document.activeElement;
       const lost = !active || active === document.body || el.contains(active);
-      if (previous && previous.isConnected && lost) previous.focus({ preventScroll: true });
+      if (lost && previous?.isConnected) previous.focus({ preventScroll: true });
+      else if (lost && previous?.matches('[aria-label="List view"], [data-list-opener]')) {
+        document.querySelector<HTMLElement>('[data-list-opener]')?.focus({preventScroll:true});
+      }
     };
   }, [open]);
 

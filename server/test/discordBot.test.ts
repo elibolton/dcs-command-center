@@ -145,7 +145,7 @@ describe('Discord and fog of war', () => {
     let text = '';
     await (bot as unknown as { handleCommand(i: unknown): Promise<void> }).handleCommand({
       commandName: 'brief',
-      options: { getString: () => name },
+      options: { getString: (option: string) => option === 'zone' ? name : null },
       reply: async (r: { embeds: Array<{ toJSON(): unknown }> }) => void (text = JSON.stringify(r.embeds[0].toJSON())),
     });
     return text;
@@ -198,5 +198,31 @@ describe('connecting to Discord', () => {
     closed.close();
     await vi.advanceTimersByTimeAsync(3600_000);
     expect(login).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('Discord admin scope', () => {
+  it('requires the configured guild even when the caller is an administrator, and checks the current role', async () => {
+    const { buildSlashCommands } = await import('../src/discordCommands.js');
+    expect(buildSlashCommands(false).map(c => c.name)).not.toContain('server');
+    expect(buildSlashCommands(false).map(c => c.name)).toContain('status');
+    const cfg = { token: '', clientId: '', publicMapUrl: '', guildId: '', adminRoleId: '' };
+    const bot = new DcsDiscordBot(cfg, {} as never, {} as never, {} as never, {} as never,
+      {} as never, {} as never, {} as never, () => undefined);
+    const roles = new Set(['staff']);
+    const interaction = { inGuild: () => true, guildId: 'home', memberPermissions: { has: () => true },
+      member: { roles: { cache: roles } } };
+    const allowed = () => (bot as unknown as { isAdmin(i: unknown): boolean }).isAdmin(interaction);
+    expect(allowed()).toBe(false);
+    cfg.guildId = 'other';
+    expect(allowed()).toBe(false);
+    cfg.guildId = 'home';
+    expect(allowed()).toBe(true);
+    cfg.adminRoleId = 'staff';
+    expect(allowed()).toBe(true);
+    roles.clear();
+    expect(allowed()).toBe(false);
+    interaction.inGuild = () => false;
+    expect(allowed()).toBe(false);
   });
 });

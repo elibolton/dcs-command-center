@@ -15,7 +15,7 @@ local lfs = require("lfs")
 
 local LOG_PREFIX = "[DCSMovingMap] "
 -- 2: drawings, wind grid, detections, lasers, frame guards
-local PROTOCOL_VERSION = 2
+local PROTOCOL_VERSION = 4
 
 -- Default configuration (overridden by dcs-moving-map-config.lua)
 local cfg = {
@@ -65,21 +65,36 @@ local function loadConfig()
         if f then
             f:close()
             local ok, userCfg = pcall(dofile, path)
-            if ok and type(userCfg) == "table" then
-                for k, v in pairs(userCfg) do
-                    cfg[k] = v
-                end
-                logInfo("Loaded config from " .. path .. " (serverId=" .. tostring(cfg.serverId) .. ")")
-                return
-            else
-                logInfo("ERROR loading config " .. path .. ": " .. tostring(userCfg))
+            local function validPort(port)
+                return type(port) == "number" and port >= 1 and port <= 65535 and port == math.floor(port)
             end
+            if not ok or type(userCfg) ~= "table" or type(userCfg.serverId) ~= "string"
+                or not userCfg.serverId:match("^[%w._%-]+$") or #userCfg.serverId > 64
+                or not validPort(userCfg.commandPort) or not validPort(userCfg.port or cfg.port)
+                or userCfg.commandPort == (userCfg.port or cfg.port)
+                or (userCfg.token ~= nil and type(userCfg.token) ~= "string") then
+                logError("Hook stopped. Check " .. path .. " for UTF-8 without BOM, valid Lua, serverId and distinct numeric ports.")
+                return false
+            end
+            for k, v in pairs(userCfg) do cfg[k] = v end
+            if cfg.token:lower():match("^%s*change%-?me") or cfg.token:match("^%s*$") then
+                cfg.token = ""
+                if cfg.host == "localhost" then cfg.host = "127.0.0.1" end
+                if cfg.commandHost == "localhost" then cfg.commandHost = "127.0.0.1" end
+                if cfg.host ~= "127.0.0.1" or cfg.commandHost ~= "127.0.0.1" then
+                    logError("Hook stopped. Remote connections require a real token matching INGEST_TOKEN in " .. path)
+                    return false
+                end
+            end
+            logInfo("Loaded config from " .. path .. " (serverId=" .. cfg.serverId .. ")")
+            return true
         end
     end
-    logInfo("Using default config (no dcs-moving-map-config.lua found).")
+    logError("Hook stopped. Install a readable dcs-moving-map-config.lua with serverId and commandPort in Scripts\\Hooks.")
+    return false
 end
 
-loadConfig()
+if not loadConfig() then return end
 
 if not cfg.enabled then
     logInfo("Disabled via configuration.")
@@ -98,7 +113,13 @@ end
 
 local udp = nil
 local cmdUdp = nil
-local bannedUcids = {} -- [ucid] = reason
+local bannedUcids = {} -- [lowercase ucid] = { reason, expiresAt (Unix milliseconds) }
+local function banEntry(reason, expiresAt)
+    return { reason = tostring(reason or "Banned"), expiresAt = tonumber(expiresAt) }
+end
+local function expired(entry)
+    return entry.expiresAt and entry.expiresAt <= (socket.gettime and socket.gettime() or os.time()) * 1000
+end
 -- What starts a Command Center chat command; the Command Center sends it ("!" alongside DCSServerBot)
 local chatPrefix = "-"
 local pendingBanSync = nil -- staging area for multi-part sync_bans
@@ -154,6 +175,7 @@ end
 
 initUdp()
 
+local missionSession = 0
 local seq = 0
 local function nextSeq()
     seq = seq + 1
@@ -162,6 +184,7 @@ end
 
 local function sendJsonPacket(packetTable)
     if not udp then return end
+    packetTable.missionSession = missionSession
     packetTable.v = PROTOCOL_VERSION
     packetTable.serverId = cfg.serverId
     packetTable.seq = nextSeq()
@@ -195,7 +218,7 @@ local function sendRawBatchLines(msgType, rawLines, extraFields)
     if cfg.token and cfg.token ~= "" then
         tokenPart = ',"token":' .. net.lua2json(cfg.token)
     end
-    local extraPart = ""
+    local extraPart = ',"missionSession":' .. tostring(missionSession)
     if extraFields then
         for k, v in pairs(extraFields) do
             extraPart = extraPart .. ',"' .. k .. '":' .. net.lua2json(v)
@@ -307,11 +330,32 @@ if not _G.__DCSMovingMap then
         else return "neutral" end
     end
 
+    -- Budget encoded bytes as well as item count. Leave room for packet headers.
+    local function packItems(items, count)
+        local batches, part, bytes = {}, {}, 2
+        for _, item in ipairs(items) do
+            if #part > 0 and (#part >= count or bytes + #item + 1 > 60000) then
+                batches[#batches+1] = "[" .. table.concat(part, ",") .. "]"
+                part, bytes = {}, 2
+            end
+            part[#part+1] = item
+            bytes = bytes + #item + 1
+        end
+        if #part > 0 then batches[#batches+1] = "[" .. table.concat(part, ",") .. "]" end
+        return #batches > 0 and table.concat(batches, "\n") or "[]"
+    end
+
     local function pushEvent(ev)
         M.eventSeq = M.eventSeq + 1
         ev.id = M.eventSeq
         if #M.events >= M.maxEvents then
-            table.remove(M.events, 1)
+            M.droppedEvents = (M.droppedEvents or 0) + 1
+            if ev.kind == "hit" or ev.kind == "shot" then return end
+            local victim = 1
+            for i, old in ipairs(M.events) do
+                if old.kind == "hit" or old.kind == "shot" then victim = i; break end
+            end
+            table.remove(M.events, victim)
         end
         M.events[#M.events + 1] = ev
     end
@@ -321,10 +365,21 @@ if not _G.__DCSMovingMap then
         local okExist, exists = pcall(function() return obj:isExist() end)
         if not okExist or not exists then return nil, nil, nil, nil, nil, nil end
         local name, uType, coal, lat, lon, alt
+        local player, category, unitId = false, "", ""
+        pcall(function()
+            local kind = Object.getCategory(obj)
+            if kind == Object.Category.SCENERY then category = "scenery"
+            elseif kind == Object.Category.STATIC then category = "static"
+            elseif kind == Object.Category.UNIT then
+                category = "unit"
+                unitId = tostring(obj:getID())
+                category = ({[0]="plane", [1]="heli", [2]="ground", [3]="ship"})[obj:getDesc().category] or category
+            end
+        end)
         pcall(function()
             if obj.getPlayerName then
                 local pn = obj:getPlayerName()
-                if pn and pn ~= "" then name = pn end
+                if pn and pn ~= "" then name, player = pn, true end
             end
             if not name and obj.getName then name = obj:getName() end
             if obj.getTypeName then uType = obj:getTypeName() end
@@ -333,7 +388,7 @@ if not _G.__DCSMovingMap then
                 lat, lon, alt = toLL(obj:getPoint())
             end
         end)
-        return name, uType, coal, lat, lon, alt
+        return name, uType, coal, lat, lon, alt, player, category, unitId
     end
 
     -- =========================================================================
@@ -686,8 +741,8 @@ if not _G.__DCSMovingMap then
         local kind = EVENT_MAP[event.id]
         if not kind then return end
 
-        local actor, actorType, actorCoal, alat, alon, aalt = safeUnitInfo(event.initiator)
-        local target, targetType, targetCoal, tlat, tlon, talt = safeUnitInfo(event.target)
+        local actor, actorType, actorCoal, alat, alon, aalt, ap, ac, aid = safeUnitInfo(event.initiator)
+        local target, targetType, targetCoal, tlat, tlon, talt, tp, tc, tid = safeUnitInfo(event.target)
         local weaponName = nil
         if event.weapon then
             pcall(function() weaponName = event.weapon:getTypeName() end)
@@ -709,7 +764,7 @@ if not _G.__DCSMovingMap then
                         M.shooters, M.shooterCount = kept, n
                     end
                     if not M.shooters[wId] then M.shooterCount = M.shooterCount + 1 end
-                    M.shooters[wId] = { name = actor, type = actorType, coal = actorCoal, t = timer.getTime() }
+                    M.shooters[wId] = { name = actor, type = actorType, coal = actorCoal, player = ap, category = ac, unitId = aid, t = timer.getTime() }
                 end)
             end
         end
@@ -719,14 +774,14 @@ if not _G.__DCSMovingMap then
             pcall(function()
                 local launcher = event.weapon:getLauncher()
                 if launcher then
-                    local n, ty, c = safeUnitInfo(launcher)
-                    if n then actor, actorType, actorCoal = n, ty, c end
+                    local n, ty, c, _, _, _, human, cat, id = safeUnitInfo(launcher)
+                    if n then actor, actorType, actorCoal, ap, ac, aid = n, ty, c, human, cat, id end
                 end
             end)
             if not actor then
                 pcall(function()
                     local rec = M.shooters[event.weapon.id_]
-                    if rec then actor, actorType, actorCoal = rec.name, rec.type, rec.coal end
+                    if rec then actor, actorType, actorCoal, ap, ac, aid = rec.name, rec.type, rec.coal, rec.player, rec.category, rec.unitId end
                 end)
             end
         end
@@ -737,13 +792,13 @@ if not _G.__DCSMovingMap then
         local lat = tlat or alat
         local lon = tlon or alon
         local alt = talt or aalt
+        if event.place and not target then
+            pcall(function() target = event.place:getName(); tc = "airbase" end)
+        end
         if event.place and not lat then
             pcall(function()
                 local pl, pn, pa = toLL(event.place:getPoint())
                 lat, lon, alt = pl, pn, pa
-                if not target and event.place.getName then
-                    target = event.place:getName()
-                end
             end)
         end
 
@@ -751,6 +806,8 @@ if not _G.__DCSMovingMap then
             t = event.time or timer.getTime(),
             kind = kind,
             actor = actor or "",
+            actorPlayer = ap, targetPlayer = tp, actorCategory = ac, targetCategory = tc,
+            actorUnitId = aid, targetUnitId = tid,
             actorType = actorType or "",
             actorCoalition = actorCoal or "neutral",
             target = target or "",
@@ -805,6 +862,7 @@ if not _G.__DCSMovingMap then
         local parts = {
             '"theatre":' .. escStr(theatre),
             '"missionTime":' .. numVal(mTime, 1),
+            '"isFoothold":' .. tostring(type(_G.bc) == "table"),
             '"startTime":' .. numVal(startTime, 0),
         }
         if bLat and bLon then
@@ -853,6 +911,13 @@ if not _G.__DCSMovingMap then
                                             local pn = u:getPlayerName()
                                             if pn then pName = pn end
                                         end
+                                        local airJson = ""
+                                        if pName ~= "" and u.inAir then
+                                            local okAir, airborne = pcall(u.inAir, u)
+                                            if okAir and type(airborne) == "boolean" then
+                                                airJson = ',"inAir":' .. tostring(airborne)
+                                            end
+                                        end
                                         local fuel = -1
                                         if u.getFuel then
                                             local f = u:getFuel()
@@ -894,7 +959,7 @@ if not _G.__DCSMovingMap then
                                             .. ',"fuel":' .. numVal(fuel, 3)
                                             .. ',"life":' .. numVal(life, 2)
                                             .. ',"radar":' .. (radar and "true" or "false")
-                                            .. lockJson
+                                            .. airJson .. lockJson
                                             .. '}'
                                     end)
                                     if okData and itemJson then
@@ -1209,12 +1274,7 @@ if not _G.__DCSMovingMap then
                 end)
             end
         end
-        local batches = {}
-        for i = 1, #items, batchSize do
-            batches[#batches + 1] = "[" .. table.concat(items, ",", i, math.min(#items, i + batchSize - 1)) .. "]"
-        end
-        if #batches == 0 then return "[]" end
-        return table.concat(batches, "\n")
+        return packItems(items, batchSize)
     end
 
     -- =========================================================================
@@ -1532,6 +1592,12 @@ if not _G.__DCSMovingMap then
                 '"t":' .. numVal(ev.t, 1),
                 '"kind":' .. escStr(ev.kind),
                 '"actor":' .. escStr(ev.actor),
+                '"actorPlayer":' .. tostring(ev.actorPlayer == true),
+                '"targetPlayer":' .. tostring(ev.targetPlayer == true),
+                '"actorCategory":' .. escStr(ev.actorCategory or ""),
+                '"targetCategory":' .. escStr(ev.targetCategory or ""),
+                '"actorUnitId":' .. escStr(ev.actorUnitId or ""),
+                '"targetUnitId":' .. escStr(ev.targetUnitId or ""),
                 '"actorType":' .. escStr(ev.actorType),
                 '"actorCoalition":' .. escStr(ev.actorCoalition),
                 '"target":' .. escStr(ev.target),
@@ -1546,7 +1612,9 @@ if not _G.__DCSMovingMap then
             items[#items + 1] = "{" .. table.concat(parts, ",") .. "}"
         end
         M.events = {}
-        return "[" .. table.concat(items, ",") .. "]"
+        local dropped = M.droppedEvents or 0
+        M.droppedEvents = 0
+        return (dropped > 0 and ("dropped=" .. dropped .. "\n") or "") .. packItems(items, 40)
     end
 
     -- =========================================================================
@@ -1751,7 +1819,10 @@ if not _G.__DCSMovingMap then
                             local pt = c.point or (c.coordinate and c.coordinate:GetVec3())
                             local lat, lon = toLL(pt)
                             if lat and lon then
+                                local side = tostring(c.coalition or c.side or ""):lower()
+                                if side ~= "blue" and side ~= "red" then side = coalitionStr(tonumber(side)) end
                                 csarsJson[#csarsJson + 1] = '{"id":' .. escStr(tostring(cKey))
+                                    .. ',"coalition":' .. escStr(side)
                                     .. ',"pilotName":' .. escStr(c.desc or c.player or c.name or tostring(cKey))
                                     .. ',"freq":' .. escStr(tostring(c.frequency or c.freq or "ADF"))
                                     .. ',"lat":' .. numVal(lat, 5)
@@ -1875,6 +1946,7 @@ local lastPausedFull = 0
 local frameCounter = 0
 local lastFpsTime  = 0
 local currentSimFps = 0
+local peakFrameMs = 0
 
 -- -----------------------------------------------------------------------------
 -- Bridge into the Simulator Scripting Engine (SSE)
@@ -2024,13 +2096,31 @@ local function collectHookFallbackMeta()
     }
 end
 
+-- A slot's unit name, group name and aircraft type. slotID is the unit id, with "_2" etc.
+-- for a multi-crew seat; Combined Arms and other non-aircraft slots have no unit and match nothing.
+local function slotDetails(slotID)
+    local unitId = tostring(slotID or ""):match("^(%d+)")
+    local function prop(key)
+        if not unitId or not key or not DCS.getUnitProperty then return "" end
+        local ok, v = pcall(DCS.getUnitProperty, unitId, key)
+        if ok and v ~= nil then return tostring(v) end
+        return ""
+    end
+    local slot = { unit = prop(DCS.UNIT_NAME):lower(), group = prop(DCS.UNIT_GROUPNAME):lower(), type = prop(DCS.UNIT_TYPE) }
+    if slot.type == "" and unitId and DCS.getUnitType then
+        local ok, t = pcall(DCS.getUnitType, unitId)
+        if ok and t ~= nil then slot.type = tostring(t) end
+    end
+    return slot
+end
+
 local function collectPlayers()
     local list = {}
     local ok, ids = pcall(net.get_player_list)
     if not ok or not ids then return list end
     for _, pid in ipairs(ids) do
         local okP, info = pcall(net.get_player_info, pid)
-        if okP and info then
+        if okP and info and tostring(pid) ~= "1" then
             local side = "neutral"
             if info.side == 1 then side = "red"
             elseif info.side == 2 then side = "blue" end
@@ -2040,6 +2130,7 @@ local function collectPlayers()
                 name = info.name or ("Player " .. tostring(pid)),
                 coalition = side,
                 slot = tostring(info.slot or ""),
+                aircraft = side ~= "neutral" and slotDetails(info.slot).type or nil,
                 ping = info.ping or 0,
             }
         end
@@ -2101,16 +2192,21 @@ local function pushMeta()
         serverName = cfg.serverName,
         missionName = missionName,
         missionFile = missionFile,
+        -- Fallback metadata has no collector classification. Preserve nil in that case.
+        coalitionSlots = true,
+        isFoothold = missionMeta.isFoothold,
         theatre = missionMeta.theatre or "Caucasus",
         missionTime = missionMeta.missionTime or 0,
         startTime = missionMeta.startTime or 0,
         simFps = currentSimFps,
+        hookMs = socket.gettime and peakFrameMs or nil,
         paused = (DCS.getPause() == true),
         blueBullseye = missionMeta.blueBullseye,
         redBullseye = missionMeta.redBullseye,
         weather = missionMeta.weather,
         players = collectPlayers(),
     })
+    peakFrameMs = 0
 end
 
 local function pushFoothold()
@@ -2161,6 +2257,13 @@ end
 local function pushCategory(msgType, fnCall, extraFields)
     local raw, ok = sseCall("return _G.__DCSMovingMap and " .. fnCall .. " or ''")
     if ok and raw and raw ~= "" then
+        if msgType == "events" then
+            local dropped = raw:match("^dropped=(%d+)\n")
+            if dropped then
+                logError("Event queue overflow: dropped " .. dropped .. " events")
+                raw = raw:gsub("^dropped=%d+\n", "")
+            end
+        end
         sendRawBatchLines(msgType, raw, extraFields)
     elseif not ok then
         if not diagnoseCollector(fnCall, raw, ok) then
@@ -2169,21 +2272,25 @@ local function pushCategory(msgType, fnCall, extraFields)
     end
 end
 
-local function findPlayerId(target)
+-- Check every supplied identifier on the same roster entry. A callsign is never a player number.
+local function findPlayerId(cmd)
     local ok, ids = pcall(net.get_player_list)
     if not ok or not ids then return nil end
-    local tStr = tostring(target or "")
-    local tLower = tStr:lower()
+    local uid = tostring(cmd.targetUcid or ""):lower()
+    local name = tostring(cmd.targetName or ""):lower()
+    if uid == "" and name == "" then return nil end
+    local found = nil
     for _, pid in ipairs(ids) do
         local okP, info = pcall(net.get_player_info, pid)
-        if okP and info then
-            -- UCIDs compare without case: the Command Center keeps them lower case
-            if tostring(pid) == tStr or tostring(info.ucid or ""):lower() == tLower or tostring(info.name or ""):lower() == tLower then
-                return pid
-            end
+        if pid ~= 1 and okP and info
+            and (not cmd.targetId or tostring(pid) == tostring(cmd.targetId))
+            and (uid == "" or tostring(info.ucid or ""):lower() == uid)
+            and (name == "" or tostring(info.name or ""):lower() == name) then
+            if found then return nil end
+            found = pid
         end
     end
-    return nil
+    return found
 end
 
 local function pollIncomingCommands()
@@ -2195,70 +2302,79 @@ local function pollIncomingCommands()
         if not data then break end
         local okDec, cmd = pcall(net.json2lua, data)
         if okDec and type(cmd) == "table" then
-            if cfg.token and cfg.token ~= "" and cmd.token ~= cfg.token then
+            if cmd.serverId ~= cfg.serverId then
+                logDebug("Dropped command for another server.")
+            elseif cfg.token and cfg.token ~= "" and cmd.token ~= cfg.token then
                 logDebug("Dropped unauthorized command packet.")
             else
-                local action = cmd.action
+                local action = cmd.command
                 -- Result reported back to the Command Center when the command carries a cmdId
                 local ackOk, ackDetail = true, nil
-                if action == "send_chat" and cmd.message then
-                    pcall(net.send_chat, tostring(cmd.message), true)
-                elseif action == "send_chat_to" and cmd.target and cmd.message then
-                    local pid = findPlayerId(cmd.target)
+                if cmd.missionSession and cmd.missionSession ~= missionSession then
+                    ackOk, ackDetail = false, "Mission changed. Command cancelled."
+                elseif action == "send_chat" and cmd.message then
+                    local okSend, sent = pcall(net.send_chat, tostring(cmd.message), true)
+                    if not okSend or sent == false then ackOk, ackDetail = false, "Chat failed" end
+                elseif action == "send_chat_to" and cmd.message then
+                    local pid = findPlayerId(cmd)
                     if pid then
-                        pcall(net.send_chat_to, tostring(cmd.message), pid)
+                        local okSend, sent = pcall(net.send_chat_to, tostring(cmd.message), pid)
+                        if not okSend or sent == false then ackOk, ackDetail = false, "Private chat failed" end
                     else
-                        ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
+                        ackOk, ackDetail = false, "Player not found or ambiguous"
                     end
                 elseif action == "broadcast" and cmd.message then
                     -- trigger.action lives in the scripting engine too, so this must go through the bridge
                     local dur = tonumber(cmd.duration) or 15
-                    pcall(sseCall, "trigger.action.outText(" .. string.format("%q", tostring(cmd.message)) .. ", " .. tostring(dur) .. ", false) return ''")
+                    local okHud, _, shown = pcall(sseCall, "trigger.action.outText(" .. string.format("%q", tostring(cmd.message)) .. ", " .. tostring(dur) .. ", false) return ''")
+                    if not okHud or not shown then ackOk, ackDetail = false, "Banner unconfirmed. Chat may have been delivered." end
                     -- Chat shows one line per message
                     for line in tostring(cmd.message):gmatch("[^\n]+") do
-                        pcall(net.send_chat, line, true)
+                        local okSend, sent = pcall(net.send_chat, line, true)
+                        if not okSend or sent == false then ackOk, ackDetail = false, "Chat failed. Banner may have been delivered." end
                     end
-                elseif action == "kick" and cmd.target then
-                    local pid = findPlayerId(cmd.target)
+                elseif action == "kick" then
+                    local pid = findPlayerId(cmd)
                     if pid then
                         local okK, errK = pcall(net.kick, pid, tostring(cmd.reason or "Kicked by server admin"))
-                        if okK then
-                            logInfo("Kicked player " .. tostring(cmd.target))
+                        if okK and errK ~= false then
+                            logInfo("Kicked player " .. tostring(pid))
                         else
                             ackOk, ackDetail = false, "Kick failed: " .. tostring(errK)
                         end
                     else
-                        ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
+                        ackOk, ackDetail = false, "Player not found or ambiguous"
                     end
-                elseif action == "spectate" and cmd.target then
-                    local pid = findPlayerId(cmd.target)
+                elseif action == "spectate" then
+                    local pid = findPlayerId(cmd)
                     if pid then
                         local okS, errS = pcall(net.force_player_slot, pid, 0, "")
-                        if okS then
-                            logInfo("Moved player to spectators: " .. tostring(cmd.target))
+                        if okS and errS ~= false then
+                            logInfo("Moved player to spectators: " .. tostring(pid))
                         else
                             ackOk, ackDetail = false, "Move to spectators failed: " .. tostring(errS)
                         end
                     else
-                        ackOk, ackDetail = false, "Player not found: " .. tostring(cmd.target)
+                        ackOk, ackDetail = false, "Player not found or ambiguous"
                     end
                 elseif action == "ban_ucid" and cmd.ucid then
-                    local ucid = tostring(cmd.ucid)
-                    bannedUcids[ucid] = tostring(cmd.reason or "Banned by server admin")
-                    local pid = findPlayerId(ucid)
-                    if pid then
-                        pcall(net.kick, pid, "Banned: " .. bannedUcids[ucid])
+                    local ucid = tostring(cmd.ucid):lower()
+                    local entry = banEntry(cmd.reason, cmd.expiresAt)
+                    if not expired(entry) then
+                        bannedUcids[ucid] = entry
+                        local pid = findPlayerId({ targetUcid = ucid })
+                        if pid then pcall(net.kick, pid, "Banned: " .. entry.reason) end
+                        logInfo("Added UCID ban: " .. ucid)
                     end
-                    logInfo("Added UCID ban: " .. ucid)
                 elseif action == "unban_ucid" and cmd.ucid then
-                    bannedUcids[tostring(cmd.ucid)] = nil
+                    bannedUcids[tostring(cmd.ucid):lower()] = nil
                     logInfo("Removed UCID ban: " .. tostring(cmd.ucid))
                 elseif action == "sync_bans" and type(cmd.bans) == "table" then
                     local parts = tonumber(cmd.parts) or 1
                     if parts <= 1 then
                         local fresh = {}
                         for ucid, reason in pairs(cmd.bans) do
-                            fresh[tostring(ucid)] = tostring(reason or "Banned")
+                            fresh[tostring(ucid):lower()] = banEntry(reason, cmd.expiries and cmd.expiries[ucid])
                         end
                         bannedUcids = fresh
                         pendingBanSync = nil
@@ -2275,7 +2391,7 @@ local function pollIncomingCommands()
                             pendingBanSync.got[part] = true
                             pendingBanSync.count = pendingBanSync.count + 1
                             for ucid, reason in pairs(cmd.bans) do
-                                pendingBanSync.bans[tostring(ucid)] = tostring(reason or "Banned")
+                                pendingBanSync.bans[tostring(ucid):lower()] = banEntry(reason, cmd.expiries and cmd.expiries[ucid])
                             end
                         end
                         if pendingBanSync.count >= pendingBanSync.parts then
@@ -2357,9 +2473,16 @@ local function pollIncomingCommands()
                     if not okL or resL == false then
                         ackOk, ackDetail = false, "DCS refused to load " .. tostring(cmd.missionPath) .. (okL and "" or (": " .. tostring(resL)))
                     end
+                elseif action == "check_mission" then
+                    local okF, fname = pcall(DCS.getMissionFilename)
+                    if not cmd.missionSession or not okF or not fname or fname == "" or fname ~= cmd.expectedFile then
+                        ackOk, ackDetail = false, "Cannot confirm the loaded mission."
+                    end
                 elseif action == "restart_mission" then
                     local okF, fname = pcall(DCS.getMissionFilename)
-                    if okF and fname and fname ~= "" then
+                    if cmd.expectedFile and (not okF or fname ~= cmd.expectedFile) then
+                        ackOk, ackDetail = false, "Mission file changed. Restart cancelled."
+                    elseif okF and fname and fname ~= "" then
                         logInfo("Restarting current mission: " .. tostring(fname))
                         local okL, resL = pcall(net.load_mission, fname)
                         if not okL or resL == false then
@@ -2405,28 +2528,16 @@ local callbacks = {}
 
 function callbacks.onPlayerTryConnect(addr, name, ucid, playerID)
     if not DCS.isServer() then return end
-    if ucid and bannedUcids[tostring(ucid)] then
+    local key = tostring(ucid or ""):lower()
+    local entry = bannedUcids[key]
+    if entry and expired(entry) then
+        bannedUcids[key] = nil
+        return
+    end
+    if entry then
         logInfo("Blocked banned player " .. tostring(name) .. " (" .. tostring(ucid) .. ")")
-        return false, "Banned: " .. tostring(bannedUcids[tostring(ucid)])
+        return false, "Banned: " .. entry.reason
     end
-end
-
--- A slot's unit name, group name and aircraft type, lower case. slotID is the unit id, with "_2" etc.
--- for a multi-crew seat; Combined Arms and other non-aircraft slots have no unit and match nothing.
-local function slotDetails(slotID)
-    local unitId = tostring(slotID or ""):match("^(%d+)")
-    local function prop(key)
-        if not unitId or not key or not DCS.getUnitProperty then return "" end
-        local ok, v = pcall(DCS.getUnitProperty, unitId, key)
-        if ok and v ~= nil then return tostring(v):lower() end
-        return ""
-    end
-    local slot = { unit = prop(DCS.UNIT_NAME), group = prop(DCS.UNIT_GROUPNAME), type = prop(DCS.UNIT_TYPE) }
-    if slot.type == "" and unitId and DCS.getUnitType then
-        local ok, t = pcall(DCS.getUnitType, unitId)
-        if ok and t ~= nil then slot.type = tostring(t):lower() end
-    end
-    return slot
 end
 
 -- Returns the rule that keeps this player out of this slot, or nil to let them in
@@ -2436,10 +2547,16 @@ local function reservedSlotRefusal(playerID, side, slotID)
     local okI, info = pcall(net.get_player_info, playerID)
     local ucid = (okI and info and tostring(info.ucid or "") or ""):lower()
     local mine = slotAllowed[ucid]
+    -- Coalition access and aircraft reservations must both pass.
+    for _, rule in ipairs(slotRules) do
+        if rule.field == "coalition" and tonumber(rule.pattern) == tonumber(side) then
+            if not (mine and mine[rule.id]) then return rule end
+        end
+    end
     local slot = slotDetails(slotID)
     local refusal = nil
     for _, rule in ipairs(slotRules) do
-        local value = slot[rule.field] or ""
+        local value = (slot[rule.field] or ""):lower()
         if value ~= "" and value:find(rule.pattern, 1, true) then
             if mine and mine[rule.id] then return nil end -- one matching rule that lets them in is enough
             refusal = refusal or rule
@@ -2502,14 +2619,13 @@ end
 
 function callbacks.onPlayerTrySendChat(playerID, msg, all)
     if not DCS.isServer() then return end
-    -- Ignore server host (playerID == 1) and bot-prefixed echoes to prevent chat loops
+    -- Trust the host identity only. Player-authored prefixes still go through moderation.
     if playerID == 1 then return end
     if not msg or msg == "" then return end
     local trimmed = tostring(msg):match("^%s*(.-)%s*$") or ""
     if trimmed == "" then return end
-    if trimmed:sub(1, 10) == "[Discord] " or trimmed:sub(1, 8) == "[Admin] " or trimmed:sub(1, 12) == "[Scheduler] " or trimmed:sub(1, 5) == "[TK] " then
-        return
-    end
+    local page = chatPrefix .. "911"
+    local isPage = trimmed == page or (trimmed:sub(1, #page) == page and trimmed:sub(#page + 1, #page + 1):match("%s"))
     local ok, info = pcall(net.get_player_info, playerID)
     if ok and info then
         local side = "neutral"
@@ -2523,7 +2639,7 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
         local isLink = trimmed:lower():sub(1, #linkCmd) == linkCmd
         -- The filter never decides on an error: the message then goes through as typed
         local starred = nil
-        if not isLink and chatFilter.enabled and #chatFilter.words > 0 then
+        if not isPage and not isLink and chatFilter.enabled and #chatFilter.words > 0 then
             local okF, res = pcall(filterChat, trimmed)
             if okF then starred = res end
         end
@@ -2532,7 +2648,7 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
             author = info.name or ("Player " .. tostring(playerID)),
             ucid = tostring(info.ucid or ""),
             coalition = side,
-            all = (all == true),
+            all = (all == true and not isPage),
             isCommand = isCmd,
             -- What was filtered out is never sent on, so it can't reach Discord or the chat log
             message = starred or trimmed,
@@ -2545,6 +2661,7 @@ function callbacks.onPlayerTrySendChat(playerID, msg, all)
         end
         if isLink then return "" end
     end
+    if isPage then return "" end
 end
 
 function callbacks.onPlayerConnect(id)
@@ -2559,7 +2676,7 @@ function callbacks.onPlayerConnect(id)
                     t = DCS.getModelTime() or 0,
                     kind = "player_join",
                     actor = info.name,
-                    actorType = tostring(info.ucid or ""),
+                    ucid = tostring(info.ucid or ""),
                     actorCoalition = "neutral",
                 },
             },
@@ -2584,6 +2701,9 @@ end
 function callbacks.onMissionLoadEnd()
     if not DCS.isServer() then return end
     logInfo("Mission loaded — resetting map state & injecting collector.")
+    -- Also stamp batches so a lost reset datagram cannot mix two loads of the same file.
+    local now = socket.gettime and socket.gettime() or os.time()
+    missionSession = math.max(missionSession + 1, math.floor(now * 1000))
     missionInjected = false
     lastInjectErr = nil
     lastAir, lastWeapon, lastGround, lastMeta, lastStatic, lastFoothold, lastEvent, lastPausedFull = 0, 0, 0, 0, 0, 0, 0, 0
@@ -2642,7 +2762,9 @@ local frameBody
 
 function callbacks.onSimulationFrame()
     -- Nothing in here may ever break the server's frame: log (at most every 30 s) and carry on
+    local before = socket.gettime and socket.gettime()
     local ok, err = pcall(frameBody)
+    if before then peakFrameMs = math.max(peakFrameMs, (socket.gettime() - before) * 1000) end
     if not ok then
         local t = DCS.getRealTime()
         if t - lastFrameErrorAt > 30 then
@@ -2671,6 +2793,7 @@ frameBody = function()
     -- and push a gentle full snapshot every 12s while paused so the F10 Map & Foothold
     -- dashboard remain populated even with 0 players online.
     if isPaused then
+        frameCounter, lastFpsTime, currentSimFps = 0, 0, 0
         if now - lastMeta >= math.max(cfg.metaInterval, 4.0) then
             lastMeta = now
             pushMeta()

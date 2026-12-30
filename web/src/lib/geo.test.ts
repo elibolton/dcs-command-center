@@ -52,3 +52,14 @@ describe('Tactical geo & aviation helpers', () => {
     expect(matchSamSpec('T-72B3')).toBeNull();
   });
 });
+
+it('limits threat ranges to appropriate platform categories', () => {
+  expect(matchSamSpec('Tornado')).toBeNull();
+  expect(matchSamSpec('Hawk', 'plane')).toBeNull();
+  expect(matchSamSpec('Hawk', 'ground')).not.toBeNull();
+  expect(matchSamSpec('Arleigh_Burke', 'ship')).not.toBeNull();
+});
+it('carries rounded minutes at latitude and longitude limits', () => {
+  expect(formatDdm(89.999999, true)).toBe("N90°00.000'");
+  expect(formatDdm(-179.999999, false)).toBe("W180°00.000'");
+});

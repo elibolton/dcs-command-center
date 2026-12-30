@@ -1,5 +1,5 @@
 /** What the Discord bot posts and where: message building and channel routing, with no Discord connection. */
-import { EmbedBuilder } from 'discord.js';
+import { EmbedBuilder, escapeMarkdown } from 'discord.js';
 import { FootholdZone, ServerSnapshot } from './types.js';
 
 // Discord hard limits: message content 2000, embed description 4096, field value 1024.
@@ -7,6 +7,10 @@ import { FootholdZone, ServerSnapshot } from './types.js';
 export function clip(text: string, max: number): string {
   if (text.length <= max) return text;
   return text.slice(0, Math.max(0, max - 2)) + ' …';
+}
+
+export function discordText(value: string): string {
+  return escapeMarkdown(value.replace(/[\r\n]+/g, ' ').replace(/@/g, '@\u200b').replace(/</g, '‹'));
 }
 
 export function formatProgressBar(blue: number, total: number, width = 12): string {
@@ -30,46 +34,59 @@ function formatMissionClock(startSec: number, elapsedSec: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')} L`;
 }
 
-export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: string): EmbedBuilder {
+export function flightCard(section:string, color = 0x89a4b1) {
+  return new EmbedBuilder().setAuthor({name:section}).setColor(color);
+}
+
+export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: string, minutes?: (slot?:string)=>number|undefined): EmbedBuilder {
   const s = snap.summary;
   const fh = snap.foothold;
-  const embed = new EmbedBuilder()
-    .setTitle(clip(`${s.online ? '🟢' : '🔴'} ${s.serverName}`, 256))
-    .setColor(s.online ? 0x38bdf8 : 0xef4444)
+  const version=/^Foothold_[a-z]+_(\d+(?:\.\d+)+)(?:_|$)/i.exec(s.missionName||'');
+  const operation=version?'Foothold '+version[1]:s.missionName||'Unknown mission';
+  const theatre=s.theatre==='PersianGulf'?'Persian Gulf':s.theatre||'Unknown';
+  const updated = s.lastSeen ? `Updated <t:${Math.floor(s.lastSeen / 1000)}:R>` : 'No telemetry yet';
+  if (!s.online) {
+    return new EmbedBuilder().setTitle(clip(`Offline · ${discordText(s.serverName)}`, 256))
+      .setColor(0xc87b72).setDescription(updated);
+  }
+  const embed = new EmbedBuilder().setColor(s.paused ? 0xc19e67 : 0x82af9c)
+    .setTitle(clip(discordText(s.serverName), 256))
     .setDescription(
       clip(
-        `**${s.missionName}** · Theater: \`${s.theatre}\` · Clock: \`${formatMissionClock(s.startTime, s.missionTime)}\``,
-        4096
+        `**${discordText(operation)}**\n${discordText(theatre)}   ·   \`${formatMissionClock(s.startTime, s.missionTime)}\`   ·   ${s.paused ? 'Paused' : 'Live'}   ·   ${updated}`,
+        1300
       )
     )
     .addFields(
       {
-        name: 'Online Pilots',
+        name: `Pilots (${snap.players.length})`,
         value: clip(
           snap.players.length > 0
             ? snap.players
                 .slice(0, 12)
-                .map((p) => `• **${p.name}** (${p.slot || p.coalition})`)
+                .map(p => {
+                  const air = minutes?.(p.slot);
+                  return `**${discordText(p.name)}**   ${discordText(p.seatLabel || p.aircraft || 'Unknown slot')}${air == null ? '' : ' · '+(air < 1 ? '<1' : air)+' min airborne'}`;
+                })
                 .join('\n') + (snap.players.length > 12 ? `\n…and ${snap.players.length - 12} more` : '')
-            : '*No pilots airborne*',
+            : '*No pilots connected*',
           1024
         ),
         inline: true,
       },
       {
-        name: 'Force Count',
-        value: `✈️ Air: **${s.airCount}**\n🛡️ Ground/Sea: **${s.groundCount}**\n🚀 Weapons: **${s.weaponCount}**`,
+        name: 'Visible forces',
+        value: `Air   **${s.airCount ?? 0}**\nSurface   **${s.groundCount ?? 0}**\nWeapons   **${s.weaponCount ?? 0}**`,
         inline: true,
       }
     )
-    .setFooter({ text: `Live F10 Map: ${publicMapUrl}` })
-    .setTimestamp(new Date());
+    .setURL(`${publicMapUrl}/?server=${encodeURIComponent(s.serverId)}`);
 
   if (snap.weather) {
     const w = snap.weather;
     embed.addFields({
-      name: 'Weather ATIS',
-      value: `Wind \`${String(Math.round(w.windDir)).padStart(3, '0')}°/${Math.round(w.windKts)}kt\` · Temp \`${w.tempC}°C\` · QNH \`${w.qnhInHg.toFixed(2)}\``,
+      name: 'Mission weather',
+      value: `Wind \`${String(Math.round(w.windDir)).padStart(3, '0')}°/${Math.round(w.windKts)}kt\` · Temp \`${w.tempC}°C\` · QNH \`${Math.round(w.qnhHpa)} hPa / ${Number(w.qnhInHg).toFixed(2)} inHg\``,
       inline: false,
     });
   }
@@ -79,18 +96,18 @@ export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: strin
     const bar = formatProgressBar(fh.blueZones, fh.totalZones);
     const lines = [
       `\`${bar}\` **${fh.blueZones}/${fh.totalZones} Blue (${pct}%)** · ${fh.neutralZones} Neutral · ${fh.redZones} Red`,
-      `💰 Blue Bank: **${fh.blueCredits.toLocaleString()} cr** · Red: ${fh.redCredits.toLocaleString()} cr`,
+      `Blue bank **${fh.blueCredits.toLocaleString()} cr** · Red: ${fh.redCredits.toLocaleString()} cr`,
     ];
     if (fh.jtacs.length > 0) {
       lines.push(
-        `🎯 JTAC: ${fh.jtacs.map((j) => `**${j.laserCode}** (${j.targetName})`).join(', ')}`
+        `JTAC ${fh.jtacs.map((j) => `**${j.laserCode}** (${discordText(j.targetName)})`).join(', ')}`
       );
     }
     if (fh.csars.length > 0) {
-      lines.push(`🚑 CSAR: ${fh.csars.map((c) => `${c.pilotName} (${c.freq})`).join(', ')}`);
+      lines.push(`CSAR ${fh.csars.map((c) => `${discordText(c.pilotName)} (${discordText(c.freq)})`).join(', ')}`);
     }
     if (fh.sideMissions.length > 0) {
-      lines.push(`📌 Missions: ${fh.sideMissions.map((m) => m.title).join(' · ')}`);
+      lines.push(`Missions ${fh.sideMissions.map((m) => discordText(m.title)).join(' · ')}`);
     }
     embed.addFields({ name: "Leka's Foothold Campaign", value: clip(lines.join('\n'), 1024), inline: false });
   }
@@ -100,12 +117,13 @@ export function buildServerStatusEmbed(snap: ServerSnapshot, publicMapUrl: strin
 
 /** `defendersHidden`: fog of war hides this zone's side, so say so instead of showing zero defenders */
 export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string, defendersHidden = false): EmbedBuilder {
+  defendersHidden ||= zone.defenderVisibility === 'hidden';
+  const heading = zone.defenderVisibility === 'detected' ? 'Detected Defenders' : 'Garrison Defenders';
   const elevFt = Math.round(zone.altM * 3.28084);
-  const color = zone.side === 'blue' ? 0x38bdf8 : zone.side === 'red' ? 0xf87171 : 0xfbbf24;
-  return new EmbedBuilder()
-    .setTitle(clip(`🎯 Strike Brief: ${zone.name} (${zone.side.toUpperCase()})`, 256))
-    .setColor(color)
-    .setDescription(clip(zone.flavorText || `${serverName} Foothold Zone`, 4096))
+  const color = zone.side === 'blue' ? 0x82a9c2 : zone.side === 'red' ? 0xc87b72 : 0xc19e67;
+  return flightCard('Strike brief · '+zone.side,color)
+    .setTitle(clip(discordText(zone.name), 256))
+    .setDescription(clip(discordText(zone.flavorText || `${serverName} Foothold Zone`), 2900))
     .addFields(
       { name: 'Upgrade Level', value: `L${zone.level}/${zone.maxLevel}`, inline: true },
       { name: 'Elevation', value: `${elevFt.toLocaleString()} ft MSL`, inline: true },
@@ -120,7 +138,7 @@ export function buildZoneBriefEmbed(zone: FootholdZone, serverName: string, defe
         inline: false,
       },
       {
-        name: defendersHidden ? 'Garrison Defenders' : `Garrison Defenders (${zone.defenders.total})`,
+        name: defendersHidden ? 'Garrison Defenders' : `${heading} (${zone.defenders.total})`,
         value: defendersHidden
           ? 'Hidden by fog of war'
           : `SAM: **${zone.defenders.sam}** · Armor: **${zone.defenders.armor}** · Inf: **${zone.defenders.infantry}** · Heli: **${zone.defenders.air}**`,

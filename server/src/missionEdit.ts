@@ -108,7 +108,7 @@ function parseStatuteMiles(v: string): number {
 export function metarToWeather(m: MetarReport): WeatherSettings {
   const wx = (m.wxString ?? '').toUpperCase();
   const visSm = typeof m.visib === 'number' ? m.visib : m.visib == null ? 10 : parseStatuteMiles(String(m.visib));
-  const visM = Number.isFinite(visSm) ? (visSm >= 10 ? 80_000 : clamp(Math.round(visSm * 1609), 200, 80_000)) : 80_000;
+  const visM = Number.isFinite(visSm) ? (visSm >= 10 || /\bCAVOK\b/.test(m.rawOb ?? '') && String(m.visib) === '6+' ? 80_000 : clamp(Math.round(visSm * 1609), 200, 80_000)) : 80_000;
 
   // The worst layer decides the preset; its base is the cloud base
   let rank = 0;
@@ -137,7 +137,8 @@ export function metarToWeather(m: MetarReport): WeatherSettings {
   if (fog) words += ', fog';
 
   const kt = typeof m.wspd === 'number' ? m.wspd : 0;
-  const from = typeof m.wdir === 'number' ? ((m.wdir % 360) + 360) % 360 : 0;
+  const variable = !/^\d{1,3}$/.test(String(m.wdir));
+  const from = variable ? 0 : Number(m.wdir) % 360;
   const ms = kt * 0.514444;
   const wind = {
     ground: { speed: Math.round(ms * 10) / 10, dir: from },
@@ -147,7 +148,6 @@ export function metarToWeather(m: MetarReport): WeatherSettings {
 
   const parts = [words];
   if (typeof m.temp === 'number') parts.push(`${Math.round(m.temp)}°C`);
-  const variable = typeof m.wdir !== 'number';
   parts.push(kt > 0 ? `wind ${variable ? 'variable' : `${String(Math.round(from)).padStart(3, '0')}°`} ${Math.round(kt)} kt` : 'calm');
   return {
     clouds,
@@ -384,6 +384,7 @@ export interface MissionInfo {
   startTime: number;
   date?: { year: number; month: number; day: number };
   clouds?: string | null;
+  weather?: WeatherSettings;
 }
 
 /** Edits the text of a mission's `mission` table. Returns the new text and what changed. */
@@ -446,6 +447,21 @@ export function readMissionInfo(text: string): MissionInfo {
     const parsed = parseLuaData(`w = ${text.slice(w.start, w.end)}`).w;
     if (isTable(parsed) && isTable(parsed.clouds)) {
       info.clouds = typeof parsed.clouds.preset === 'string' ? parsed.clouds.preset : null;
+      const layer = (key: string) => {
+        const wind = isTable(parsed.wind) ? parsed.wind[key] : undefined;
+        return isTable(wind) ? { speed: Number(wind.speed) || 0, dir: ((Number(wind.dir) || 0) + 180) % 360 } : undefined;
+      };
+      const ground = layer('atGround');
+      info.weather = {
+        clouds: info.clouds, base: Number(parsed.clouds.base) || 0,
+        visibility: isTable(parsed.visibility) ? Number(parsed.visibility.distance) : 80000,
+        summary: String(parsed.name ?? ''),
+        temperatureC: isTable(parsed.season) ? Number(parsed.season.temperature) : undefined,
+        qnhHpa: typeof parsed.qnh === 'number' ? Math.round(parsed.qnh / 0.750062) : undefined,
+        fog: parsed.enable_fog && isTable(parsed.fog) ?
+          { visibility: Number(parsed.fog.visibility), thickness: Number(parsed.fog.thickness) } : undefined,
+        wind: ground ? { ground, at2000: layer('at2000') ?? ground, at8000: layer('at8000') ?? ground } : undefined,
+      };
     }
   }
   return info;

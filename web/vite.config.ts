@@ -4,6 +4,10 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Cache the map engine separately from frequently edited tactical layers.
+  build: { rollupOptions: { output: {
+    manualChunks(id) { if (id.includes('/node_modules/maplibre-gl/')) return 'maplibre'; },
+  } } },
   server: {
     port: 5173,
     proxy: {

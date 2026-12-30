@@ -1,3 +1,4 @@
+import { adminMutation } from '../adminMutation';
 import { useCallback, useEffect, useState } from 'react';
 import { Lock, Pencil, Trash2 } from 'lucide-react';
 import type { PlayerInfo } from '../types';
@@ -9,6 +10,7 @@ export interface SlotRule {
   pattern: string;
   serverIds: string[];
   roleIds: string[];
+  credits?: number;
   ucids: string[];
   message: string;
   enabled: boolean;
@@ -22,12 +24,14 @@ interface DiscordRole {
 }
 
 interface SlotRulesResponse {
+  sides?:{id:string;policy?:{red:string;blue:string;hours:number};supported:boolean}[];
   rules: SlotRule[];
   allowedCounts: Record<string, number>;
   roles: DiscordRole[] | null;
   discord: { configured: boolean; ready: boolean } | null;
   maxRules: number;
   linkedPilots: number;
+  staleRoles?: number;
 }
 
 interface AdminSlotsTabProps {
@@ -50,6 +54,7 @@ interface Draft {
   pattern: string;
   serverIds: string[];
   roleIds: string[];
+  credits?: number;
   ucidText: string;
   message: string;
   enabled: boolean;
@@ -103,6 +108,7 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
       pattern: draft.pattern,
       serverIds: draft.serverIds,
       roleIds,
+      credits:draft.credits??0,
       ucids: draft.ucidText.split(/[\s,]+/).filter(Boolean),
       message: draft.message,
       enabled: draft.enabled,
@@ -125,6 +131,7 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
   };
 
   const edit = (r: SlotRule) => {
+    if ((draft !== EMPTY_DRAFT || roleIdText) && !window.confirm('Discard edits to the current rule?')) return;
     setError('');
     setDraft({
       id: r.id,
@@ -133,6 +140,7 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
       pattern: r.pattern,
       serverIds: r.serverIds,
       roleIds: r.roleIds,
+      credits:r.credits,
       ucidText: r.ucids.join('\n'),
       message: r.message,
       enabled: r.enabled,
@@ -141,18 +149,18 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
   };
 
   const setEnabled = async (r: SlotRule, enabled: boolean) => {
-    await fetch(`/api/admin/slot-rules/${r.id}`, {
+    if (!await adminMutation(`/api/admin/slot-rules/${r.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ ...r, enabled }),
-    }).catch(() => null);
+    }, onFlash)) return;
     onFlash(`Reserved slots: "${r.name}" ${enabled ? 'on' : 'off'}`);
     void load();
   };
 
   const remove = async (r: SlotRule) => {
     if (!window.confirm(`Delete the reserved-slot rule "${r.name}"? Its slots open to everyone.`)) return;
-    await fetch(`/api/admin/slot-rules/${r.id}`, { method: 'DELETE', headers: authHeaders() }).catch(() => null);
+    if (!await adminMutation(`/api/admin/slot-rules/${r.id}`, { method: 'DELETE', headers: authHeaders() }, onFlash)) return;
     if (draft.id === r.id) setDraft(EMPTY_DRAFT);
     onFlash(`Reserved slots: deleted "${r.name}"`);
     void load();
@@ -166,11 +174,37 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
   const rules = data?.rules ?? [];
   const discordReady = Boolean(data?.discord?.ready);
   const usesRoles = (roles ? draft.roleIds.length : roleIdText.trim().length) > 0;
-  const listsNobody = !usesRoles && draft.ucidText.trim() === '';
+  const listsNobody = !draft.credits && !usesRoles && draft.ucidText.trim() === '';
   const input = 'rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100';
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+    <div data-draft={draft !== EMPTY_DRAFT || Boolean(roleIdText)} inert={saving} aria-busy={saving} className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <details className="rounded-lg border border-slate-700 p-3 text-xs lg:col-span-2">
+        <summary>Coalition membership</summary>
+        <p className="my-3">Assign exactly one side role in Discord and link the pilot with /linkme. After sync, unlinked or conflicting accounts cannot take a side. The cooldown starts when a side is first granted. Role changes affect future slot requests. Require an empty server to enable. Map and replay visibility stays unchanged.</p>
+        {data?.sides?.map(({id,policy,supported})=><form key={JSON.stringify([id,policy])}
+          className="my-2 flex flex-wrap items-end gap-2" onSubmit={async e=>{
+            e.preventDefault();
+            const values=Object.fromEntries(new FormData(e.currentTarget));
+            const disable=((e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement)?.value==='disable';
+            if(prompt('Type '+id+' to '+(disable?'remove':'apply')+' coalition restrictions')!==id)return;
+            setSaving(true);
+            try{
+              if(await adminMutation('/api/admin/coalitions',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},
+                body:JSON.stringify({...values,serverId:id,confirm:id,hours:Number(values.hours),disable})},onFlash))await load();
+            }finally{setSaving(false)}
+          }}>
+          <span>{serverName(id)} · {policy?'Configured':'Off'}{!supported?' · Hook support unconfirmed':''}</span>
+          {(['red','blue'] as const).map(side=><label key={side} className="grid capitalize">{side}
+            <select required className="ui-control" name={side} defaultValue={policy?.[side]??''}>
+              <option value="">Select role</option>
+              {roles?.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}
+            </select></label>)}
+          <label className="grid">Cooldown (hours)<input className="ui-control w-24" name="hours" min={0} max={720} required type="number" defaultValue={policy?.hours??24}/></label>
+          <button className="ui-control" disabled={!supported||!roles}>Apply</button>
+          {policy&&<button className="ui-control" formNoValidate value="disable">Disable</button>}
+        </form>)}
+      </details>
       {/* Rules */}
       <div className="space-y-3">
         <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs leading-relaxed text-slate-300">
@@ -183,7 +217,8 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
           the mission: the check happens when a player picks a slot.
           <div className="mt-1.5 text-[11px] text-slate-400">
             {data ? `${data.linkedPilots} pilot${data.linkedPilots === 1 ? '' : 's'} linked to Discord. ` : ''}
-            {data && !discordReady && 'The Discord bot is not connected, so role rules only let in the UCIDs they list.'}
+            {!!data?.staleRoles && discordReady && `Role checks pending for ${data.staleRoles} pilots. Cached access lasts up to 30 minutes. `}
+            {data && !discordReady && 'Discord is disconnected. Verified roles expire 30 minutes after the last successful lookup. Listed UCIDs still work.'}
           </div>
         </div>
 
@@ -210,7 +245,8 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
                     {r.roleIds.length > 0 && <>Roles: {r.roleIds.map(roleName).join(', ')} · </>}
                     {r.ucids.length > 0 && <>{r.ucids.length} pilot{r.ucids.length === 1 ? '' : 's'} by UCID · </>}
                     <span className="text-violet-200">{data?.allowedCounts[r.id] ?? 0} allowed</span>
-                    {r.roleIds.length === 0 && r.ucids.length === 0 && (
+                    {!!r.credits && <span> · Also open at {r.credits} personal credits</span>}
+                    {!r.credits && r.roleIds.length === 0 && r.ucids.length === 0 && (
                       <span className="text-amber-300"> · closed to everyone</span>
                     )}
                   </div>
@@ -392,6 +428,10 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
             Rule is on
           </label>
 
+          <label className="block text-xs">Also allow pilots with this many personal credits (0 disables)
+            <input className={input} type="number" min="0" max="1000000000" value={draft.credits??0}
+              onChange={e=>setDraft({...draft,credits:Number(e.target.value)})}/>
+          </label>
           {listsNobody && draft.pattern.trim() !== '' && (
             <div className="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1.5 text-[11px] text-amber-200">
               No roles or pilots chosen: these slots will be closed to everyone.
@@ -407,7 +447,7 @@ export function AdminSlotsTab({ servers, onlinePlayers, authHeaders, onFlash }: 
               disabled={saving || (draft.id === null && rules.length >= (data?.maxRules ?? 25))}
               className="rounded bg-violet-500/80 px-3 py-1.5 font-bold text-white hover:bg-violet-500 disabled:opacity-40"
             >
-              {draft.id === null ? 'Add rule' : 'Save rule'}
+              {saving ? 'Saving…' : draft.id === null ? 'Add rule' : 'Save rule'}
             </button>
             {draft.id !== null && (
               <button

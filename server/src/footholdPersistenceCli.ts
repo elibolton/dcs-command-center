@@ -4,6 +4,7 @@
  *   node server/dist/footholdPersistenceCli.js [--status | --revert] [--servers <servers.json>] [--install <DCS root>]...
  * With no --install, every DCS install referenced by servers.json (dcsExePath) is used.
  */
+import { readFleet } from './fleetConfig.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +23,7 @@ for (let i = 0; i < args.length; i++) {
 let configs: ManagedServerConfig[] = [];
 if (fs.existsSync(serversPath)) {
   try {
-    configs = JSON.parse(fs.readFileSync(serversPath, 'utf8')) as ManagedServerConfig[];
+    configs = readFleet(serversPath);
   } catch (err) {
     console.error(`Could not read ${serversPath}: ${err instanceof Error ? err.message : err}`);
     process.exit(2);

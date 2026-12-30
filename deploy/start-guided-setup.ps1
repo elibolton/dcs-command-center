@@ -31,7 +31,9 @@ $setupUrl = "http://127.0.0.1:$Port/?view=setup"
 # Already running as the DCSCommandCenter service? Then Setup is just a page in it.
 $task = Get-ScheduledTask -TaskName "DCSCommandCenter" -ErrorAction SilentlyContinue
 if ($task -and $task.State -eq "Running") {
-    Write-Host "The Command Center is already running, so Setup opens in it." -ForegroundColor Green
+    # Task Scheduler can still see DCS children after the relay has stopped.
+    & (Join-Path $PSScriptRoot 'restart-command-center.ps1') -Start
+    Write-Host "Opening Setup in the installed Command Center." -ForegroundColor Green
     Write-Host "Sign in with your admin password when asked." -ForegroundColor DarkGray
     Start-Process $setupUrl
     exit 0

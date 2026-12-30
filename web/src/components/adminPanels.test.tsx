@@ -11,8 +11,8 @@ const player = (id: string, name: string) => ({ id, name, coalition: 'blue', slo
 const server = (over: Partial<ManagedServerStatus> = {}) =>
   ({ serverId: 's1', serverName: 'Foothold Syria', state: 'running', pid: 42, startedAt: Date.now(), restarts: 0, autoStart: false, autoRestart: true, commandPort: 41235, ...over }) as ManagedServerStatus;
 const details = (over: Partial<ServerLiveDetails> = {}): ServerLiveDetails => ({
-  serverId: 's1', online: true, theatre: 'Syria', missionName: 'Foothold', missionTime: 60, startTime: 28800, paused: false,
-  playerCount: 1, unitCount: 3, airCount: 1, groundCount: 2, weaponCount: 0, lastSeen: 0, players: [], settings: null, ...over,
+  serverId: 's1', online: true, hookProtocol: 4, theatre: 'Syria', missionName: 'Foothold', missionTime: 60, startTime: 28800, paused: false,
+  playerCount: 0, unitCount: 3, airCount: 1, groundCount: 2, weaponCount: 0, lastSeen: 0, players: [], settings: null, ...over,
 });
 const card = (over: Partial<ServerCardProps> = {}) =>
   renderToStaticMarkup(
@@ -53,11 +53,15 @@ describe('ServerCard', () => {
 
   it('calls a server DCS paused because nobody is on idle, not paused', () => {
     expect(card({ details: details({ paused: true }) })).toContain('Idle');
-    expect(card({ details: details({ paused: true, playerCount: 3 }) })).toContain('Paused');
+    expect(card({ details: details({ paused: true, playerCount: 1 }) })).toContain('Paused');
   });
 
   it('says when a restart is needed to load a newer hook', () => {
     expect(card()).not.toContain('new map hook');
+    expect(card({ details: details({ hookProtocol: 3 }) })).toContain('Protocol 4 adds');
+    expect(card({ details: details({ hookProtocol: 4 }) })).not.toContain('older map hook');
+    expect(card({ details: details({ hookProtocol: 2 }) })).toContain('Commands require protocol 3');
+    expect(card({ details: details({ hookProtocol: undefined }) })).toContain('Commands require protocol 3');
     expect(card({ server: server({ hookRestartNeeded: true, hookFile: { state: 'current' } }) })).toContain('Restart this server to load it');
   });
 
@@ -98,4 +102,17 @@ describe('ChatBridgePanel and DiscordChannelPicker', () => {
     expect(html).toContain('Channel 123');
     expect(html).toContain('bot not connected');
   });
+});
+
+it('distinguishes a hidden garrison from a known empty one', async () => {
+  const { ZoneStrikeBrief } = await import('./ZoneStrikeBrief');
+  const render = (defenderVisibility?: 'hidden' | 'detected') => renderToStaticMarkup(
+    <ZoneStrikeBrief zone={{ name: 'Test', lat: 42, lon: 42, side: 'red', altM: 10, defenderVisibility,
+      defenders: { total: 0, sam: 0, infantry: 0, armor: 0, air: 0, unitIds: [] } } as never}
+      units={new Map()} onSelectUnit={() => {}} onClose={() => {}} />
+  );
+  expect(render('hidden')).toContain('Hidden by fog of war');
+  expect(render('hidden')).not.toContain('SAM');
+  expect(render('detected')).toContain('Detected defenders (0)');
+  expect(render()).toContain('Garrison defenders (0)');
 });

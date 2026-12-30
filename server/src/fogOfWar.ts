@@ -1,5 +1,5 @@
 import { Coalition, Detection, FootholdState, MapDrawing, MapMark, MissionEvent, ServerDelta, ServerSnapshot, ServerSummary, TrailPoint, UnitState, WeaponState } from './types.js';
-import { AWACS_PATTERN } from './unitClasses.js';
+import { addDefender, AWACS_PATTERN } from './unitClasses.js';
 
 /**
  * Fog of war for the public map feed.
@@ -21,11 +21,17 @@ export type FogSetting = FogMode | 'auto';
 
 export function resolveFogMode(setting: FogSetting | undefined, isFoothold: boolean | undefined): FogMode {
   if (setting === 'off' || setting === 'hide_red' || setting === 'hide_blue') return setting;
-  return isFoothold ? 'hide_red' : 'off';
+  return isFoothold === false ? 'off' : 'hide_red';
 }
 
 export function isFogSetting(v: unknown): v is FogSetting {
   return v === 'auto' || v === 'off' || v === 'hide_red' || v === 'hide_blue';
+}
+
+function publicSeat(p: ServerSnapshot['players'][number], hidden: Coalition) {
+  if (p.coalition !== hidden || p.seatLabel === 'Spectator') return p;
+  const { aircraft: _type, slot: _slot, ...rest } = p;
+  return { ...rest, seatLabel: 'In slot' };
 }
 
 const NM = 1852;
@@ -323,13 +329,15 @@ export class FogOfWar {
     return {
       ...snap,
       summary: this.publicSummary(snap.summary, mode),
+      players: snap.players.map(p => publicSeat(p, hidden)),
       units: this.shownUnits(serverId),
-      weapons: filterWeapons(snap.weapons, inputs.units, hidden),
+      weapons: filterWeapons(snap.weapons, inputs.units, hidden, id => this.isLive(serverId, id)),
       lasers: snap.lasers?.filter((l) => l.coalition !== hidden),
       drawings: snap.drawings && filterDrawings(snap.drawings, hidden),
       detections: snap.detections?.filter((d) => d.side !== hidden && this.isLive(serverId, d.tgt)),
+      airbases: snap.airbases.filter((b) => b.cat === 'airdrome' || b.coalition !== hidden),
       marks: filterMarks(snap.marks, hidden),
-      foothold: snap.foothold && filterFoothold(snap.foothold, hidden, (id) => this.isLive(serverId, id)),
+      foothold: snap.foothold && filterFoothold(snap.foothold, hidden, (id) => this.isLive(serverId, id), inputs.units),
       events: snap.events.map((e) => stripEventPosition(e, hidden)),
       trails,
     };
@@ -347,15 +355,17 @@ export class FogOfWar {
     return {
       ...delta,
       summary: this.publicSummary(delta.summary, mode),
+      players: delta.players?.map(p => publicSeat(p, hidden)),
       unitsUpserted: fog.upserts,
       // Only ids the public was shown: never name hidden units destroyed out of sight
       unitsRemoved: fog.removed,
-      weapons: filterWeapons(delta.weapons, inputs.units, hidden),
+      weapons: filterWeapons(delta.weapons, inputs.units, hidden, id => this.isLive(serverId, id)),
       lasers: delta.lasers?.filter((l) => l.coalition !== hidden),
       drawings: delta.drawings && filterDrawings(delta.drawings, hidden),
       detections: delta.detections?.filter((d) => d.side !== hidden && this.isLive(serverId, d.tgt)),
+      airbases: delta.airbases?.filter((b) => b.cat === 'airdrome' || b.coalition !== hidden),
       marks: delta.marks ? filterMarks(delta.marks, hidden) : undefined,
-      foothold: delta.foothold && filterFoothold(delta.foothold, hidden, (id) => this.isLive(serverId, id)),
+      foothold: delta.foothold && filterFoothold(delta.foothold, hidden, (id) => this.isLive(serverId, id), inputs.units),
       newEvents: delta.newEvents.map((e) => stripEventPosition(e, hidden)),
       trailAppends,
     };
@@ -363,13 +373,13 @@ export class FogOfWar {
 }
 
 /** Hidden-side weapons are only shown near the viewing side's units (i.e. when they're being shot at). */
-export function filterWeapons(weapons: WeaponState[], units: UnitState[], hidden: Coalition): WeaponState[] {
+export function filterWeapons(weapons: WeaponState[], units: UnitState[], hidden: Coalition, visible?: (id: string) => boolean): WeaponState[] {
   const friendly = units.filter((u) => u.coalition !== hidden && u.coalition !== 'neutral');
   return weapons.filter(
     (w) =>
       w.coalition !== hidden ||
       friendly.some((u) => distM(u.lat, u.lon, w.lat, w.lon) <= FOG_RANGES.weaponNearFriendly)
-  );
+  ).map(w => w.tgt && visible && !visible(w.tgt) ? { ...w, tgt: undefined, tgtName: undefined } : w);
 }
 
 /**
@@ -388,19 +398,32 @@ const NO_DEFENDERS = { total: 0, sam: 0, armor: 0, infantry: 0, air: 0, unitIds:
  * AWACS and carriers are, its crates, and alerts that would place its units. Zone ownership and level stay:
  * Foothold shows those to both sides on the F10 map.
  */
-export function filterFoothold(f: FootholdState, hidden: Coalition, isLive: (unitId: string) => boolean): FootholdState {
+export function filterFoothold(
+  f: FootholdState, hidden: Coalition, isLive: (unitId: string) => boolean, units: UnitState[] = []
+): FootholdState {
+  const byId = new Map(units.map((u) => [u.id, u]));
+  const csars = f.csars.filter(c => c.coalition === (hidden === 'red' ? 'blue' : 'red'));
+  const visibleAlerts = new Set(csars.map(c => `csar-${c.id}`));
   const hiddenZones = new Set(f.zones.filter((z) => z.side === hidden).map((z) => z.name));
   return {
     ...f,
-    zones: f.zones.map((z) =>
-      z.side === hidden
-        ? { ...z, defenders: { ...NO_DEFENDERS, unitIds: [] } }
-        : { ...z, defenders: { ...z.defenders, unitIds: z.defenders.unitIds.filter(isLive) } }
-    ),
+    csars,
+    zones: f.zones.map((z) => {
+      const defenders = { ...NO_DEFENDERS, unitIds: [] as string[] };
+      if (z.side === hidden) return { ...z, defenderVisibility: 'hidden', defenders };
+      if (z.side === 'neutral') {
+        for (const id of z.defenders.unitIds) {
+          const unit = byId.get(id);
+          if (unit && isLive(id)) addDefender(defenders, unit);
+        }
+        return { ...z, defenderVisibility: 'detected', defenders };
+      }
+      return { ...z, defenders: { ...z.defenders, unitIds: z.defenders.unitIds.filter(isLive) } };
+    }),
     supportAssets: f.supportAssets.filter((a) => a.coalition !== hidden),
     ctldCrates: f.ctldCrates.filter((c) => c.coalition !== hidden),
     alerts: f.alerts.filter(
-      (a) => !(a.zoneName && hiddenZones.has(a.zoneName)) && !(a.unitId && !isLive(a.unitId))
+      (a) => (a.kind !== 'csar_active' || visibleAlerts.has(a.id)) && !(a.zoneName && hiddenZones.has(a.zoneName)) && !(a.unitId && !isLive(a.unitId))
     ),
   };
 }

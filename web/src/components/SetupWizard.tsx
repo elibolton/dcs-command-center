@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -23,6 +23,7 @@ interface ExistingServerFields {
   serverId: string;
   serverName: string;
   commandPort: number;
+  dailyRestart?: {time:string;timeZone:string};
   autoRestart?: boolean;
   restartIntervalHours?: number;
   waitUntilEmpty?: boolean;
@@ -59,6 +60,8 @@ interface CurrentSetup {
     adminRoleId: string;
     statusChannelId: string;
     alertsChannelId: string;
+    flightChannelId: string;
+    campaignChannelId: string;
     chatChannelId: string;
   };
 }
@@ -73,6 +76,7 @@ interface EditableServer {
   dcsExePath: string;
   updaterExePath: string;
   autoRestart: boolean;
+  dailyRestart?: {time:string;timeZone:string};
   restartIntervalHours: number;
   waitUntilEmpty: boolean;
   footholdSaves: string[];
@@ -151,6 +155,8 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
     adminRoleId: '',
     statusChannelId: '',
     alertsChannelId: '',
+    flightChannelId: '',
+    campaignChannelId: '',
     chatChannelId: '',
   });
   const [showDiscordGuide, setShowDiscordGuide] = useState(false);
@@ -164,17 +170,25 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
     return t ? { Authorization: `Bearer ${t}` } : {};
   };
 
+  const initialized = useRef(false);
+  const discoveryId = useRef(0);
+  const [changed, setChanged] = useState(false);
+  const markEdited = () => { setChanged(true); setApplyResult(null); };
   const runDiscovery = useCallback(async () => {
+    const request = ++discoveryId.current;
     setLoading(true);
     setError(null);
     try {
       const res = await fetch('/api/setup/discover', { headers: authHeaders() });
+      if (request !== discoveryId.current) return;
       if (res.status === 401) {
         setLocked(true);
         return;
       }
       setLocked(false);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not read the current configuration.');
+      if (request !== discoveryId.current) return;
       const cur: CurrentSetup | null = data.current ?? null;
       setSavedGamesRoot(data.savedGamesRoot || '');
       setIsSimulatedDiscovery(Boolean(data.isSimulatedDiscovery));
@@ -187,7 +201,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
       const list: DiscoveredServer[] = data.discoveredServers ?? [];
       const dcssbFound = list.some((d) => d.hasDcsServerBot);
       // Start from what is configured now; on a first run, from what was found on disk
-      if (cur) {
+      if (cur && !initialized.current) {
         setPort(cur.port);
         setUdpPort(cur.udpPort);
         setPublicMapUrl(cur.publicMapUrl || data.lanMapUrl || `http://localhost:${cur.port}`);
@@ -195,9 +209,8 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
         const { hasToken: _hasToken, ...ids } = cur.discord;
         setDiscord({ token: '', ...ids });
       }
-      setAlongsideDcsServerBot(data.setupCompleted ? Boolean(cur?.alongsideDcsServerBot) : dcssbFound);
-      setServers(
-        list.map((d) => ({
+      if (!initialized.current) setAlongsideDcsServerBot(data.setupCompleted ? Boolean(cur?.alongsideDcsServerBot) : dcssbFound);
+      const found = list.map((d) => ({
           enabled: true,
           serverId: d.suggestedServerId,
           serverName: d.suggestedServerName,
@@ -208,6 +221,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
           updaterExePath: d.existing?.updaterExePath || data.detectedUpdaterExe || '',
           // A new server starts with nothing that restarts it on its own
           autoRestart: d.existing?.autoRestart ?? false,
+          dailyRestart:d.existing?.dailyRestart ?? undefined,
           restartIntervalHours: d.existing?.restartIntervalHours ?? 0,
           waitUntilEmpty: d.existing?.waitUntilEmpty ?? true,
           footholdSaves: d.footholdSaves,
@@ -215,12 +229,25 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
           hasMovingMapHook: d.hasMovingMapHook,
           existingId: d.existing?.serverId,
           missingOnDisk: d.missingOnDisk,
-        }))
-      );
+        }));
+      const merge = initialized.current;
+      initialized.current = true;
+      if (merge) markEdited();
+      setServers(prev => {
+        if (!merge) return found;
+        const key = (s: EditableServer) => s.savedGamesPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const same = (a: EditableServer, b: EditableServer) => key(a) === key(b) || Boolean(a.existingId && a.existingId === b.existingId);
+        const refreshed = prev.map(s => {
+          const d = found.find(candidate => same(s, candidate));
+          return d ? { ...s, footholdSaves: d.footholdSaves, hasMovingMapHook: d.hasMovingMapHook,
+            hasDcsServerBot: d.hasDcsServerBot, missingOnDisk: d.missingOnDisk } : s;
+        });
+        return refreshed.concat(found.filter(d => !prev.some(s => same(s, d))).map(d => ({ ...d, enabled: false })));
+      });
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not look for DCS servers');
+      if (request === discoveryId.current) setError(e instanceof Error ? e.message : 'Could not look for DCS servers');
     } finally {
-      setLoading(false);
+      if (request === discoveryId.current) setLoading(false);
     }
   }, []);
 
@@ -253,7 +280,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
       const data = await res.json();
       setBackupResult(
         data.ok
-          ? `Saved ${data.backup.filename} (${(data.backup.sizeBytes / 1024).toFixed(1)} KB) in data\\backups`
+          ? `Backup ${data.backup.status} (${data.backup.skipped.length} omissions) · ${data.backup.filename} (${(data.backup.sizeBytes / 1024).toFixed(1)} KB) in data\\backups`
           : `The backup failed: ${data.error || 'unknown error'}`
       );
     } finally {
@@ -266,6 +293,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
     let nextPort = 41235;
     while (usedPorts.has(nextPort)) nextPort++;
     const idx = servers.length + 1;
+    markEdited();
     const root = savedGamesRoot || 'C:\\Users\\Administrator\\Saved Games';
     setServers((prev) => [
       ...prev,
@@ -309,6 +337,9 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
     });
     if (new Set(ids).size !== ids.length) out.push({ step: 2, text: 'Two servers have the same ID: each needs its own.' });
     const ports = enabledServers.map((s) => Number(s.commandPort));
+    if (ports.some(p => !Number.isInteger(p) || p < 1 || p > 65535)) {
+      out.push({ step: 2, text: 'Choose whole command port numbers from 1 to 65535.' });
+    }
     if (new Set(ports).size !== ports.length) out.push({ step: 2, text: 'Two servers have the same command port: each needs its own.' });
     if (ports.includes(udpPort)) out.push({ step: 3, text: `Port ${udpPort} is used for telemetry: give each server a different command port.` });
     const needPassword = !current?.hasAdminPassword && !isSimulatedDiscovery;
@@ -349,7 +380,16 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
           localStorage.setItem('dcs_admin_token', data.sessionToken);
           notifyAdminAuthChanged();
         }
+        setChanged(false);
         setApplyResult(data);
+        setNewToken(false);
+        setIsRerun(true);
+        const { token: _token, ...discordIds } = discord;
+        setCurrent({ port, udpPort, publicMapUrl, hasIngestToken: true,
+          hasAdminPassword: Boolean(adminPassword || current?.hasAdminPassword), alongsideDcsServerBot,
+          autoUpdateHourUtc: autoUpdateHourUtc === 'off' ? null : Number(autoUpdateHourUtc),
+          discord: { ...discordIds, hasToken: Boolean(discord.token || current?.discord.hasToken) } });
+        setDiscord(prev => ({ ...prev, token: '' }));
         setAdminPassword('');
         setAdminPassword2('');
       } else {
@@ -414,7 +454,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
   }
 
   return (
-    <div className="absolute inset-0 top-(--hud-top) z-20 overflow-y-auto bg-slate-950/96 px-4 pb-10 pt-3">
+    <div inert={applying} data-draft={changed} onChangeCapture={markEdited} className="absolute inset-0 top-(--hud-top) z-20 overflow-y-auto bg-slate-950/96 px-4 pb-10 pt-3">
       <div className="mx-auto max-w-4xl space-y-4">
         <div className="flex items-start gap-3 rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-3.5">
           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
@@ -534,10 +574,10 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                 <div className="text-xs text-slate-300">
                   <div className="font-bold text-slate-200">Optional: back up campaign saves first</div>
                   <div className="text-[11px] text-slate-400">
-                    Copies every <code>Missions\Saves\*.lua</code> into <code>data\backups</code>. Setup doesn&apos;t touch them,
+                    Copies Lua and JSON files under <code>Missions\Saves</code> into <code>data\backups</code>. Setup doesn&apos;t touch them,
                     but a copy never hurts.
                   </div>
-                  {backupResult && <div className="mt-1 font-mono text-[11px] text-emerald-300">{backupResult}</div>}
+                  {backupResult && <div className={`mt-1 font-mono text-[11px] ${backupResult.startsWith('Backup verified') ? 'text-emerald-300' : 'text-amber-300'}`}>{backupResult}</div>}
                 </div>
                 <button
                   onClick={() => void handleSafetyBackup()}
@@ -593,7 +633,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
             <div className="space-y-3">
               {servers.map((s, idx) => (
                 <div
-                  key={`${s.savedGamesPath}-${idx}`}
+                  key={idx}
                   className={`space-y-2.5 rounded-lg border p-3.5 ${s.enabled ? 'border-slate-700 bg-slate-950/75' : 'border-slate-800/60 bg-slate-950/30 opacity-60'}`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -603,7 +643,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                     </label>
                     {!s.existingId && (
                       <button
-                        onClick={() => setServers((prev) => prev.filter((_, i) => i !== idx))}
+                        onClick={() => { markEdited(); setServers((prev) => prev.filter((_, i) => i !== idx)); }}
                         className="text-slate-500 hover:text-red-400"
                         title="Remove from this list"
                         aria-label={`Remove ${s.savedGamesName} from this list`}
@@ -644,7 +684,8 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                               onChange={(e) => updateServerField(idx, 'restartIntervalHours', Number(e.target.value))}
                               className="min-w-0 max-w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px]"
                             >
-                              <option value={0}>Off</option>
+                              <option value={0}>{s.dailyRestart ? `Keep daily · ${s.dailyRestart.time} ${s.dailyRestart.timeZone}` : 'Off'}</option>
+                              {![0,6,8,12,24].includes(s.restartIntervalHours) && <option value={s.restartIntervalHours}>Every {s.restartIntervalHours} hours</option>}
                               <option value={6}>Every 6 hours, when empty</option>
                               <option value={8}>Every 8 hours, when empty</option>
                               <option value={12}>Every 12 hours, when empty</option>
@@ -740,7 +781,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                   {lanMapUrl && publicMapUrl !== lanMapUrl && (
                     <>
                       {' '}(
-                      <button type="button" onClick={() => setPublicMapUrl(lanMapUrl)} className="font-mono text-sky-300 underline hover:text-sky-200">
+                      <button type="button" onClick={() => { markEdited(); setPublicMapUrl(lanMapUrl); }} className="font-mono text-sky-300 underline hover:text-sky-200">
                         {lanMapUrl}
                       </button>
                       )
@@ -818,6 +859,9 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
               </button>
             </div>
 
+            {!discord.guildId.trim() && (discord.token.trim() || current?.discord.hasToken) && (
+              <p className="text-xs text-amber-300">Admin commands are disabled until you enter a Discord server ID.</p>
+            )}
             {showDiscordGuide && (
               <div className="space-y-1 rounded border border-indigo-500/35 bg-indigo-950/25 p-3 text-xs text-indigo-100">
                 <ol className="list-inside list-decimal space-y-1 text-[11px] text-slate-300">
@@ -832,11 +876,13 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                     In Discord, turn on <strong>Settings → Advanced → Developer Mode</strong>. Then right-click your server, the
                     admin role and each channel → <strong>Copy ID</strong>.
                   </li>
+                  <li>Allow View Channel, Send Messages and Embed Links. Status cards also need Read Message History.</li>
+                  <li>For 911, use a private alerts channel separate from chat and status. The bot must be able to mention the admin role there.</li>
                   <li>Invite the bot with the link that appears below once the Application ID is filled in.</li>
                 </ol>
                 {discord.clientId.trim() && (
                   <a
-                    href={`https://discord.com/api/oauth2/authorize?client_id=${encodeURIComponent(discord.clientId.trim())}&permissions=274877975552&scope=bot%20applications.commands`}
+                    href={`https://discord.com/api/oauth2/authorize?client_id=${encodeURIComponent(discord.clientId.trim())}&permissions=274877991936&scope=bot%20applications.commands`}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-block pt-1 text-[11px] font-bold text-sky-300 underline hover:text-sky-200"
@@ -852,10 +898,12 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                 [
                   ['token', 'Bot token', 'password', current?.discord.hasToken ? 'Saved: leave blank to keep it' : 'From the Bot page'],
                   ['clientId', 'Application ID', 'text', 'From General Information'],
-                  ['guildId', 'Discord server ID', 'text', 'Right-click the server → Copy ID'],
+                  ['guildId', 'Discord server ID (required for admin commands)', 'text', 'Right-click the server → Copy ID'],
                   ['adminRoleId', 'Admin role ID', 'text', 'Who may use /server, /kick, /ban'],
                   ['statusChannelId', 'Status board channel ID', 'text', 'Live status of each server'],
-                  ['alertsChannelId', 'Alerts channel ID', 'text', 'Crashes, 911 calls, zone captures'],
+                  ['alertsChannelId', 'Private staff channel ID', 'text', 'Crashes, moderation and 911 calls'],
+                  ['flightChannelId', 'Looking for flight channel ID', 'text', 'Confirmed wingman requests from /fly. Use a dedicated text channel.'],
+                  ['campaignChannelId', 'Campaign channel ID', 'text', 'Zone captures and visible CSAR. Blank uses staff alerts.'],
                   ['chatChannelId', 'Chat bridge channel ID', 'text', 'In-game chat ↔ Discord'],
                 ] as const
               ).map(([key, label, type, ph]) => (
@@ -910,7 +958,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                     <li>
                       • {alongsideDcsServerBot
                         ? 'DCSServerBot keeps starting, stopping, restarting and updating DCS. In-game commands start with "!".'
-                        : `The Command Center controls DCS. Crash recovery on for ${enabledServers.filter((s) => s.autoRestart).length} of ${enabledServers.length}; scheduled restarts on for ${enabledServers.filter((s) => s.restartIntervalHours > 0).length}; daily DCS update ${autoUpdateHourUtc === 'off' ? 'off' : `at ${autoUpdateHourUtc.padStart(2, '0')}:00 UTC`}.`}
+                        : `The Command Center controls DCS. Crash recovery on for ${enabledServers.filter((s) => s.autoRestart).length} of ${enabledServers.length}; scheduled restarts on for ${enabledServers.filter((s) => s.dailyRestart || s.restartIntervalHours > 0).length}; daily DCS update ${autoUpdateHourUtc === 'off' ? 'off' : `at ${autoUpdateHourUtc.padStart(2, '0')}:00 UTC`}.`}
                     </li>
                     <li>
                       • Admin password: {adminPassword ? 'set to the new one' : current?.hasAdminPassword ? 'unchanged' : 'not set yet'}. Discord:{' '}
@@ -1001,7 +1049,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                   </p>
                   <pre className="overflow-x-auto rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-200">
 {`.\\deploy\\install-windows.ps1 -SkipHooks       # runs the Command Center at startup
-Start-ScheduledTask -TaskName DCSCommandCenter
+.\\deploy\\restart-command-center.ps1 -Start
 .\\deploy\\install-auto-update.ps1              # optional: keep it up to date`}
                   </pre>
                   <p className="text-slate-500">Already running as a service? Nothing more to do, unless a note above says to restart it.</p>

@@ -1,3 +1,4 @@
+import { checkConnection, sampleTime } from '../lib/feedHealth';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AirbaseState,
@@ -22,6 +23,7 @@ import {
 
 export interface TelemetryWorld {
   connected: boolean;
+  ageMs: number | null;
   servers: ServerSummary[];
   activeServerId: string | null;
   summary: ServerSummary | null;
@@ -102,6 +104,8 @@ export function isAtRest(u: Pick<UnitState, 'cat' | 'spd' | 'fogStale'>): boolea
 }
 
 export function useTelemetry(): TelemetryWorld {
+  const [now, setNow] = useState(Date.now);
+  const lastSample = useRef<number | null>(null);
   const [connected, setConnected] = useState(false);
   const [servers, setServers] = useState<ServerSummary[]>([]);
   const [activeServerId, setActiveServerId] = useState<string | null>(null);
@@ -134,46 +138,61 @@ export function useTelemetry(): TelemetryWorld {
   const trailsRef = useRef<Map<string, TrailPoint[]>>(new Map());
   const wsRef = useRef<WebSocket | null>(null);
   const activeServerRef = useRef<string | null>(null);
+  const awaitingSnapshot = useRef(true);
+  const currentSession = useRef<number | undefined>(undefined);
+
+  const resetWorld = useCallback(() => {
+    awaitingSnapshot.current = true;
+    currentSession.current = undefined;
+    lastSample.current = null;
+    setSummary(null);
+    setBlueBullseye(undefined);
+    setRedBullseye(undefined);
+    setWeather(undefined);
+    setFoothold(undefined);
+    setEvents([]);
+    setWeapons([]);
+    setLasers([]);
+    setDrawings([]);
+    setWeatherGrid(undefined);
+    setDetections([]);
+    setAirbases([]);
+    setMarks([]);
+    setPlayers([]);
+    unitsRef.current = new Map();
+    trailsRef.current = new Map();
+    setRevision((r) => r + 1);
+    setStaticRevision((r) => r + 1);
+  }, []);
 
   const subscribe = useCallback((serverId: string) => {
     if (activeServerRef.current !== serverId) {
+      resetWorld();
       activeServerRef.current = serverId;
       setActiveServerId(serverId);
-      setSummary(null);
-      setWeather(undefined);
-      setFoothold(undefined);
-      setEvents([]);
-      setWeapons([]);
-      setLasers([]);
-      setDrawings([]);
-      setWeatherGrid(undefined);
-      setDetections([]);
-      setAirbases([]);
-      setMarks([]);
-      setPlayers([]);
-      unitsRef.current = new Map();
-      trailsRef.current = new Map();
-      setRevision((r) => r + 1);
-      setStaticRevision((r) => r + 1);
     }
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'subscribe', serverId }));
     }
-  }, []);
+  }, [resetWorld]);
 
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | undefined;
+    let lastFrame = Date.now();
+    let lastCheck = lastFrame;
+    let requestedAt = 0;
 
     const applySnapshot = (snap: ServerSnapshot) => {
       activeServerRef.current = snap.summary.serverId;
       setActiveServerId(snap.summary.serverId);
+      currentSession.current = snap.summary.missionSession;
       setSummary(snap.summary);
       setWeather(snap.weather);
       setBlueBullseye(snap.blueBullseye);
       setRedBullseye(snap.redBullseye);
       setPlayers(snap.players);
-      // No server time on a snapshot: the newest update in it happened a moment ago
+      // Fallback for older relays without a snapshot timestamp.
       if (clockOffsetRef.current === null) {
         const newest = Math.max(0, ...snap.units.map((u) => u.updatedAt), ...snap.weapons.map((w) => w.updatedAt));
         if (newest > 0) clockOffsetRef.current = Date.now() - newest;
@@ -194,7 +213,7 @@ export function useTelemetry(): TelemetryWorld {
       unitsRef.current = uMap;
 
       const tMap = new Map<string, TrailPoint[]>();
-      for (const [id, pts] of Object.entries(snap.trails)) {
+      for (const [id, pts] of Object.entries(snap.trails ?? {})) {
         tMap.set(id, pts);
       }
       trailsRef.current = tMap;
@@ -202,16 +221,22 @@ export function useTelemetry(): TelemetryWorld {
       setStaticRevision((r) => r + 1);
     };
 
+    let privileged = false;
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       // On a reconnect, ask for the server we were on so the first snapshot is that one
       const want = activeServerRef.current ? `?serverId=${encodeURIComponent(activeServerRef.current)}` : '';
       const wsUrl = `${proto}//${window.location.host}/ws${want}`;
+      lastFrame = requestedAt = Date.now();
+      lastSample.current = null;
+      awaitingSnapshot.current = true;
+      clockOffsetRef.current = null;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closed || wsRef.current !== ws) return;
         setConnected(true);
         const token = localStorage.getItem('dcs_admin_token');
         sentTokensRef.current = [];
@@ -226,9 +251,13 @@ export function useTelemetry(): TelemetryWorld {
       };
 
       ws.onmessage = (evt) => {
+        if (closed || wsRef.current !== ws) return;
         try {
           const msg = JSON.parse(evt.data) as WsServerMessage;
+          lastFrame = Date.now();
           if (msg.type === 'auth') {
+            if (msg.revoked || (privileged && !msg.admin)) resetWorld();
+            privileged = msg.admin;
             setIsAdmin(msg.admin);
             if (msg.revoked) {
               // Not a reply: the session behind this feed was signed out or expired. Forget its token,
@@ -246,12 +275,40 @@ export function useTelemetry(): TelemetryWorld {
             }
           } else if (msg.type === 'servers') {
             setServers(msg.servers);
+            const current = msg.servers.find(s => s.serverId === activeServerRef.current);
+            // The relay may have started before the first DCS server reported in.
+            if (awaitingSnapshot.current && lastFrame - requestedAt > 4000) {
+              const target = activeServerRef.current ? current : msg.servers.find(s => s.online) ?? msg.servers[0];
+              if (target) {
+                requestedAt = lastFrame;
+                ws.send(JSON.stringify({type: 'subscribe', serverId: target.serverId}));
+              }
+            }
+            if (!awaitingSnapshot.current && current && msg.ts) {
+              lastSample.current = sampleTime(lastFrame, msg.ts, current.lastSeen);
+              if (current.missionSession === currentSession.current) setSummary(current);
+              else {
+                resetWorld();
+                ws.send(JSON.stringify({ type: 'subscribe', serverId: current.serverId }));
+              }
+            }
           } else if (msg.type === 'snapshot') {
+            if (activeServerRef.current && activeServerRef.current !== msg.data.summary.serverId) return;
+            awaitingSnapshot.current = false;
+            lastSample.current = sampleTime(lastFrame, msg.ts ?? lastFrame, msg.data.summary.lastSeen);
+            if (msg.ts) clockOffsetRef.current = lastFrame - msg.ts;
             applySnapshot(msg.data);
           } else if (msg.type === 'delta') {
             const d = msg.data;
             if (activeServerRef.current && d.serverId !== activeServerRef.current) return;
 
+            if (awaitingSnapshot.current) return;
+            if (d.summary.missionSession !== currentSession.current) {
+              resetWorld();
+              ws.send(JSON.stringify({ type: 'subscribe', serverId: d.serverId }));
+              return;
+            }
+            lastSample.current = sampleTime(lastFrame, d.timestamp, d.summary.lastSeen);
             setSummary(d.summary);
             if (d.weather) setWeather(d.weather);
             if (d.blueBullseye) setBlueBullseye(d.blueBullseye);
@@ -291,6 +348,10 @@ export function useTelemetry(): TelemetryWorld {
       };
 
       ws.onclose = () => {
+        if (closed || wsRef.current !== ws) return;
+        if (privileged) resetWorld();
+        privileged = false;
+        setIsAdmin(false);
         setConnected(false);
         wsRef.current = null;
         if (!closed) {
@@ -299,15 +360,45 @@ export function useTelemetry(): TelemetryWorld {
       };
     };
 
+    const check = (resumed = false) => {
+      const time = Date.now();
+      setNow(time);
+      const action = checkConnection(time, lastFrame, lastCheck, resumed);
+      lastCheck = time;
+      const ws = wsRef.current;
+      if (closed || document.hidden) return;
+      if (action === 'reconnect' || (resumed && !ws)) {
+        clearTimeout(reconnectTimer);
+        wsRef.current = null;
+        ws?.close();
+        if (privileged) resetWorld();
+        privileged = false;
+        setConnected(false);
+        setIsAdmin(false);
+        connect();
+      } else if (action === 'snapshot' && ws?.readyState === WebSocket.OPEN && activeServerRef.current) {
+        requestedAt = time;
+        awaitingSnapshot.current = true;
+        lastSample.current = null;
+        ws.send(JSON.stringify({type: 'subscribe', serverId: activeServerRef.current}));
+      }
+    };
+    const resume = () => { if (!document.hidden) check(true); };
+    const watchdog = window.setInterval(check, 1000);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
     connect();
     // Login/logout in this tab (or another tab: 'storage') switches between the public and full feed
     const reauth = () => {
+      resetWorld();
+      setIsAdmin(false);
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
         const token = localStorage.getItem('dcs_admin_token') ?? '';
         sentTokensRef.current.push(token);
         lastSentTokenRef.current = token;
         ws.send(JSON.stringify({ type: 'auth', token }));
+        if (activeServerRef.current) ws.send(JSON.stringify({type: 'subscribe', serverId: activeServerRef.current}));
       }
     };
     const onStorage = (e: StorageEvent) => {
@@ -319,13 +410,18 @@ export function useTelemetry(): TelemetryWorld {
       window.removeEventListener(ADMIN_AUTH_EVENT, reauth);
       window.removeEventListener('storage', onStorage);
       closed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      window.clearInterval(watchdog);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
       wsRef.current?.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current = null;
     };
-  }, []);
+  }, [resetWorld]);
 
   return {
     connected,
+    ageMs: lastSample.current === null ? null : Math.max(0, now - lastSample.current),
     servers,
     activeServerId,
     summary,

@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { DisplayContext, altitude, speed } from '../lib/display';
+import { useContext, useMemo, useState } from 'react';
 import { List, X } from 'lucide-react';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { listAirbases, listUnits, listZones, MapListRow } from '../lib/mapList';
-import type { AirbaseState, FootholdZone, LatLon, LayerFilters, UnitState } from '../types';
+import type { AirbaseState, FootholdZone, LatLon, LayerFilters, UnitState, WeaponState } from '../types';
 
-type ListTab = 'units' | 'zones' | 'airbases';
+type ListTab = 'weapons' | 'units' | 'zones' | 'airbases';
 const MAX_ROWS = 150;
 
 const DOT: Record<string, string> = { blue: 'bg-sky-400', red: 'bg-red-400', neutral: 'bg-slate-300' };
@@ -15,6 +16,8 @@ interface MapListPanelProps {
   /** Changes whenever units change (the map is updated in place) */
   revision: number;
   zones: FootholdZone[];
+  weapons: WeaponState[];
+  onSelectWeapon: (w: WeaponState) => void;
   airbases: AirbaseState[];
   filters: LayerFilters;
   bullseye?: LatLon | null;
@@ -30,16 +33,22 @@ interface MapListPanelProps {
  */
 export function MapListPanel(props: MapListPanelProps) {
   const { open, units, revision, zones, airbases, filters, bullseye, onSelectUnit, onSelectZone, onFlyTo, onClose } = props;
+  const { metric } = useContext(DisplayContext);
+  const { weapons } = props;
   const panelRef = useDialogFocus<HTMLElement>(onClose, open);
   const [tab, setTab] = useState<ListTab>('units');
   const [query, setQuery] = useState('');
 
   const rows = useMemo((): MapListRow[] => {
+    if (tab === 'weapons') return !filters.weapons ? [] : weapons
+      .filter(w=>filters[w.coalition] && [w.type,w.launcher].some(s=>s?.toLowerCase().includes(query.trim().toLowerCase())))
+      .map(w=>({id:w.id, label:w.type, lat:w.lat,lon:w.lon,coalition:w.coalition,
+        detail:[w.launcher,altitude(w.alt,metric),speed(w.spd,metric)].filter(Boolean).join(' · ')}));
     if (tab === 'zones') return listZones(zones, query);
     if (tab === 'airbases') return filters.airbases ? listAirbases(airbases, query, bullseye) : [];
-    return listUnits(units.values(), filters, query, bullseye);
+    return listUnits(units.values(), filters, query, bullseye, metric);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- units is mutated in place; revision tracks it
-  }, [tab, query, units, revision, zones, airbases, filters, bullseye]);
+  }, [tab, query, units, revision, zones, airbases, filters, bullseye, weapons, metric]);
 
   if (!open) return null;
 
@@ -47,6 +56,9 @@ export function MapListPanel(props: MapListPanelProps) {
     if (tab === 'units') {
       const u = units.get(row.id);
       if (u) onSelectUnit(u);
+    } else if (tab === 'weapons') {
+      const w = weapons.find(w=>w.id===row.id);
+      if (w) props.onSelectWeapon(w);
     } else if (tab === 'zones') {
       const z = zones.find((zone) => `zone:${zone.name}` === row.id);
       if (z) onSelectZone(z);
@@ -56,7 +68,7 @@ export function MapListPanel(props: MapListPanelProps) {
   };
 
   const tabs: Array<[ListTab, string]> = [
-    ['units', 'Units'],
+    ['units', 'Units'], ['weapons','Weapons'],
     ...(zones.length ? ([['zones', 'Zones']] as Array<[ListTab, string]>) : []),
     ['airbases', 'Airbases'],
   ];
@@ -79,12 +91,12 @@ export function MapListPanel(props: MapListPanelProps) {
         </button>
       </div>
       <div className="space-y-2 border-b border-slate-800 px-3 py-2">
-        <div className="flex gap-1" role="group" aria-label="What to list">
+        <div className="grid grid-cols-2 gap-1" role="group" aria-label="What to list">
           {tabs.map(([id, label]) => (
             <button
               key={id}
               aria-pressed={tab === id}
-              onClick={() => setTab(id)}
+              onClick={() => { setQuery(``); setTab(id); }}
               className={`flex-1 rounded px-2 py-1 text-xs font-medium ${
                 tab === id ? 'bg-sky-500/20 text-sky-100 ring-1 ring-sky-400/60' : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
               }`}
@@ -116,7 +128,7 @@ export function MapListPanel(props: MapListPanelProps) {
               <span className="min-w-0">
                 <span className="block truncate text-xs font-semibold text-slate-100">{row.label}</span>
                 <span className="block text-[11px] text-slate-400">
-                  {tab === 'units' && <span className="sr-only">{row.coalition}, </span>}
+                  {(tab === 'units' || tab === 'weapons') && <span>{row.coalition} · </span>}
                   {row.detail}
                 </span>
               </span>

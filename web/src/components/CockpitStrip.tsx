@@ -1,10 +1,11 @@
+import { useContext } from 'react';
+import { DisplayContext, altitude, speed, unitName } from '../lib/display';
 import { Coins, Crosshair, Navigation, Plane, ShieldAlert, X } from 'lucide-react';
 import { FootholdState, LatLon, UnitState } from '../types';
 import {
   formatBearing,
   haversineDistanceNm,
   initialBearingDeg,
-  metersToFeet,
 } from '../lib/geo';
 import { matchSamSpec } from '../lib/samRanges';
 
@@ -29,6 +30,7 @@ export function CockpitStrip({
   onJumpToThreat,
   onExit,
 }: CockpitStripProps) {
+  const display = useContext(DisplayContext);
   if (!myUnit) return null;
 
   // Find nearest opposing air threat or active SAM radar
@@ -36,7 +38,7 @@ export function CockpitStrip({
   for (const u of units.values()) {
     if (u.coalition === myUnit.coalition || u.coalition === 'neutral') continue;
     const isBanditAir = u.cat === 'plane' || u.cat === 'heli';
-    const isSam = u.cat === 'ground' && Boolean(matchSamSpec(u.type));
+    const isSam = u.cat === 'ground' && Boolean(matchSamSpec(u.type, u.cat));
     if (!isBanditAir && !isSam) continue;
 
     const distNm = haversineDistanceNm(myUnit.lat, myUnit.lon, u.lat, u.lon);
@@ -65,9 +67,10 @@ export function CockpitStrip({
       <div className="flex items-center gap-1.5 font-bold text-emerald-300">
         <Plane className="h-3.5 w-3.5" />
         <span>{myUnit.player || myUnit.name}</span>
-        <span className="font-mono text-[11px] text-slate-400">({myUnit.type})</span>
+        <span className="font-mono text-[11px] text-slate-400">({unitName(myUnit.type)})</span>
       </div>
 
+      {display.instruments && <span className="font-mono text-slate-100">{formatBearing(myUnit.hdg)}° · {altitude(myUnit.alt, display.metric)} MSL · {speed(myUnit.spd, display.metric)}</span>}
       {bullsText && (
         <span className="font-mono text-[11px] text-sky-300">
           BULLS <strong>{bullsText}</strong>
@@ -91,10 +94,10 @@ export function CockpitStrip({
         >
           <ShieldAlert className="h-3 w-3 text-red-400" />
           <span>
-            {nearestThreat.unit.type} {formatBearing(nearestThreat.brg)}° /{' '}
+            {unitName(nearestThreat.unit.type)} {formatBearing(nearestThreat.brg)}° /{' '}
             {nearestThreat.distNm.toFixed(0)} NM
             {nearestThreat.unit.cat === 'plane'
-              ? ` · FL${Math.round(metersToFeet(nearestThreat.unit.alt) / 100)}`
+              ? ` · ${altitude(nearestThreat.unit.alt, display.metric)}`
               : ''}
           </span>
         </button>
