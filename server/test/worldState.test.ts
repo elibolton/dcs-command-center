@@ -16,7 +16,7 @@ describe('WorldStateManager & UdpIngestServer', () => {
       startTime: 28800,
       type: 'meta',
       seq: 1,
-      players: [{ id: 1, name: 'Ghost', coalition: 'blue' }],
+      players: [{ id: 2, name: 'Ghost', coalition: 'blue' }],
     });
 
     // Send 2-chunk air batch
@@ -199,7 +199,7 @@ describe('WorldStateManager & UdpIngestServer', () => {
       serverId: 's-lua',
       type: 'meta',
       seq: 1,
-      players: [{ id: 1, ucid: 'u1', name: 'Ghost', coalition: 'blue' }],
+      players: [{ id: 2, ucid: 'u1', name: 'Ghost', coalition: 'blue' }],
     });
     state.ingestPacket({
       v: 1,

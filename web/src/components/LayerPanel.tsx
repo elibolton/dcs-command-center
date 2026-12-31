@@ -1,4 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { cloudHeight } from '../lib/display';
+import { useState, useRef, useLayoutEffect, type ReactNode } from 'react';
+import type { Display } from '../lib/display';
+import { presets, savedLayers, DEFAULT_FILTERS } from '../lib/mapPresets';
 import { isCoarsePointer } from '../lib/device';
 import { BatteryLow, Box, ChevronLeft, ChevronRight, Layers, List, Ruler } from 'lucide-react';
 import { BasemapMode, LayerFilters, WeatherGrid } from '../types';
@@ -6,21 +9,27 @@ import { BasemapMode, LayerFilters, WeatherGrid } from '../types';
 export const WIND_LEVELS = ['SFC', '10k', '20k', '30k'];
 
 /** One line: clouds, fog, visibility. */
-function weatherSummary(w: WeatherGrid): string {
+function weatherSummary(w: WeatherGrid, metric:boolean): string {
   const parts: string[] = [];
   if (w.cloudDensity > 0 || w.cloudPreset) {
-    parts.push(`Clouds ${Math.round(w.cloudBaseFt / 100) * 100}–${Math.round(w.cloudTopFt / 100) * 100} ft`);
+    parts.push(`Clouds ${cloudHeight(w.cloudBaseFt,metric)}–${cloudHeight(w.cloudTopFt,metric)}`);
   } else {
     parts.push('No cloud');
   }
   if (w.precip > 0) parts.push(w.precip >= 2 ? 'storms' : 'rain');
-  if (w.fog) parts.push(`fog to ${Math.round(w.fogTopFt / 100) * 100} ft, ${(w.fogVisM / 1000).toFixed(1)} km vis`);
+  if (w.fog) parts.push(`fog to ${cloudHeight(w.fogTopFt,metric)}, ${(w.fogVisM / 1000).toFixed(1)} km vis`);
   if (w.dust) parts.push('dust');
   if (w.visibilityM > 0 && !w.fog) parts.push(`vis ${Math.round(w.visibilityM / 1000)} km`);
   return parts.join(' · ');
 }
 
 interface LayerPanelProps {
+  display: Display;
+  onDisplay: (display: Display) => void;
+  mobile?: boolean;
+  onDismiss?: () => void;
+  onPreset: (filters: LayerFilters) => void;
+  onFocus: () => void;
   basemap: BasemapMode;
   filters: LayerFilters;
   isFoothold: boolean;
@@ -44,6 +53,7 @@ interface LayerPanelProps {
 }
 
 export function LayerPanel({
+  display, onDisplay, onPreset, onFocus, mobile, onDismiss,
   basemap,
   filters,
   isFoothold,
@@ -62,25 +72,38 @@ export function LayerPanel({
   weatherGrid,
 }: LayerPanelProps) {
   // On an iPad in portrait the panel would cover a third of the map: start it folded there
+  const [custom,setCustom] = useState(() => {
+    try { return localStorage.getItem('dcs_custom_layers'); } catch { return null; }
+  });
+  const [notice,setNotice] = useState('');
   const [collapsed, setCollapsedState] = useState(() => {
-    const saved = localStorage.getItem('dcs_layers_collapsed');
+    let saved = null;
+    try { saved = localStorage.getItem('dcs_layers_collapsed'); } catch { /* private browsing */ }
     if (saved !== null) return saved === '1';
-    return isCoarsePointer() && window.innerWidth < 1100;
+    return true;
   });
   const setCollapsed = (v: boolean) => {
-    localStorage.setItem('dcs_layers_collapsed', v ? '1' : '0');
+    try { localStorage.setItem('dcs_layers_collapsed', v ? '1' : '0'); } catch { /* session only */ }
+    moveFocus.current = true;
     setCollapsedState(v);
   };
 
-  if (collapsed) {
+  const moveFocus = useRef(false);
+  const toggle = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(()=>{
+    if (moveFocus.current) toggle.current?.focus({preventScroll:true});
+    moveFocus.current=false;
+  },[collapsed]);
+  if (collapsed && !mobile) {
     return (
       <div className="pointer-events-auto flex shrink-0 flex-col gap-1.5">
         <button
-          onClick={() => setCollapsed(false)}
+          ref={toggle} aria-expanded={false} onClick={() => setCollapsed(false)}
           className="flex items-center gap-1.5 rounded-xl bg-slate-950/90 px-2.5 py-2 text-xs font-semibold text-slate-200 shadow-lg ring-1 ring-slate-800 backdrop-blur-md hover:ring-sky-500/60"
           title="Expand Layer Controls" aria-label="Expand Layer Controls"
         >
           <Layers className="h-4 w-4 text-sky-400" />
+          <span aria-hidden="true">{Object.values(filters).filter(Boolean).length}</span>
           <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
         </button>
         <button
@@ -90,10 +113,11 @@ export function LayerPanel({
               ? 'border-amber-400 bg-amber-500/20 text-amber-300'
               : 'border-transparent bg-slate-950/90 text-slate-300 ring-1 ring-slate-800 hover:ring-slate-600'
           }`}
-          title="BRAA Ruler Tool (R)" aria-label="BRAA Ruler Tool (R)"
+          aria-pressed={rulerActive} title="BRAA Ruler Tool (R)" aria-label="BRAA Ruler Tool (R)"
         >
           <Ruler className="h-4 w-4" />
         </button>
+        {onOpenList && <button aria-label="List view" title="List view" data-list-opener onClick={onOpenList} className="flex min-h-10 items-center justify-center rounded-xl bg-slate-950/90 text-slate-200"><List className="h-4 w-4" /></button>}
       </div>
     );
   }
@@ -119,21 +143,26 @@ export function LayerPanel({
   };
 
   const section = (title: string, children: ReactNode, cols = 'grid-cols-2') => (
-    <div className="mb-3">
-      <div className="mb-1 px-1 text-[11px] font-medium text-slate-500">{title}</div>
+    <details open={title === 'Units'} className="mb-2 border-b border-slate-800 pb-2">
+      <summary className="cursor-pointer py-1 text-xs font-semibold text-slate-300">{title}</summary>
       <div className={`grid ${cols} gap-0.5`}>{children}</div>
-    </div>
+    </details>
   );
 
   return (
-    <aside className="pointer-events-auto min-h-16 w-60 max-w-full shrink overflow-y-auto overscroll-contain rounded-xl bg-slate-950/90 p-2.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
+    <aside aria-label="Map layers" onKeyDown={e=>{
+      if (e.key==='Escape' && !(e.target instanceof HTMLSelectElement)) {
+        e.stopPropagation();
+        if (mobile) onDismiss?.(); else setCollapsed(true);
+      }
+    }} className="pointer-events-auto min-h-16 w-60 max-w-full shrink overflow-y-auto overscroll-contain rounded-xl bg-slate-950/90 p-2.5 shadow-2xl ring-1 ring-slate-800 backdrop-blur-md">
       <div className="mb-2 flex items-center justify-between px-1">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
           <Layers className="h-3.5 w-3.5 text-sky-400" />
-          Layers
+          Layers · {Object.values(filters).filter(Boolean).length} active
         </div>
         <button
-          onClick={() => setCollapsed(true)}
+          ref={toggle} aria-expanded={true} onClick={() => mobile ? onDismiss?.() : setCollapsed(true)}
           className="rounded-md p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"
           title="Collapse panel" aria-label="Collapse panel"
         >
@@ -149,14 +178,15 @@ export function LayerPanel({
             ['f10', 'F10', 'Light map in the style of the DCS F10 map, with MGRS grid'],
             ['topo', 'Topo', 'Topographic map'],
             ['satellite', 'Sat', 'Satellite imagery'],
+            ['contrast', 'High contrast', 'High contrast tactical map'],
           ] as const
         ).map(([mode, label, title]) => (
           <button
             key={mode}
-            title={title} aria-label={title}
+            title={title} aria-label={title} aria-pressed={basemap === mode}
             onClick={() => onChangeBasemap(mode)}
-            className={`rounded-md py-1 text-[11px] font-medium transition-colors ${
-              basemap === mode ? 'bg-slate-700 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+            className={`rounded-md py-1 text-xs font-medium transition-colors ${mode==='contrast'?'col-span-4':''} ${
+              basemap === mode ? 'bg-slate-700 text-white shadow ring-1 ring-inset ring-sky-400' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             {label}
@@ -200,6 +230,47 @@ export function LayerPanel({
         {batterySaver ? 'Battery saver on · 2 updates/s' : 'Battery saver'}
       </button>
 
+      <div className="mb-3 grid grid-cols-2 gap-1 text-xs text-sky-200">
+        <select aria-label="Map preset" className="col-span-2 rounded bg-slate-800 p-2" value="" onChange={e => {
+          const key = e.target.value;
+          setNotice(key+' applied');
+          if (key === 'Custom' && custom) onPreset(savedLayers(custom, false));
+          else if (presets[key]) onPreset({ ...DEFAULT_FILTERS, ...presets[key] });
+        }}>
+          <option value="" disabled>Apply preset</option>
+          {[...Object.keys(presets), 'Custom'].map(k => <option key={k} disabled={k === 'Custom' && !custom}>{k}</option>)}
+        </select>
+        <button className="py-2" onClick={() => {
+          try {
+            const value = JSON.stringify(filters);
+            localStorage.setItem('dcs_custom_layers', value);
+            setCustom(value);
+            setNotice('Custom layers saved');
+          } catch { setNotice('Could not save in this browser'); }
+        }}>Save custom</button>
+        {notice && <p className="col-span-2 row-start-3" role="status">{notice}</p>}
+        <button className="py-2" onClick={onFocus}>Focus · F</button>
+      </div>
+      <details className="mb-3 space-y-2 text-xs text-slate-200">
+        <summary className="cursor-pointer font-semibold">Display and instruments</summary>
+        <label className="flex items-center justify-between">Flight units
+          <select className="rounded bg-slate-800 p-1" value={Number(display.metric)} onChange={e => onDisplay({...display, metric: e.target.value === '1'})}>
+            <option value={0}>ft · kt</option><option value={1}>m · km/h</option>
+          </select>
+        </label>
+        <label className="flex items-center justify-between">Labels
+          <select className="rounded bg-slate-800 p-1" value={display.density} onChange={e => onDisplay({...display, density: Number(e.target.value)})}>
+            <option value={-2}>Sparse</option><option value={0}>Balanced</option><option value={2}>Detailed</option>
+          </select>
+        </label>
+        <label className="flex items-center justify-between">Symbol size
+          <select className="rounded bg-slate-800 p-1" value={display.iconScale} onChange={e => onDisplay({...display, iconScale: Number(e.target.value)})}>
+            {[0.8, 1, 1.25, 1.5].map(scale => <option key={scale} value={scale}>{scale*100}%</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-2"><input type="checkbox" checked={display.groups} onChange={() => onDisplay({...display, groups: !display.groups})}/>Group ground symbols and labels</label>
+        <label className="flex items-center gap-2"><input type="checkbox" checked={display.instruments} onChange={() => onDisplay({...display, instruments: !display.instruments})}/>My flight instruments</label>
+      </details>
       {section(
         'Coalitions',
         <>
@@ -255,11 +326,12 @@ export function LayerPanel({
                   windLevel === i ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {lv}
+                {i && display.metric ? (3.048*i).toFixed(1)+' km' : lv}
               </button>
             ))}
           </div>
-          {weatherGrid && <p className="px-0.5 text-[11px] leading-snug text-slate-400">{weatherSummary(weatherGrid)}</p>}
+          <p className="text-xs text-slate-400">Wind · {display.metric ? "km/h" : "kt"}</p>
+          {weatherGrid && <p className="px-0.5 text-[11px] leading-snug text-slate-400">{weatherSummary(weatherGrid,display.metric)}</p>}
           {!weatherGrid && <p className="px-0.5 text-[11px] text-slate-500">No wind data from this server yet.</p>}
         </div>
       )}
@@ -282,6 +354,7 @@ export function LayerPanel({
 
       <button
         onClick={onToggleRuler}
+        aria-pressed={rulerActive}
         className={`flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition-colors ${
           rulerActive
             ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/60'
@@ -301,7 +374,7 @@ export function LayerPanel({
       </button>
       {onOpenList && (
         <button
-          onClick={onOpenList}
+          data-list-opener onClick={onOpenList}
           className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
         >
           <List className="h-3.5 w-3.5" aria-hidden="true" />

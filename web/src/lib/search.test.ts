@@ -34,3 +34,8 @@ describe('moveActive', () => {
     expect(moveActive('ArrowDown', 0, 0)).toBe(0);
   });
 });
+
+it('keeps exact zone matches ahead of the four-result cutoff', () => {
+  const names = ['East 1', 'East 2', 'East 3', 'East 4', 'East'];
+  expect(searchMap('east', [], names.map(zone))[0].id).toBe('zone:East');
+});

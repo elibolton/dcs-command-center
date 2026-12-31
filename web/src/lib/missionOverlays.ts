@@ -86,7 +86,7 @@ export function buildDrawingFeatures(
 }
 
 /** Wind arrows at one altitude level, and airfield weather labels (surface level only). */
-export function buildWindFeatures(w: WeatherGrid | undefined, level: number): GeoJSON.Feature[] {
+export function buildWindFeatures(w: WeatherGrid | undefined, level: number, metric = false): GeoJSON.Feature[] {
   if (!w) return [];
   const out: GeoJSON.Feature[] = [];
   for (const [lon, lat, lv, dir, kts] of w.grid) {
@@ -98,7 +98,7 @@ export function buildWindFeatures(w: WeatherGrid | undefined, level: number): Ge
         role: 'arrow',
         // The arrow points where the wind blows to
         rotate: (dir + 180) % 360,
-        label: `${String(Math.round(dir) % 360).padStart(3, '0')}/${Math.round(kts)}`,
+        label: `${String(Math.round(dir) % 360).padStart(3, '0')}/${Math.round(kts * (metric ? 1.852 : 1))}`,
         kts,
       },
     });
@@ -110,7 +110,7 @@ export function buildWindFeatures(w: WeatherGrid | undefined, level: number): Ge
         geometry: { type: 'Point', coordinates: [f.lon, f.lat] },
         properties: {
           role: 'field',
-          label: `${Math.round(f.tempC)}°C · Q${Math.round(f.qnhHpa)} · ${String(Math.round(f.windDir) % 360).padStart(3, '0')}/${Math.round(f.windKts)}`,
+          label: `${Math.round(f.tempC)}°C · Q${Math.round(f.qnhHpa)} · ${String(Math.round(f.windDir) % 360).padStart(3, '0')}/${Math.round(f.windKts * (metric ? 1.852 : 1))}`,
         },
       });
     }

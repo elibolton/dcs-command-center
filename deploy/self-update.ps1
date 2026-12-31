@@ -36,7 +36,7 @@ $LogPath = Join-Path $LogDir "self-update.log"
 $LockPath = Join-Path $DataDir "self-update.lock"
 
 # Keep the log to the last ~2000 lines
-if ((Test-Path $LogPath) -and ((Get-Item $LogPath).Length -gt 1MB)) {
+if ((Test-Path $LogPath) -and ((Get-Item $LogPath).Length -gt 1048576)) {
     Get-Content $LogPath -Tail 2000 | Set-Content "$LogPath.tmp"
     Move-Item "$LogPath.tmp" $LogPath -Force
 }
@@ -75,22 +75,23 @@ function Get-GitText([string[]]$cmdArgs) {
     return ($out -join "`n").Trim()
 }
 
-function Get-Port {
-    $envFile = Join-Path $RepoRoot ".env"
-    if (Test-Path $envFile) {
-        $m = Select-String -Path $envFile -Pattern '^\s*PORT\s*=\s*(\d+)' | Select-Object -First 1
-        if ($m) { return [int]$m.Matches[0].Groups[1].Value }
+$HealthyPath = Join-Path $DataDir 'last-healthy.txt'
+function Test-Healthy([string]$Revision, [int]$Attempts = 24) {
+    $stamp = Join-Path $RepoRoot 'server\dist\revision.txt'
+    if (-not (Test-Path $stamp) -or [IO.File]::ReadAllText($stamp).Trim() -cne $Revision) {
+        Log "Missing or incomplete build for $Revision."
+        return $false
     }
-    return 8080
-}
-
-function Test-Healthy {
-    $url = "http://127.0.0.1:$(Get-Port)/api/health"
-    for ($i = 0; $i -lt 24; $i++) {
-        Start-Sleep -Seconds 5
+    $url = Get-CommandCenterHealthUrl $RepoRoot
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if ($i) { Start-Sleep -Seconds 5 }
         try {
             $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5
-            if ($r.StatusCode -eq 200) { return $true }
+            if (Test-CommandCenterResponse $r $Revision) {
+                [IO.File]::WriteAllText("$HealthyPath.tmp", $Revision)
+                Move-Item "$HealthyPath.tmp" $HealthyPath -Force -ErrorAction Stop
+                return $true
+            }
         } catch { }
     }
     return $false
@@ -100,8 +101,14 @@ function Test-Healthy {
 # DCS servers it started, and with them any mission in progress
 function Restart-App {
     Log "Restarting the Command Center (DCS servers keep running)"
-    $out = & (Join-Path $PSScriptRoot "restart-command-center.ps1") -TaskName $TaskName *>&1
+    try {
+        $out = & (Join-Path $PSScriptRoot "restart-command-center.ps1") -TaskName $TaskName *>&1
+    } catch {
+        Log "Restart failed: $($_.Exception.Message)"
+        return $false
+    }
     foreach ($l in $out) { Add-Content -Path $LogPath -Value "    $l" }
+    return $true
 }
 
 function Build([bool]$installPackages) {
@@ -138,7 +145,9 @@ try {
     $oldShort = $old.Substring(0, 7)
     $newShort = $new.Substring(0, 7)
 
-    if ($old -eq $new) {
+    $verified = Test-Healthy $old 1
+    $repair = $old -eq $new
+    if ($repair -and $verified) {
         Log "Already up to date ($oldShort)."
         Write-Status "up_to_date" "Up to date" $oldShort $oldShort
         exit 0
@@ -199,21 +208,29 @@ try {
         }
     }
 
+    # A reboot after merge leaves HEAD at the target but the last verified build behind.
+    $rollback = $old
+    if (-not $verified -and (Test-Path $HealthyPath)) {
+        $saved = ([IO.File]::ReadAllText($HealthyPath)).Trim()
+        if ($saved -match '^[a-f0-9]{40}$' -and (Run "git.exe" @("merge-base", "--is-ancestor", $saved, $old))) {
+            $rollback = $saved
+        }
+    }
     $count = Get-GitText @("rev-list", "--count", "HEAD..origin/$Branch")
     Log "Updating $oldShort -> $newShort ($count new commit(s))"
     Write-Status "updating" "Installing $count update(s)" $oldShort $newShort
 
-    $lockChanged = $forcePackages -or [bool](Get-GitText @("diff", "--name-only", $old, $new, "--", "package-lock.json"))
+    $lockChanged = $repair -or (-not $verified) -or $forcePackages -or [bool](Get-GitText @("diff", "--name-only", $old, $new, "--", "package-lock.json"))
     if (-not (Run "git.exe" @("merge", "--ff-only", "--quiet", "origin/$Branch"))) {
         Write-Status "failed" "git couldn't apply the update. Nothing was changed." $oldShort $newShort
         exit 1
     }
 
+    if ($repair) { Write-Status "updating" "Repairing unverified build $newShort" $oldShort $newShort }
     $ok = Build $lockChanged
     if ($ok) {
-        Restart-App
-        $ok = Test-Healthy
-        if (-not $ok) { Log "The new version didn't answer on /api/health within 2 minutes." }
+        $ok = (Restart-App) -and (Test-Healthy $new)
+        if (-not $ok) { Log "The new version didn't report the expected revision on /api/health within 2 minutes." }
     } else {
         Log "The build failed."
     }
@@ -225,15 +242,23 @@ try {
     }
 
     # --- Roll back ----------------------------------------------------------------
-    Log "Rolling back to $oldShort"
-    Run "git.exe" @("reset", "--hard", "--quiet", $old) | Out-Null
-    $rebuilt = Build $lockChanged
-    Restart-App
-    if ($rebuilt -and (Test-Healthy)) {
-        Write-Status "failed" "Version $newShort didn't build or start, so $oldShort is still running. See data\logs\self-update.log." $oldShort $newShort
+    $previous = $rollback.Substring(0, 7)
+    Log "Rolling back to $previous"
+    if ($rollback -eq $new) {
+        Write-Status "failed" "Repair of $newShort failed. No earlier healthy build recorded. Check data\logs\self-update.log." $oldShort $newShort
+    } elseif ((Run "git.exe" @("reset", "--keep", "--quiet", $rollback)) -and (Build $lockChanged)) {
+        if ((Restart-App) -and (Test-Healthy $rollback)) {
+            Write-Status "failed" "Version $newShort failed. Verified rollback to $previous." $oldShort $newShort
+        } else {
+            Write-Status "failed" "Rollback to $previous did not pass health checks. Check data\logs\self-update.log." $oldShort $newShort
+        }
     } else {
-        Write-Status "failed" "Version $newShort failed and $oldShort didn't come back cleanly either. Check data\logs\self-update.log on the VM." $oldShort $newShort
+        Write-Status "failed" "Could not restore or build $previous. Check data\logs\self-update.log." $oldShort $newShort
     }
+    exit 1
+}
+catch {
+    Write-Status "failed" "Update interrupted. $($_.Exception.Message)"
     exit 1
 }
 finally {

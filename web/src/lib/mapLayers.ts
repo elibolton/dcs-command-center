@@ -234,7 +234,10 @@ export function addTacticalLayers(map: maplibregl.Map): void {
     type: 'symbol',
     source: 'foothold-zone-labels',
     layout: {
-      'text-field': ['get', 'label'],
+      'symbol-sort-key': ['get','priority'],
+      'text-field': ['step',['zoom'],
+        ['case',['<=',['get','priority'],1],['get','name'],''],
+        7,['get','name'],9,['get','label']],
       'text-font': ['Open Sans Semibold'],
       'text-size': 10.5,
       'text-offset': [0, -1.6],
@@ -337,6 +340,7 @@ export function addTacticalLayers(map: maplibregl.Map): void {
     id: 'airbases-symbol',
     type: 'symbol',
     source: 'airbases',
+    minzoom: 6.5,
     layout: {
       'icon-image': ['concat', 'airbase-', ['get', 'coalition']],
       'icon-size': 0.85,
@@ -430,7 +434,9 @@ export function addTacticalLayers(map: maplibregl.Map): void {
       'text-size': 10,
       'text-offset': [0, 1.5],
       'text-anchor': 'top',
-      'text-allow-overlap': true,
+      'text-allow-overlap': false,
+      'text-optional': true,
+      'text-variable-anchor': ['top','bottom','left','right'],
     },
     paint: {
       'text-color': '#6ee7b7',
@@ -452,7 +458,9 @@ export function addTacticalLayers(map: maplibregl.Map): void {
       'text-size': 10,
       'text-offset': [0, 1.4],
       'text-anchor': 'top',
-      'text-allow-overlap': true,
+      'text-allow-overlap': false,
+      'text-optional': true,
+      'text-variable-anchor': ['top','bottom','left','right'],
     },
     paint: {
       'text-color': '#fdba74',
@@ -483,6 +491,11 @@ export function addTacticalLayers(map: maplibregl.Map): void {
     },
   });
 
+  // Two edges keep the selection visible on bright terrain and dark imagery.
+  map.addLayer({
+    id: 'selected-ring-casing', type:'circle', source:'selected-ring',
+    paint:{'circle-radius':16,'circle-color':'transparent','circle-stroke-width':6,'circle-stroke-color':'#080d14'},
+  });
   // 6. Selected unit highlight ring
   map.addLayer({
     id: 'selected-ring-circle',
@@ -645,7 +658,7 @@ export function addTacticalLayers(map: maplibregl.Map): void {
     source: 'ruler',
     filter: ['==', ['geometry-type'], 'LineString'],
     paint: {
-      'line-color': '#f59e0b',
+      'line-color': ['case',['has','brief'],'#67e8f9','#f59e0b'],
       'line-width': 2.2,
       'line-dasharray': [4, 2],
     },
@@ -657,9 +670,16 @@ export function addTacticalLayers(map: maplibregl.Map): void {
     filter: ['==', ['geometry-type'], 'Point'],
     paint: {
       'circle-radius': 5,
-      'circle-color': '#f59e0b',
+      'circle-color': ['match',['get','kind'],'threat','#fb7185','target','#facc15','waypoint','#67e8f9','rendezvous','#86efac','#f59e0b'],
       'circle-stroke-color': '#070b12',
       'circle-stroke-width': 2,
     },
+  });
+  map.addLayer({
+    id:'flight-plan-labels',type:'symbol',source:'ruler',
+    filter:['all',['==',['geometry-type'],'Point'],['has','brief']],
+    layout:{'text-font':['Open Sans Semibold'],'text-field':['get','brief'],'text-variable-anchor':['top','bottom','left','right'],
+      'text-radial-offset':0.8,'text-size':12},
+    paint:{'text-color':'#e0f2fe','text-halo-color':'#070b12','text-halo-width':1.5}
   });
 }

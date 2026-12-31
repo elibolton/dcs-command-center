@@ -98,7 +98,7 @@ describe('ChatFilterEnforcer', () => {
     t.enforcer.handleFiltered('afg', 'AFG', ghost, 'block');
     expect(t.enforcer.handleFiltered('afg', 'AFG', ghost, 'block')).toBe('kicked');
     expect(t.sent).toEqual([
-      { serverId: 'afg', cmd: { action: 'kick', target: 'abc', reason: 'Kicked by the chat filter. Please keep chat clean.' } },
+      { serverId: 'afg', cmd: { action: 'kick', targetUcid: 'abc', reason: 'Kicked by the chat filter. Please keep chat clean.' } },
     ]);
     expect(t.infractions.at(-1)?.detail).toBe('Message hidden (3 in the last hour, 5 today): kicked');
     expect(t.alerts).toHaveLength(1);
@@ -109,7 +109,7 @@ describe('ChatFilterEnforcer', () => {
     t.enforcer.handleFiltered('afg', 'AFG', ghost, 'censor');
     expect(t.enforcer.handleFiltered('afg', 'AFG', ghost, 'censor')).toBe('banned');
     expect(t.bans).toEqual([['abc', 'Ghost', 'Chat filter: 2 filtered messages in a day', 12]]);
-    expect(t.broadcasts).toEqual([{ action: 'ban_ucid', ucid: 'abc', reason: 'Chat filter: 2 filtered messages in a day' }]);
+    expect(t.broadcasts).toEqual([{ action: 'ban_ucid', ucid: 'abc', expiresAt: expect.any(Number), reason: 'Chat filter: 2 filtered messages in a day' }]);
     expect(t.enforcer.handleFiltered('afg', 'AFG', ghost, 'censor')).toBe('warned');
   });
 

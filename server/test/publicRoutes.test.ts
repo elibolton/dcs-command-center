@@ -13,11 +13,14 @@ const ctx = (summaries: Summary[], configs: Array<{ serverId: string; fogOfWar?:
   }) as unknown as RouteContext;
 
 describe('serversWithoutFog (public combat delay exemptions)', () => {
-  it('delays a newly connected auto server until it has had time to identify as Foothold', () => {
-    const c = ctx([{ serverId: 'new-auto', online: true, isFoothold: false }], [{ serverId: 'new-auto' }]);
-    expect(serversWithoutFog(c, 1_000_000)).toEqual([]);
-    expect(serversWithoutFog(c, 1_010_000)).toEqual([]);
-    expect(serversWithoutFog(c, 1_031_000)).toEqual(['new-auto']);
+  it('keeps unclassified servers delayed until a plain mission is confirmed', () => {
+    const summary: Summary = { serverId: 'new-auto', online: true };
+    const c = ctx([summary], [{ serverId: 'new-auto' }]);
+    expect(serversWithoutFog(c)).toEqual([]);
+    summary.isFoothold = false;
+    expect(serversWithoutFog(c)).toEqual(['new-auto']);
+    summary.isFoothold = undefined;
+    expect(serversWithoutFog(c)).toEqual([]);
   });
 
   it('never exempts a Foothold server on auto, and always exempts fog set off', () => {
@@ -28,8 +31,7 @@ describe('serversWithoutFog (public combat delay exemptions)', () => {
       ],
       [{ serverId: 'fh' }, { serverId: 'off', fogOfWar: 'off' }]
     );
-    expect(serversWithoutFog(c, 2_000_000)).toEqual(['off']);
-    expect(serversWithoutFog(c, 9_000_000)).toEqual(['off']);
+    expect(serversWithoutFog(c)).toEqual(['off']);
   });
 
   it('treats servers that are not live by their setting alone', () => {

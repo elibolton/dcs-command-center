@@ -1,6 +1,8 @@
+import { useContext } from 'react';
+import { DisplayContext, altitude, speed } from '../lib/display';
 import { Crosshair, Locate, Target, X } from 'lucide-react';
 import { LaserSpot, UnitState, WeaponState } from '../types';
-import { formatMgrs, haversineDistanceNm, metersToFeet, msToKnots, msToMachApprox } from '../lib/geo';
+import { formatMgrs, haversineDistanceNm, msToMachApprox } from '../lib/geo';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 
 interface WeaponInspectorProps {
@@ -35,6 +37,7 @@ export function WeaponInspector({
   onSelectUnit,
   onClose,
 }: WeaponInspectorProps) {
+  const display = useContext(DisplayContext);
   const dialogRef = useDialogFocus<HTMLElement>(onClose);
   const target = w.tgt ? units.get(w.tgt) : undefined;
   const launcherUnit = [...units.values()].find((u) => u.name === w.launcher || u.player === w.launcher);
@@ -93,12 +96,12 @@ export function WeaponInspector({
         <div className="mt-3 grid grid-cols-3 gap-2 text-center">
           <div className="rounded-lg bg-slate-900/70 p-2 ring-1 ring-slate-800">
             <div className="text-[11px] uppercase text-slate-500">Alt MSL</div>
-            <div className="font-mono text-sm font-bold text-slate-100">{metersToFeet(w.alt).toLocaleString()}</div>
-            <div className="font-mono text-[11px] text-slate-400">ft</div>
+            <div className="font-mono text-sm font-bold text-slate-100">{altitude(w.alt, display.metric)}</div>
+            <div className="font-mono text-[11px] text-slate-400">MSL</div>
           </div>
           <div className="rounded-lg bg-slate-900/70 p-2 ring-1 ring-slate-800">
             <div className="text-[11px] uppercase text-slate-500">Speed</div>
-            <div className="font-mono text-sm font-bold text-slate-100">{msToKnots(totalSpd)}</div>
+            <div className="font-mono text-sm font-bold text-slate-100">{speed(totalSpd, display.metric)}</div>
             <div className="font-mono text-[11px] text-slate-400">M{msToMachApprox(totalSpd, w.alt)}</div>
           </div>
           <div className="rounded-lg bg-slate-900/70 p-2 ring-1 ring-slate-800">

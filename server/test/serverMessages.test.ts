@@ -86,8 +86,8 @@ describe('ServerMessenger welcome', () => {
     const { messenger, sent, advance } = setup({ ...EMPTY, welcome });
     messenger.playerReady('afg', { name: 'Ghost', ucid: 'ABC' });
     expect(sent).toEqual([
-      { serverId: 'afg', cmd: { action: 'send_chat_to', target: 'abc', message: 'Welcome back Ghost' } },
-      { serverId: 'afg', cmd: { action: 'send_chat_to', target: 'abc', message: 'Server: Foothold AFG' } },
+      { serverId: 'afg', cmd: { action: 'send_chat_to', targetUcid: 'abc', message: 'Welcome back Ghost' } },
+      { serverId: 'afg', cmd: { action: 'send_chat_to', targetUcid: 'abc', message: 'Server: Foothold AFG' } },
     ]);
     messenger.playerReady('afg', { name: 'Ghost', ucid: 'abc' });
     expect(sent).toHaveLength(2);

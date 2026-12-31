@@ -13,7 +13,10 @@ import { TERRAIN_EXAGGERATION } from './view3d';
  * CPU, so icons don't jitter from float32 precision when zoomed in.
  */
 
+import { placeLabels, type ProjectedLabel } from './labelPlacement';
+
 export interface FloatItem {
+  priority?: number;
   id: string;
   kind: 'unit' | 'weapon';
   lon: number;
@@ -158,6 +161,8 @@ export class Air3dLayer implements maplibregl.CustomLayerInterface {
   private screen: Array<{ id: string; kind: FloatItem['kind']; x: number; y: number; r: number }> = [];
 
   private labelBox?: HTMLDivElement;
+  private measure?: CanvasRenderingContext2D;
+  private widths = new Map<string,number>();
   private labelEls = new Map<string, HTMLDivElement>();
 
   public setData(items: FloatItem[], trails: FloatTrail[], labelHalo: string): void {
@@ -361,6 +366,11 @@ export class Air3dLayer implements maplibregl.CustomLayerInterface {
     const atlas = this.atlas!;
     const screen: Air3dLayer['screen'] = [];
     const seen = new Set<string>();
+    const labels:ProjectedLabel[]=[];
+    const byKey=new Map<string,FloatItem>();
+    this.measure ??= document.createElement('canvas').getContext('2d') ?? undefined;
+    if (this.measure) this.measure.font='600 12px "Open Sans",system-ui,sans-serif';
+    if(this.widths.size>4096) this.widths.clear();
     this.items.forEach((it, i) => {
       const [x, y, z] = this.rel[i] ?? [0, 0, 0];
       const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
@@ -372,21 +382,37 @@ export class Air3dLayer implements maplibregl.CustomLayerInterface {
       const half = ((atlas.cssSize[it.icon] ?? 24) * it.scale) / 2;
       screen.push({ id: it.id, kind: it.kind, x: px, y: py, r: Math.max(10, half) });
       if (!it.label || px < -200 || px > w + 200 || py < -100 || py > h + 100) return;
-      seen.add(it.id);
-      let el = this.labelEls.get(it.id);
+      const id=it.kind+':'+it.id;
+      const lines=it.label.split('\n');
+      const max=Math.max(...lines.map(line=>{
+        let width=this.widths.get(line);
+        if(width===undefined) {
+          width=this.measure?.measureText(line).width ?? line.length*12;
+          this.widths.set(line,width);
+        }
+        return width;
+      }));
+      labels.push({id,x:px,y:py,offset:half+3,width:Math.ceil(max)+10,height:lines.length*15+6,
+        priority:it.selected?0:it.priority??4});
+      byKey.set(id,it);
+    });
+    for(const [id,box] of placeLabels(labels,w,h)) {
+      const it=byKey.get(id)!;
+      seen.add(id);
+      let el = this.labelEls.get(id);
       if (!el) {
         el = document.createElement('div');
         el.style.cssText =
-          'position:absolute;left:0;top:0;white-space:pre;text-align:center;font:600 10.5px/1.25 "Open Sans",system-ui,sans-serif;will-change:transform;';
+          'position:absolute;left:0;top:0;white-space:pre;text-align:center;font:600 12px/1.25 "Open Sans",system-ui,sans-serif;will-change:transform;';
         this.labelBox?.appendChild(el);
-        this.labelEls.set(it.id, el);
+        this.labelEls.set(id, el);
       }
-      if (el.textContent !== it.label) el.textContent = it.label;
+      if (el.textContent !== it.label) el.textContent = it.label!;
       el.style.color = it.labelColor ?? '#e2e8f0';
       const halo = this.labelHalo;
       el.style.textShadow = `0 0 2px ${halo}, 0 0 2px ${halo}, 0 0 3px ${halo}`;
-      el.style.transform = `translate(${px}px, ${py + half + 3}px) translateX(-50%)`;
-    });
+      el.style.transform = `translate(${box.left+5}px, ${box.top+3}px)`;
+    }
     for (const [id, el] of this.labelEls) {
       if (!seen.has(id)) {
         el.remove();

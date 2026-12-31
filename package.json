@@ -1,6 +1,6 @@
 {
   "name": "dcs-command-center",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Live F10 Moving Map, Leka's Foothold Campaign Dashboard, Persistent SQLite Pilot Stats, Windows Dedicated Server Manager, and Discord Bot for DCS World.",
   "license": "MIT",
   "private": true,
@@ -16,11 +16,14 @@
   "scripts": {
     "dev": "concurrently -k -n SERVER,WEB -c cyan,green \"MOCK_DCS=true npm run dev -w server\" \"npm run dev -w web\"",
     "dev:live": "concurrently -k -n SERVER,WEB -c cyan,green \"MOCK_DCS=false npm run dev -w server\" \"npm run dev -w web\"",
-    "build": "npm run build -w server && npm run build -w web",
+    "build": "node deploy/build-revision.mjs clear && npm run build -w server && npm run build -w web && node deploy/build-revision.mjs stamp",
     "start": "npm run start -w server",
+    "migrate:dcsserverbot": "node --import tsx deploy/migrate-dcsserverbot.mjs",
+    "test:browser": "node web/e2e/journeys.cjs",
     "test": "npm run test -w server && npm run test -w web"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "concurrently": "^9.1.2",
+    "playwright-core": "^1.66.1"
   }
 }

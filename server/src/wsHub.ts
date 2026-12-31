@@ -2,7 +2,7 @@ import { Server as HttpServer, IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { filterWeapons, FogMode, FogOfWar, FogSetting, resolveFogMode, stripEventPosition } from './fogOfWar.js';
 import type { ReplayRecorder } from './replay.js';
-import { Coalition, MissionEvent, PlayerInfo, ServerDelta, ServerSnapshot, ServerSummary, WsClientMessage, WsServerMessage } from './types.js';
+import { Coalition, MissionEvent, PlayerInfo, PublicPlayer, ServerDelta, ServerSnapshot, ServerSummary, WsClientMessage, WsServerMessage } from './types.js';
 import { WorldStateManager } from './worldState.js';
 
 interface ClientMeta {
@@ -50,11 +50,18 @@ export const MAX_CLIENTS_PER_IP = 60;
 const isLoopback = (ip: string) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 
 /** The public map feed never carries UCIDs (they identify players across every DCS server). */
-function publicPlayers(players: PlayerInfo[] | undefined): PlayerInfo[] | undefined {
-  return players?.map(({ ucid: _ucid, ...rest }) => rest);
+function publicPlayers(players: PlayerInfo[] | undefined): PublicPlayer[] | undefined {
+  return players?.map(({ id, name, coalition, slot, aircraft, seatLabel, ping }) =>
+    ({ id, name, coalition, slot, aircraft, seatLabel, ping }));
 }
 
 export class WsBroadcastHub {
+  private sentBytes = 0;
+  traffic() {
+    const sentKb = Math.round(this.sentBytes / 1024);
+    this.sentBytes = 0;
+    return { sentKb, viewers: this.clients.size };
+  }
   private wss: WebSocketServer;
   private clients = new Set<ClientMeta>();
   private deltaTimer?: NodeJS.Timeout;
@@ -83,8 +90,11 @@ export class WsBroadcastHub {
     this.setup();
   }
 
-  /** Drops the fog-of-war memory kept for a server that no longer exists. */
+  /** Invalidate prior mission data on a reset or eviction, including cached reconnect snapshots. */
   public forgetServer(serverId: string): void {
+    for (const client of this.clients) {
+      if (client.subscribedServerId === serverId) client.needsSnapshot = true;
+    }
     this.fog.forget(serverId);
     this.lastFogMode.delete(serverId);
     this.snapshotCache.delete(`${serverId}|admin`);
@@ -124,7 +134,7 @@ export class WsBroadcastHub {
       });
 
       const summaries = this.state.getAllSummaries();
-      this.send(ws, { type: 'servers', servers: this.summariesFor(client, summaries) });
+      this.send(ws, { type: 'servers', ts: Date.now(), servers: this.summariesFor(client, summaries) });
 
       // Subscribe to the server the client asked for in the URL (a reconnect), else the first online one.
       // Without this a reconnecting client briefly got another server's snapshot.
@@ -220,12 +230,14 @@ export class WsBroadcastHub {
               type: 'delta',
               data: { ...delta, summary: { ...delta.summary, fogOfWar: mode }, players: publicPlayers(delta.players) },
             } satisfies WsServerMessage);
+            this.sentBytes += Buffer.byteLength(adminPayload);
             c.ws.send(adminPayload);
           } else {
             publicPayload ??= JSON.stringify({
               type: 'delta',
               data: { ...publicDelta, players: publicPlayers(publicDelta.players) },
             } satisfies WsServerMessage);
+            this.sentBytes += Buffer.byteLength(publicPayload);
             c.ws.send(publicPayload);
           }
         }
@@ -265,9 +277,10 @@ export class WsBroadcastHub {
         if (c.ws.readyState === WebSocket.OPEN && !this.dropIfDead(c) && c.ws.bufferedAmount < SLOW_CLIENT_BYTES) {
           let payload = payloads.get(c.admin);
           if (!payload) {
-            payload = JSON.stringify({ type: 'servers', servers: this.summariesFor(c, summaries) } satisfies WsServerMessage);
+            payload = JSON.stringify({ type: 'servers', ts: Date.now(), servers: this.summariesFor(c, summaries) } satisfies WsServerMessage);
             payloads.set(c.admin, payload);
           }
+          this.sentBytes += Buffer.byteLength(payload);
           c.ws.send(payload);
         }
       }
@@ -320,10 +333,10 @@ export class WsBroadcastHub {
         const inputs = this.state.getFogInputs(serverId);
         if (inputs) data = this.fog.filterSnapshot(snap, mode, inputs);
       }
-      json = JSON.stringify({ type: 'snapshot', data: { ...data, players: publicPlayers(data.players) ?? [] } });
+      json = JSON.stringify({ type: 'snapshot', ts: Date.now(), data: { ...data, players: publicPlayers(data.players) ?? [] } });
       this.snapshotCache.set(key, json);
     }
-    if (client.ws.readyState === WebSocket.OPEN) client.ws.send(json);
+    if (client.ws.readyState === WebSocket.OPEN) { this.sentBytes += Buffer.byteLength(json); client.ws.send(json); }
   }
 
   /** Adds this tick to the replay history (the recorder keeps one frame per 2 s). */
@@ -338,6 +351,7 @@ export class WsBroadcastHub {
     if (fogOn) publicWeapons = new Set(filterWeapons(inputs.weapons, inputs.units, hidden).map((w) => w.id));
     rec.record(summary.serverId, {
       missionName: summary.missionName,
+      missionSession: summary.missionSession,
       units: inputs.units,
       weapons: inputs.weapons,
       newEvents,
@@ -372,6 +386,7 @@ export class WsBroadcastHub {
   public publicSnapshot(serverId: string): ServerSnapshot | undefined {
     const snap = this.state.getSnapshot(serverId);
     if (!snap) return undefined;
+    snap.players = publicPlayers(snap.players) ?? [];
     const mode = this.fogModeFor(snap.summary);
     if (mode === 'off') return { ...snap, summary: { ...snap.summary, fogOfWar: mode } };
     const inputs = this.state.getFogInputs(serverId);

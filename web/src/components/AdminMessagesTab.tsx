@@ -116,7 +116,7 @@ export function AdminMessagesTab({ servers, authHeaders, onFlash }: AdminMessage
     );
 
   return (
-    <div className="space-y-4">
+    <div data-draft={dirty} inert={saving} aria-busy={saving} className="space-y-4">
       <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
         In any message you can use <span className="font-mono text-slate-200">{'{name}'}</span> (the player, welcome only),{' '}
         <span className="font-mono text-slate-200">{'{server}'}</span>, <span className="font-mono text-slate-200">{'{mission}'}</span>,{' '}
@@ -259,7 +259,7 @@ export function AdminMessagesTab({ servers, authHeaders, onFlash }: AdminMessage
           disabled={!dirty || saving}
           className="rounded bg-sky-500/80 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
         >
-          {dirty ? 'Save messages' : 'Saved'}
+          {saving ? 'Saving…' : dirty ? 'Save messages' : 'Saved'}
         </button>
         {dirty && (
           <button onClick={() => setConfig(JSON.parse(saved) as MessagesConfig)} className="rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200">

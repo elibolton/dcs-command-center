@@ -12,15 +12,15 @@ something carries a real risk, it says so.
   admin does it, when a player vote you switched on passes, or when you set up real-world weather. It
   keeps a copy of the original first. Mods are copied only to the servers you tick, and every file a mod
   replaces is backed up.
-- **Setup and the hook never stop or restart DCS.** A server picks up the map at its next normal
-  restart.
-- **The hook can't crash or stall DCS.** All its network calls are non-blocking, and everything it does
-  each frame is wrapped in Lua's error trap.
-- **Inside a mission, it only reads.** The one exception is admin broadcasts, shown on screen.
+- **Installing the hook does not restart DCS.** The next DCS process start loads it. Authorized
+  commands can change or restart missions, pause simulation, broadcast messages and moderate players.
+  Process controls and schedules can also stop or restart managed servers.
+- **The hook runs inside DCS.** Error handling and non-blocking sockets limit disruption. Collection
+  still takes frame time. Test busy missions on a staging server before deploying to a fleet.
 - **`MissionScripting.lua` stays stock** unless you choose to turn on Foothold saving, which is a
   separate, reversible step.
 - **Nothing runs open.** The admin console needs a password (or a one-time code on first run). Telemetry
-  and commands need a shared token. The public map can't see hidden units or player IDs.
+  and commands need a shared token. The public map omits UCIDs and Discord IDs. Server connection numbers and public profile IDs can still appear.
 
 ## What it writes, and where
 
@@ -183,13 +183,15 @@ The mod manager copies files only where you tick it, and only while DCS isn't us
 ### Telemetry and commands
 
 - Both directions carry the shared `INGEST_TOKEN`. The Command Center drops telemetry with the wrong
-  token, and the hook ignores commands with the wrong token. Example tokens are treated as unset.
+  token, and the hook ignores commands with the wrong token. Blank values and values beginning with `change-me` or `changeme` count as unset.
+  In that mode, both telemetry and commands are restricted to loopback even if `UDP_BIND` is set.
 - Packets are checked field by field before use. Malformed ones are dropped and counted.
 
 ### The public map
 
-- **Fog of war** (on by default for Foothold) is applied on the server, per connection. Hidden enemy
-  units are never sent to the browser.
+- **Fog of war** is applied on the server to public feeds. Check each server's policy before
+  sharing a link. Signed-in administrators can receive the full picture. Test the public map
+  and replay in a separate signed-out browser.
 - **Public pages never include player UCIDs or Discord IDs.** Admins see them in the console.
 - The web server sends standard security headers and compresses responses. Its file serving is
   restricted to the built web app folder.
@@ -230,7 +232,9 @@ All of it is off by default. With DCSServerBot managing the servers, it's switch
   internet, only when you use them: real-world weather asks
   aviationweather.gov for an airport code's report (nothing else is sent), and the mod manager asks
   GitHub for the releases of repositories you add.
-- Live positions and the replay are kept in memory only.
+- Owner logbooks retain route samples for 30 days. Enabling `REPLAY_ARCHIVE_MB` also
+  persists full tactical frames outside the regular backup set. Protect both databases.
+  [Staff sign-in](using.md#staff-access) uses Discord OAuth if enabled.
 - Chat and combat logs are trimmed after 90 days by default.
 
 ## What's still up to you

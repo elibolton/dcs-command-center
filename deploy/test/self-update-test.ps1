@@ -16,9 +16,40 @@ function Check([bool]$ok, [string]$what) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what" -ForegroundColor Red; $script:failed++ }
 }
 
-function Invoke-Update([string]$app) {
-    # A task name that doesn't exist, so nothing real is ever restarted
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $app "deploy\self-update.ps1") -TaskName "DCSCC-Test-NoSuchTask" | Out-Null
+# Keep real git. Stub health, build and task boundaries in the child PowerShell process.
+$driver = Join-Path $work 'driver.ps1'
+@'
+param($app, $running, $mode)
+function Invoke-RestMethod { throw 'Offline test' }
+function Invoke-WebRequest {
+    if (-not $global:liveRevision) { throw 'No response' }
+    return @{ StatusCode = 200; Content = (@{ ok = $true; revision = $global:liveRevision; udpPort = 41234; wsClients = 0; udpStats = @{} } | ConvertTo-Json) }
+}
+function npm {
+    if ($args[0] -eq 'run') {
+        [IO.File]::WriteAllText((Join-Path $app 'server\dist\revision.txt'), (& git.exe rev-parse HEAD).Trim())
+    }
+    $global:LASTEXITCODE = 0
+}
+function Start-Sleep {}
+function Get-ScheduledTask {}
+function Get-CimInstance {
+    if ($global:started) { return @{ CommandLine = (Join-Path $app 'server\dist\index.js'); ProcessId = 123 } }
+}
+function Stop-Process { $global:started = $false }
+function Start-ScheduledTask {
+    $global:started = $true
+    $head = (& git.exe rev-parse HEAD).Trim()
+    if ($mode -eq 'fail' -and $head -ne $running) { $global:liveRevision = '' }
+    else { $global:liveRevision = $head }
+}
+$global:liveRevision = $running
+& (Join-Path $app 'deploy\self-update.ps1') -TaskName 'DCSCC-Test-NoSuchTask'
+'@ | Set-Content -LiteralPath $driver
+
+function Invoke-Update([string]$app, [string]$mode = 'normal') {
+    $runtime = (Get-Process -Id $PID).Path
+    & $runtime -NoProfile -ExecutionPolicy Bypass -File $driver $app $before $mode | Out-Null
     $statusFile = Join-Path $app "data\update-status.json"
     if (-not (Test-Path $statusFile)) { return $null }
     return (Get-Content $statusFile -Raw | ConvertFrom-Json)
@@ -37,9 +68,14 @@ try {
     $app = Join-Path $work "app"
     $other = Join-Path $work "other"
     GitIn $work clone --quiet --bare $repo $origin
+    GitIn $origin update-ref refs/heads/main HEAD
+    GitIn $origin symbolic-ref HEAD refs/heads/main
     GitIn $work clone --quiet $origin $app
     GitIn $work clone --quiet $origin $other
 
+    $before = (& git.exe -C $app rev-parse HEAD).Trim()
+    New-Item -ItemType Directory -Force -Path "$app\server\dist" | Out-Null
+    [IO.File]::WriteAllText((Join-Path $app 'server\dist\revision.txt'), $before)
     # 1. Up to date
     $s = Invoke-Update $app
     Check ($null -ne $s -and $s.state -eq "up_to_date") "an install that is up to date says so (got: $($s.state))"
@@ -55,14 +91,14 @@ try {
 
     $s = Invoke-Update $app
     Check ($null -ne $s -and $s.state -eq "blocked") "a hand-edited file blocks the update (got: $($s.state))"
-    $lockDiff = (& git.exe -C $app status --porcelain -- package-lock.json)
+    $lockDiff = (& git.exe -C $app status --porcelain "--" package-lock.json)
     Check ([string]::IsNullOrWhiteSpace($lockDiff)) "package-lock.json rewritten by npm is put back"
     Check ((& git.exe -C $app rev-parse HEAD).Trim() -eq $before) "nothing was merged"
     $log = Get-Content (Join-Path $app "data\logs\self-update.log") -Raw
     Check ($log -match "restoring GitHub's copy") "the log says the lockfile was restored"
 
     # 3. No local edits, and an origin that says GitHub but holds a commit GitHub has never seen
-    GitIn $app checkout --quiet -- CONTRIBUTING.md
+    GitIn $app checkout --quiet "--" CONTRIBUTING.md
     $gitHubUrl = "https://github.com/elibolton/dcs-command-center.git"
     GitIn $app config "url.$origin.insteadOf" $gitHubUrl
     GitIn $app remote set-url origin $gitHubUrl
@@ -70,8 +106,37 @@ try {
     Check ($null -ne $s -and $s.state -eq "blocked" -and $s.message -match "Couldn't ask GitHub") "a version GitHub can't vouch for isn't installed (got: $($s.state), $($s.message))"
     Check ((& git.exe -C $app rev-parse HEAD).Trim() -eq $before) "nothing was merged then either"
 
+    GitIn $app remote set-url origin $origin
+    GitIn $app fetch origin
+    GitIn $app merge --ff-only origin/main
+    $target = (& git.exe -C $app rev-parse HEAD).Trim()
+    # Simulate reboot after fast-forward. The old process answers, then startup fails.
+    Remove-Item (Join-Path $app 'server\dist\revision.txt')
+    $s = Invoke-Update $app 'fail'
+    Check ($s.state -eq 'failed' -and $s.message -match 'Verified rollback') 'failed startup rolls back and probes the old revision'
+    Check ((& git.exe -C $app rev-parse HEAD).Trim() -eq $before) 'returned to last verified commit'
+    GitIn $app merge --ff-only origin/main
+    [IO.File]::WriteAllText((Join-Path $app 'server\dist\revision.txt'), $target)
+    $s = Invoke-Update $app
+    Check ($s.state -eq 'updated') 'stale process triggers repair even when HEAD matches origin'
+    Check ((Get-Content (Join-Path $app 'data\last-healthy.txt')) -eq $target) 'records healthy target'
+
     # Reading GitHub's answers
     . (Join-Path $repo "deploy\update-checks.ps1")
+    $envPath = Join-Path $work '.env'
+    Check ((Get-CommandCenterHealthUrl $work) -eq 'http://127.0.0.1:8080/api/health') 'default port'
+    foreach ($setting in @("PORT='8090'", 'PORT="8090"', 'PORT=8090', " PORT = '8090' # setup")) {
+        Set-Content -LiteralPath $envPath -Value $setting
+        Check ((Get-CommandCenterHealthUrl $work) -eq 'http://127.0.0.1:8090/api/health') "custom port $setting"
+    }
+    $otherService = @{ StatusCode = 200; Content = '{"ok":true}' }
+    Check (-not (Test-CommandCenterResponse $otherService $before)) 'unrelated service on 8080 is not a healthy Command Center'
+    $healthy = @{ StatusCode = 200; Content = '{"ok":true,"udpPort":41234,"wsClients":0,"udpStats":{}}' }
+    Check (-not (Test-CommandCenterResponse $healthy $before)) 'rejects missing revision'
+    $healthy.Content = $healthy.Content.Replace('"ok"', ('"revision":"' + $before + '","ok"'))
+    Check (Test-CommandCenterResponse $healthy $before) 'Command Center health response'
+    Check (-not (Test-CommandCenterResponse $healthy $target)) 'rejects stale revision'
+
     function Runs([string[]]$results, [string]$app = "github-actions") {
         $list = @($results | ForEach-Object {
             $done = $_ -ne "in_progress"

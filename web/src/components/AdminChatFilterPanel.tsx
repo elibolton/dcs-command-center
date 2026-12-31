@@ -83,7 +83,7 @@ export function AdminChatFilterPanel({ authHeaders, onFlash }: AdminChatFilterPa
   );
 
   return (
-    <div className="mt-4 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
+    <div data-draft={dirty} inert={saving} aria-busy={saving} className="mt-4 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
       <div className="mb-1 flex items-center justify-between">
         <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-violet-300">
           <MessageSquareOff className="h-3.5 w-3.5" /> Chat filter
@@ -156,7 +156,7 @@ export function AdminChatFilterPanel({ authHeaders, onFlash }: AdminChatFilterPa
           disabled={!dirty || saving}
           className="rounded bg-violet-500/80 px-3 py-1.5 font-bold text-white hover:bg-violet-500 disabled:opacity-40"
         >
-          {dirty ? 'Save chat filter' : 'Saved'}
+          {saving ? 'Saving…' : dirty ? 'Save chat filter' : 'Saved'}
         </button>
         {error && <span className="text-red-300">{error}</span>}
         <span className="text-[11px] text-slate-500">

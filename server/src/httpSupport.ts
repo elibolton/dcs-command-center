@@ -191,7 +191,24 @@ export class HttpError extends Error {
   }
 }
 
-/** decodeURIComponent that returns a 400 instead of throwing a URIError (which used to crash the process). */
+export function queryValue(url: URL, key: string): string | undefined {
+  const values = url.searchParams.getAll(key);
+  if (!values.length) return undefined;
+  const value = values[0].trim();
+  if (values.length !== 1 || !value || /[\u0000-\u001f\ufffd]/.test(value)) throw new HttpError(400, `Invalid ${key}`);
+  return value;
+}
+
+export function queryInt(url: URL, key: string, fallback: number, min: number, max: number): number {
+  const raw = queryValue(url, key);
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < min || n > max) {
+    throw new HttpError(400, `${key} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
 export function decodeParam(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -221,6 +238,8 @@ export function readRawBody(req: http.IncomingMessage, maxBytes = 150 * 1024 * 1
  * A request's JSON object. No body at all counts as {}; anything broken is refused, because routes that
  * save settings would otherwise fill in defaults and wipe what was saved.
  */
+import { noteRequest, noteResponse } from './actionHistory.js';
+
 export async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const text = (await readRawBody(req, 2 * 1024 * 1024)).toString('utf8').trim();
   if (!text) return {};
@@ -233,10 +252,12 @@ export async function readJsonBody(req: http.IncomingMessage): Promise<Record<st
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new HttpError(400, 'The request must be a JSON object. Nothing was changed.');
   }
+  noteRequest(req, parsed as Record<string, unknown>);
   return parsed as Record<string, unknown>;
 }
 
 export function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  noteResponse(res, body);
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
 }

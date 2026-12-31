@@ -1,4 +1,9 @@
+import { adapters } from '../campaigns.js';
+import { parseDailyRestart } from '../calendar.js';
+import { validBanHours } from '../database.js';
+import { confirmed } from '../actionConfirmation.js';
 
+import { resolvePlayer } from '../playerTarget.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -6,8 +11,9 @@ import path from 'node:path';
 import { readDcsServerSettings } from '../dcsSettingsReader.js';
 import { ServerLiveDetails, ServerSnapshot } from '../types.js';
 import { isFogSetting } from '../fogOfWar.js';
-import { HttpError, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
+import { HttpError, queryValue, queryInt, decodeParam, readJsonBody, readRawBody, sendJson } from '../httpSupport.js';
 import { hookRestartNeeded } from '../hookUpdater.js';
+import {policy,setPolicy} from '../coalitions.js';
 import { MAX_SLOT_RULES, validateSlotRule } from '../slotAccess.js';
 import { CPU_PRIORITIES, CpuPriority, formatCoreList, parseCoreList } from '../cpuAffinity.js';
 import { ChatFilterConfig, DEFAULT_CHAT_FILTER, MAX_FILTER_WORDS, validateChatFilter } from '../chatFilter.js';
@@ -93,6 +99,14 @@ export async function handleAdminRoutes(
       return sendJson(res, 401, { ok: false, error: 'Admin authentication required' });
     }
 
+    const requireServer = (value: unknown, allowTelemetry = false) => {
+      if (typeof value !== 'string' || !value.trim()) throw new HttpError(400, 'serverId required');
+      if (!serverManager.getConfigs().some(c => c.serverId === value) && !(allowTelemetry && state.getSummary(value))) {
+        throw new HttpError(404, 'Unknown server');
+      }
+      return value;
+    };
+
     if (p === '/api/admin/logout' && method === 'POST') {
       const auth = req.headers.authorization ?? '';
       if (auth.startsWith('Bearer ')) db.deleteAdminSession(hashToken(auth.slice(7).trim()));
@@ -100,22 +114,158 @@ export async function handleAdminRoutes(
       return sendJson(res, 200, { ok: true });
     }
 
-    // Online players WITH UCIDs (the public map feed omits them)
+    if (p === '/api/admin/history' && method === 'GET') {
+      const q = queryValue(url, 'q') ?? '';
+      if (q.length > 120) throw new HttpError(400, 'Search text too long');
+      const current = db.sessionLabel(hashToken((req.headers.authorization ?? '').slice(7).trim()));
+      return sendJson(res, 200, { current, sessions: db.sessions(), actions: db.history.list(q) });
+    }
+
+    if (p === '/api/admin/sessions' && method === 'DELETE') {
+      const { id } = await readJsonBody(req);
+      if (typeof id !== 'string' || !/^[a-f0-9]{24}$/.test(id)) throw new HttpError(400, 'Invalid session');
+      const ok = db.revokeSession(id);
+      ctx.wsHub.recheckAdmins();
+      return sendJson(res, ok ? 200 : 404, { ok });
+    }
+
+    if (p==='/api/admin/campaigns' && method==='GET') {
+      const server=requireServer(queryValue(url,'serverId'),true);
+      res.setHeader('Cache-Control','private, no-store');
+      const id=queryValue(url,'id');
+      if(id) {
+        const data=db.campaigns.history(server,id,queryInt(url,'before',Number.MAX_SAFE_INTEGER,1,Number.MAX_SAFE_INTEGER));
+        if(!data) throw new HttpError(404,'Unknown campaign');
+        return sendJson(res,200,data);
+      }
+      const snap=state.getSnapshot(server);
+      const sources=Object.entries(adapters).map(([name,a])=>({name,features:a.features,manual:a.manual,
+        available:!!(snap?.summary.online && snap.summary.missionSession!=null && (a.manual||a.read(snap)))}));
+      return sendJson(res,200,{campaigns:db.campaigns.list(server),session:snap?.summary.missionSession,
+        mission:snap?.summary.missionName,sources});
+    }
+    if (p==='/api/admin/campaigns' && method==='POST') {
+      const {action,id,name,source,serverId,session,captures}=await readJsonBody(req);
+      if(!isAdminAuthorized(req)) throw new HttpError(401,'Owner session expired');
+      const server=requireServer(serverId,true);
+      if(action==='import' && typeof id==='string' && Array.isArray(captures)){
+        const snap=state.getSnapshot(server);
+        if(snap&&session===snap.summary.missionSession&&db.campaigns.active(server)?.id===id&&
+          db.campaigns.sample(server,snap,Date.now(),captures))return sendJson(res,200,{ok:true});
+        throw new HttpError(409,'Check the active mission and capture records before importing.');
+      }
+      if(action==='enroll' && typeof source==='string' && typeof name==='string') {
+        const snap=state.getSnapshot(server);
+        if(snap && session===snap.summary.missionSession && db.campaigns.create(server,name,source,snap,Date.now(),captures))
+          return sendJson(res,200,{ok:true});
+      }
+      if(typeof id==='string' && ((action==='archive' && db.campaigns.close(server,id)) ||
+        (action==='milestone' && typeof name==='string' && db.campaigns.mark(server,id,name))))
+        return sendJson(res,200,{ok:true});
+      throw new HttpError(409,'Campaign or mission changed. Refresh the timeline.');
+    }
+    if (p==='/api/admin/debriefs' && method==='GET') {
+      const id=requireServer(queryValue(url,'serverId'),true);
+      res.setHeader('Cache-Control','private, no-store');
+      if(!url.searchParams.has('session')) return sendJson(res,200,{missions:db.debrief.list(id)});
+      const report=db.debrief.report(id,queryInt(url,'session',-1,0,Number.MAX_SAFE_INTEGER));
+      if(!report) throw new HttpError(404,'Mission not found');
+      return sendJson(res,200,report);
+    }
+    if (p==='/api/admin/recordings' && method==='GET') {
+      const id=requireServer(queryValue(url,'serverId'),true);
+      res.setHeader('Cache-Control','no-store');
+      return sendJson(res,200,ctx.recorder.archive?.list(id) ?? {enabled:false,records:[]});
+    }
+    if (p==='/api/admin/recordings' && method==='DELETE') {
+      const {serverId,id}=await readJsonBody(req);
+      if(!isAdminAuthorized(req)) throw new HttpError(401,'Owner session expired');
+      if(typeof serverId!=='string'||typeof id!=='string'||!ctx.recorder.archive?.remove(serverId,id))
+        throw new HttpError(404,'Recording unavailable');
+      return sendJson(res,200,{ok:true});
+    }
+
+    if (p === '/api/admin/flights/passes' && method === 'POST') {
+      const body=await readJsonBody(req);
+      if (!isAdminAuthorized(req)) throw new HttpError(401,'Session expired');
+      const server=requireServer(body.serverId,true);
+      const actor=db.sessionLabel(hashToken((req.headers.authorization??'').slice(7).trim()));
+      if(!db.pilotTime.recordPass(server,actor,body))
+        throw new HttpError(409,'Check the pass time, landing, grade and wire. Only one entry per flight and timestamp is allowed.');
+      return sendJson(res,200,{ok:true});
+    }
+
+    if (p === '/api/admin/flights/passes' && method === 'GET') {
+      const server=requireServer(queryValue(url,'serverId'),true);
+      res.setHeader('Cache-Control','private, no-store');
+      const records=ctx.recorder.archive?.list(server).records??[];
+      const flights=db.pilotTime.greenieBoard(server).map(pass=>{
+        const recording=records.find(r=>r.session===pass.mission && Number(r.started)<=Number(pass.at) && Number(r.ended)>=Number(pass.at));
+        return {...pass,archive:recording?.id};
+      });
+      return sendJson(res,200,{flights});
+    }
+
+    if (p === '/api/admin/flights/rescues' && method === 'POST') {
+      const { serverId, flight, takeoff, revision, rescues }=await readJsonBody(req);
+      if (!isAdminAuthorized(req)) throw new HttpError(401,'Session expired');
+      const server=requireServer(serverId,true);
+      if (typeof flight!=='number' || typeof takeoff!=='number' || typeof revision!=='number' ||
+          typeof rescues!=='number' || ![flight,takeoff,revision,rescues].every(Number.isSafeInteger) ||
+          rescues<0 || rescues>100) throw new HttpError(400,'Enter a rescue count from 0 to 100');
+      const ok=db.pilotTime.recordRescues(server,flight,takeoff,revision,rescues);
+      return sendJson(res,ok?200:409,{ok,error:ok?undefined:'Flight changed or still open. Refresh the logbook.'});
+    }
+
+    if (p === '/api/admin/flights' && method === 'GET') {
+      const server = requireServer(queryValue(url, 'serverId'), true);
+      const before = queryInt(url, 'before', Number.MAX_SAFE_INTEGER, 1, Number.MAX_SAFE_INTEGER);
+      return sendJson(res, 200, { flights: db.pilotTime.flights(server, before) });
+    }
+
+    if (p === '/api/admin/health-history' && method === 'GET') {
+      const id = requireServer(queryValue(url, 'serverId'), true);
+      return sendJson(res, 200, { samples: db.health.list(id, queryInt(url, 'limit', 180, 1, 1440)) });
+    }
+
+    if (p === '/api/admin/discord/subscriptions' && method === 'POST') {
+      const {key,enabled}=await readJsonBody(req);
+      if (typeof key!=='string' || typeof enabled!=='boolean' || !discordBot.setSubscription(key,enabled))
+        throw new HttpError(400,'Unknown alert subscription');
+      return sendJson(res,200,{ok:true});
+    }
+
+    if (p === '/api/admin/discord/preview' && method === 'GET') {
+      const server = requireServer(queryValue(url,'serverId'),true);
+      res.setHeader('Cache-Control','private, no-store');
+      const card = await discordBot.previewStatus(server);
+      if (!card) throw new HttpError(404,'Waiting for server telemetry.');
+      return sendJson(res,200,card);
+    }
+    if (p === '/api/admin/discord/test' && method === 'POST') {
+      const { channelId, purpose } = await readJsonBody(req);
+      if (typeof channelId !== 'string' || typeof purpose !== 'string') throw new HttpError(400, 'Choose a configured destination');
+      const ok = await discordBot.testDestination(purpose, channelId);
+      return sendJson(res, ok ? 200 : 400, { ok, detail: ok ? 'Test sent' : 'Test failed. Check delivery diagnostics.' });
+    }
     if (p === '/api/admin/discord/channels' && method === 'GET') {
       const channels = await discordBot.listTextChannels().catch(() => []);
       return sendJson(res, 200, { ready: discordBot.getStatus().ready, channels });
     }
     if (p === '/api/admin/players' && method === 'GET') {
-      const serverId = url.searchParams.get('serverId') || '';
+      const serverId = requireServer(queryValue(url, 'serverId'), true);
       return sendJson(res, 200, { players: state.getSnapshot(serverId)?.players ?? [] });
     }
 
     if (p === '/api/admin/overview' && method === 'GET') {
-      const serverId = url.searchParams.get('serverId') || undefined;
+      const serverId = queryValue(url, 'serverId');
       const simFpsByServer: Record<string, number> = {};
       const serverDetailsById: Record<string, ServerLiveDetails> = {};
       // `sections` lets the console poll only what the open tab shows (no parameter: everything)
-      const sectionsParam = url.searchParams.get('sections');
+      const sectionsParam = queryValue(url, 'sections');
+      if (sectionsParam?.split(',').some(s => !['servers','missions','moderation','slots','messages','weather','mods','logs','discord','health','history','flights','timeline','training','rules'].includes(s))) {
+        throw new HttpError(400, 'Unknown overview section');
+      }
       const want = (k: string) => !sectionsParam || sectionsParam.split(',').includes(k);
       // Live server cards read each server's settings file: only for the Servers tab
       if (want('servers')) {
@@ -173,16 +323,16 @@ export async function handleAdminRoutes(
           return { ...m, hookFile, hookRestartNeeded: hookRestartNeeded(hookFile, m.startedAt) };
         }),
         simFpsByServer,
-        discord: discordBot.getStatus(),
+        discord: { ...discordBot.getStatus(), ...(want('discord') ? discordBot.destinations() : {}), delivery: discordBot.getDeliveryHealth() },
         // Who starts, stops and updates DCS, and what starts an in-game chat command
         processControl: serverManager.externalControl ? 'dcsserverbot' : 'command_center',
         chatPrefix: moderation.commandPrefix,
         counts: { ...listCounts, backups: backupCount(backupManager) },
         ...(want('servers')
-          ? { serverDetailsById, schedules: scheduler.listStatuses(), chat: db.getRecentChat(80, serverId) }
+          ? { serverDetailsById, recentActions: db.history.recent(), schedules: scheduler.listStatuses(), chat: db.getRecentChat(80, serverId) }
           : {}),
         ...(want('moderation')
-          ? { bans: db.listBans(), watchlist: db.listWatchlist(), infractions: db.listInfractions(40) }
+          ? { standings: db.tkStandings(), bans: db.listBans(), watchlist: db.listWatchlist(), infractions: db.listInfractions(40) }
           : {}),
         ...(want('missions') ? { backups: backupManager.listBackups() } : {}),
       });
@@ -191,13 +341,34 @@ export async function handleAdminRoutes(
     // Server lifecycle actions
     const serverActionMatch = /^\/api\/admin\/servers\/([^/]+)\/action$/.exec(p);
     if (serverActionMatch && method === 'POST') {
-      const serverId = decodeParam(serverActionMatch[1]);
+      const serverId = requireServer(decodeParam(serverActionMatch[1]));
       const body = await readJsonBody(req);
-      const action = String(body.action ?? '');
+      if (typeof body.action !== 'string') throw new HttpError(400, 'action required');
+      const action = body.action;
+      if (['toggle_autostart', 'toggle_autorestart'].includes(action) && typeof body.value !== 'boolean') {
+        throw new HttpError(400, 'value must be a boolean');
+      }
 
+      if (['stop', 'restart', 'restart_mission', 'load_mission'].includes(action)) {
+        const file = action === 'load_mission' ? String(body.missionPath ?? '') : undefined;
+        if (file !== undefined) {
+          const cfg = serverManager.getConfigs().find(c => c.serverId === serverId);
+          if (!file || !cfg || !readDcsServerSettings(cfg.savedGamesPath)?.missionList.some(m => m.fullPath === file)) {
+            return sendJson(res, 400, { ok: false, detail: 'Select a mission from the current server list.' });
+          }
+        }
+        if (!confirmed(ctx, req, res, body, action, serverId, file)) return;
+      }
       if (action === 'start') return sendJson(res, 200, await serverManager.startServer(serverId));
-      if (action === 'stop') return sendJson(res, 200, await serverManager.stopServer(serverId));
+      if (action === 'stop') {
+        const result = await serverManager.stopServer(serverId);
+        if (result.ok) scheduler.cancelPendingRestart(serverId);
+        return sendJson(res, 200, result);
+      }
       if (action === 'restart') return sendJson(res, 200, await serverManager.restartServer(serverId));
+      if (serverManager.externalControl && (action === 'toggle_autostart' || action === 'toggle_autorestart')) {
+        return sendJson(res, 409, { ok: false, detail: 'DCSServerBot controls startup and recovery.' });
+      }
       if (action === 'toggle_autostart') {
         const ok = serverManager.setAutoStart(serverId, Boolean(body.value));
         return sendJson(res, 200, {
@@ -220,18 +391,26 @@ export async function handleAdminRoutes(
         return sendJson(res, 200, { ok, detail: `Fog of war set to ${label} (saved to servers.json)` });
       }
       if (action === 'set_discord_chat') {
-        const value = body.value === null || body.value === undefined ? '' : String(body.value);
+        if (body.value !== null && typeof body.value !== 'string') throw new HttpError(400, 'Channel ID or null required');
+        const value = body.value ?? '';
         if (value && !/^\d{17,20}$/.test(value)) throw new HttpError(400, 'value must be a Discord channel ID, or empty for the shared chat channel');
+        if (value && value === process.env.DISCORD_ALERTS_CHANNEL_ID)
+          throw new HttpError(400,'Keep the private staff alerts channel separate.');
         const ok = serverManager.setDiscordChatChannel(serverId, value || null);
         return sendJson(res, 200, {
           ok,
           detail: value ? 'Chat now has its own Discord channel (saved to servers.json)' : 'Chat back on the shared Discord chat channel',
         });
       }
-      if (action === 'set_discord_log') {
-        const value = body.value === null || body.value === undefined ? '' : String(body.value);
+      if (action === 'set_discord_log' || action === 'set_discord_status') {
+        if (body.value !== null && typeof body.value !== 'string') throw new HttpError(400, 'Channel ID or null required');
+        const value = body.value ?? '';
         if (value && !/^\d{17,20}$/.test(value)) throw new HttpError(400, 'value must be a Discord channel ID, or empty to stop');
-        const ok = serverManager.setDiscordLogChannel(serverId, value || null);
+        const status = action === 'set_discord_status';
+        if (value && value === process.env.DISCORD_ALERTS_CHANNEL_ID)
+          throw new HttpError(400,'Keep the private staff alerts channel separate.');
+        const ok = serverManager.setDiscordLogChannel(serverId, value || null, status?'status':'log');
+        if (status) return sendJson(res,200,{ok,detail:value?'Status destination saved':'Using shared status destination'});
         return sendJson(res, 200, {
           ok,
           detail: value ? 'Mission log will be posted to Discord (saved to servers.json)' : 'Mission log no longer posted to Discord',
@@ -247,14 +426,14 @@ export async function handleAdminRoutes(
         return sendJson(res, 200, { ok, detail: `CPU set to ${where}, ${priority.replace('_', ' ')} priority (saved to servers.json)` });
       }
       if (action === 'restart_mission') {
-        return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission' }));
+        return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'restart_mission', missionSession: state.getMissionSession(serverId), expectedFile: state.getMissionFile(serverId) }));
       }
       if (action === 'load_mission') {
         return sendJson(
           res,
           200,
           await commandBridge.sendCommandAcked(serverId, {
-            action: 'load_mission',
+            action: 'load_mission', missionSession: state.getMissionSession(serverId),
             missionPath: String(body.missionPath ?? ''),
           })
         );
@@ -272,16 +451,33 @@ export async function handleAdminRoutes(
     // Scheduler APIs
     const schedMatch = /^\/api\/admin\/scheduler\/([^/]+)(?:\/([^/]+))?$/.exec(p);
     if (schedMatch && method === 'POST') {
-      const serverId = decodeParam(schedMatch[1]);
+      const serverId = requireServer(decodeParam(schedMatch[1]));
       const sub = schedMatch[2];
       if (sub === 'queue-empty-restart') {
-        return sendJson(res, 200, { ok: true, schedule: scheduler.queueRestartWhenEmpty(serverId) });
+        if (!confirmed(ctx, req, res, await readJsonBody(req), 'restart_when_empty', serverId)) return;
+        const schedule = scheduler.queueRestartWhenEmpty(serverId);
+        return sendJson(res, schedule ? 200 : 409, schedule ? { ok: true, schedule } :
+          { ok: false, detail: 'Restart request unavailable. Check server state and process control.' });
       }
       if (sub === 'cancel-restart') {
-        return sendJson(res, 200, { ok: true, schedule: scheduler.cancelPendingRestart(serverId) });
+        const schedule = scheduler.cancelPendingRestart(serverId);
+        return sendJson(res, schedule ? 200 : 409, schedule ? { ok: true, schedule } :
+          { ok: false, detail: 'Restart request unavailable. Check server state and process control.' });
       }
+      if (sub) throw new HttpError(404, 'Unknown schedule action');
       const body = await readJsonBody(req);
+      const { restartIntervalHours: hours, waitUntilEmpty: wait, autoUpdateHourUtc: hour } = body;
+      const daily = body.dailyRestart === undefined ? undefined : parseDailyRestart(body.dailyRestart);
+      if (body.dailyRestart != null && (!daily || (hours !== undefined && hours !== 0)))
+        throw new HttpError(400,'Choose a valid daily time, timezone, window and warning list without an interval.');
+      if ((daily === undefined && hours === undefined && wait === undefined && hour === undefined)
+        || (hours !== undefined && (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0 || hours > 168))
+        || (wait !== undefined && typeof wait !== 'boolean')
+        || (hour !== undefined && hour !== null && (typeof hour !== 'number' || !Number.isInteger(hour) || hour < -1 || hour > 23))) {
+        throw new HttpError(400, 'Expected restartIntervalHours (0–168), waitUntilEmpty (boolean) or autoUpdateHourUtc (-1, 0–23 or null)');
+      }
       const updated = scheduler.updateSchedule(serverId, {
+        dailyRestart: daily,
         restartIntervalHours:
           typeof body.restartIntervalHours === 'number' ? body.restartIntervalHours : undefined,
         waitUntilEmpty: typeof body.waitUntilEmpty === 'boolean' ? body.waitUntilEmpty : undefined,
@@ -290,7 +486,8 @@ export async function handleAdminRoutes(
             ? (body.autoUpdateHourUtc as number | null)
             : undefined,
       });
-      return sendJson(res, 200, { ok: Boolean(updated), schedule: updated });
+      if (!updated) throw new HttpError(409, 'Schedule unavailable. Check server state and process control.');
+      return sendJson(res, 200, { ok: true, schedule: updated });
     }
 
     // Mission Browser & .miz Upload APIs
@@ -310,8 +507,19 @@ export async function handleAdminRoutes(
           missions: missionManager.listMissions(serverId),
         });
       }
+      if (sub === 'playlist' && ctx.playlist) {
+        if (method === 'GET') return sendJson(res, 200, ctx.playlist.view(serverId));
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const ok = body.action === 'veto' ? ctx.playlist.veto(serverId, body.ticket)
+            : body.action === 'save' && ctx.playlist.save(serverId, body.revision, body.config);
+          if (!ok) throw new HttpError(409, 'Playlist changed or invalid. Refresh and check files, limits and rules.');
+          return sendJson(res, 200, ctx.playlist.view(serverId));
+        }
+      }
       if (sub === 'upload' && method === 'POST') {
-        const filename = url.searchParams.get('filename') || '';
+        const filename = queryValue(url, 'filename');
+        if (!filename) throw new HttpError(400, 'filename required');
         try {
           const raw = await readRawBody(req, 150 * 1024 * 1024);
           const info = missionManager.saveUploadedMission(serverId, filename, raw);
@@ -325,14 +533,21 @@ export async function handleAdminRoutes(
       }
       if (sub === 'load' && method === 'POST') {
         const body = await readJsonBody(req);
-        const filename = String(body.filename ?? '');
+        const filename = body.filename;
+        if (typeof filename !== 'string' || !filename.trim()) throw new HttpError(400, 'filename required');
         const match = missionManager.listMissions(serverId).find((m) => m.name === filename);
         if (!match) return sendJson(res, 404, { ok: false, error: 'Mission file not found' });
+        if ('playlistTicket' in body) {
+          const plan = ctx.playlist?.view(serverId);
+          if (!plan?.ticket || plan.ticket !== body.playlistTicket || plan.next !== filename)
+            throw new HttpError(409, 'Mission or recommendation changed. Refresh the playlist.');
+        }
+        if (!confirmed(ctx, req, res, body, 'load_mission', serverId, match.fullPath)) return;
         const cmdRes = await commandBridge.sendCommandAcked(serverId, {
-          action: 'load_mission',
+          action: 'load_mission', missionSession: state.getMissionSession(serverId),
           missionPath: match.fullPath,
         });
-        return sendJson(res, 200, { ok: cmdRes.ok, detail: `Loading ${match.name} (${cmdRes.detail})` });
+        return sendJson(res, 200, { ...cmdRes, detail: `${match.name} — ${cmdRes.detail}` });
       }
     }
 
@@ -375,8 +590,8 @@ export async function handleAdminRoutes(
     // Live dcs.log Tailer API
     const logMatch = /^\/api\/admin\/logs\/([^/]+)$/.exec(p);
     if (logMatch && method === 'GET') {
-      const serverId = decodeParam(logMatch[1]);
-      const lines = Math.min(400, Math.max(20, Number(url.searchParams.get('lines')) || 180));
+      const serverId = requireServer(decodeParam(logMatch[1]));
+      const lines = queryInt(url, 'lines', 180, 20, 400);
       return sendJson(res, 200, logTailer.getTail(serverId, lines));
     }
 
@@ -397,13 +612,15 @@ export async function handleAdminRoutes(
     }
 
     if (p === '/api/admin/dcs-update' && method === 'POST') {
+      if (serverManager.externalControl) return sendJson(res, 409, { ok: false, detail: 'Use DCSServerBot to update DCS.' });
       if (serverManager.getHostTelemetry().dcsUpdating) {
         return sendJson(res, 409, { ok: false, detail: 'DCS update is already in progress.' });
       }
+      if (!confirmed(ctx, req, res, await readJsonBody(req), 'update')) return;
       // The updater runs for minutes; respond now and report the outcome via lifecycle/Discord alerts.
-      void serverManager
-        .runDcsUpdater()
-        .then((r) => void discordBot.sendAlert(`${r.ok ? '✅' : '❌'} DCS Update`, r.detail, r.ok ? 0x22c55e : 0xef4444))
+      const update = serverManager.runDcsUpdater();
+      if (!serverManager.getHostTelemetry().dcsUpdating) return sendJson(res, 409, await update);
+      void update.then((r) => void discordBot.sendAlert(`${r.ok ? '✅' : '❌'} DCS Update`, r.detail, r.ok ? 0x22c55e : 0xef4444))
         .catch((err) => console.error('[ServerManager] DCS update failed:', err));
       return sendJson(res, 200, {
         ok: true,
@@ -413,19 +630,23 @@ export async function handleAdminRoutes(
 
     if (p === '/api/admin/chat' && method === 'POST') {
       const body = await readJsonBody(req);
-      const serverId = String(body.serverId ?? '');
-      const message = String(body.message ?? '').trim();
+      const serverId = requireServer(body.serverId);
+      if (typeof body.message !== 'string' || (body.broadcast !== undefined && typeof body.broadcast !== 'boolean')
+        || (body.author !== undefined && typeof body.author !== 'string')) throw new HttpError(400, 'Invalid chat message or broadcast flag');
+      const message = body.message.trim();
       const author = String(body.author ?? 'Admin');
       const broadcast = Boolean(body.broadcast);
       if (!serverId || !message) {
         return sendJson(res, 400, { ok: false, error: 'serverId and message required' });
       }
       const formatted = `[Admin] ${author}: ${message}`;
-      const resCmd = commandBridge.sendCommand(serverId, {
+      const resCmd = await commandBridge.sendCommandAcked(serverId, {
+        missionSession: state.getMissionSession(serverId),
         action: broadcast ? 'broadcast' : 'send_chat',
         message: formatted,
         duration: 15,
       });
+      if (!resCmd.ok || !resCmd.acked) return sendJson(res,200,{...resCmd,ok:false,error:resCmd.detail});
       const saved = db.addChatMessage({
         serverId,
         source: 'web',
@@ -433,51 +654,156 @@ export async function handleAdminRoutes(
         coalition: 'blue',
         message,
       });
-      return sendJson(res, 200, { ok: resCmd.ok, detail: resCmd.detail, message: saved });
+      return sendJson(res, 200, { ...resCmd, message: saved });
     }
 
-    if (p === '/api/admin/kick' && method === 'POST') {
+    if ((p === '/api/admin/kick' || p === '/api/admin/spectate') && method === 'POST') {
       const body = await readJsonBody(req);
-      const serverId = String(body.serverId ?? '');
-      const target = String(body.target ?? '');
-      const reason = String(body.reason ?? 'Kicked by server admin');
-      return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'kick', target, reason }));
+      const serverId = requireServer(body.serverId);
+      if (typeof body.targetId === 'number' && Number.isSafeInteger(body.targetId)) body.targetId = String(body.targetId);
+      if ([body.targetId, body.targetName, body.targetUcid].some(v => typeof v !== 'string' || !v.trim())) {
+        throw new HttpError(400, 'Select a pilot with targetId, targetName and targetUcid');
+      }
+      const snap = state.getSnapshot(serverId);
+      const target = snap?.summary.online && resolvePlayer(snap.players, {
+        targetId: String(body.targetId ?? ''),
+        targetUcid: String(body.targetUcid ?? ''),
+        targetName: String(body.targetName ?? ''),
+      });
+      if (!target) return sendJson(res, 409, { ok: false, detail: 'Pilot changed or disconnected. Refresh the roster.' });
+      return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, {
+        action: p.endsWith('/kick') ? 'kick' : 'spectate', ...target,
+        missionSession: state.getMissionSession(serverId), reason: String(body.reason ?? 'Kicked by server admin'),
+      }));
     }
 
-    if (p === '/api/admin/spectate' && method === 'POST') {
-      const body = await readJsonBody(req);
-      const serverId = String(body.serverId ?? '');
-      const target = String(body.target ?? '');
-      return sendJson(res, 200, await commandBridge.sendCommandAcked(serverId, { action: 'spectate', target }));
+    if(p==='/api/admin/credits' && method==='GET'){
+      res.setHeader('Cache-Control','private, no-store');
+      const account=db.credits.account(queryValue(url,'pilot')??'');
+      if(!account)throw new HttpError(404,'Unknown pilot');
+      return sendJson(res,200,account);
+    }
+    if(p==='/api/admin/credits' && method==='POST'){
+      const body=await readJsonBody(req);
+      if(!isAdminAuthorized(req))throw new HttpError(401,'Session expired');
+      const actor=db.sessionLabel(hashToken((req.headers.authorization??'').slice(7).trim()));
+      if(!db.credits.post(actor,body))throw new HttpError(409,'Check the amount and balance. Refresh the account before retrying.');
+      void slotAccess.sync();
+      return sendJson(res,200,{ok:true});
+    }
+
+    if(p==='/api/admin/training' && method==='GET'){
+      res.setHeader('Cache-Control','private, no-store');
+      const squad=queryValue(url,'squad'),pilot=queryValue(url,'pilot'),server=queryValue(url,'serverId')??'';
+      if(squad)return sendJson(res,200,db.training.roster(squad));
+      if(pilot){
+        const career=db.training.career(pilot);
+        if(!career) throw new HttpError(404,'Unknown pilot');
+        return sendJson(res,200,career);
+      }
+      if(url.searchParams.has('season')){
+        const year=queryInt(url,'season',0,0,9999);
+        return sendJson(res,200,{board:db.training.board(server,year,queryValue(url,'campaign')??''),
+          campaigns:db.campaigns.list(server)});
+      }
+      return sendJson(res,200,db.training.index((queryValue(url,'q')??'').slice(0,100)));
+    }
+    if(p==='/api/admin/training' && method==='POST'){
+      const body=await readJsonBody(req);
+      if(!isAdminAuthorized(req)) throw new HttpError(401,'Session expired');
+      const actor=db.sessionLabel(hashToken((req.headers.authorization??'').slice(7).trim()));
+      if(body.action==='sync' && typeof body.squad==='string'){
+        const count=await db.training.sync(body.squad,id=>discordBot.fetchMemberRoleIds(id),
+          ()=>isAdminAuthorized(req)&&!res.destroyed);
+        if(count===undefined) throw new HttpError(409,'Discord roles unavailable or links changed. Roster preserved.');
+        return sendJson(res,200,{ok:true,count});
+      }
+      if(!db.training.change(actor,body)) throw new HttpError(409,'Check the squadron, instructor and record. Refresh before retrying.');
+      return sendJson(res,200,{ok:true});
+    }
+
+    if(p==='/api/admin/cases' && method==='GET') {
+      res.setHeader('Cache-Control','private, no-store');
+      return sendJson(res,200,db.cases.list(queryInt(url,'before',Number.MAX_SAFE_INTEGER,1,Number.MAX_SAFE_INTEGER)));
+    }
+    if(p==='/api/admin/cases' && method==='POST') {
+      const {action,id,decision,source,records}=await readJsonBody(req);
+      if(!isAdminAuthorized(req)) throw new HttpError(401,'Owner session expired');
+      if(action==='stage' && typeof source==='string' && Array.isArray(records)){
+        const count=db.cases.stage(source,records);
+        if(count===undefined) throw new HttpError(400,'Check source, duplicate UCIDs, fields and expiries (up to 90 days).');
+        return sendJson(res,200,{ok:true,count});
+      }
+      const actor=db.sessionLabel(hashToken((req.headers.authorization??'').slice(7).trim()));
+      if(action!=='decide'||typeof id!=='number'||typeof decision!=='string'||!db.cases.decide(id,actor,decision))
+        throw new HttpError(409,'Case unavailable, decision invalid or existing ban present. Refresh before retrying.');
+      if(decision==='Enforce fleet ban') commandBridge.syncBans(db.getBanSync());
+      return sendJson(res,200,{ok:true});
+    }
+
+    if (p === '/api/admin/teamkills/clear' && method === 'POST') {
+      const { id, points, updated, reason } = await readJsonBody(req);
+      if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id) ||
+          typeof points !== 'number' || !Number.isSafeInteger(points) || points < 1 ||
+          typeof updated !== 'number' || !Number.isSafeInteger(updated) ||
+          typeof reason !== 'string' || !['Appeal accepted','Incorrect attribution','Administrative reset'].includes(reason)) {
+        throw new HttpError(400, 'Review the current standing and choose a reason.');
+      }
+      const actor = db.sessionLabel(hashToken((req.headers.authorization ?? '').slice(7).trim()));
+      const ucid = db.clearTk(id, points, updated, actor, reason);
+      if (!ucid) throw new HttpError(409, 'Standing changed. Review the latest points.');
+      moderation.forgetPendingPenalties(ucid);
+      return sendJson(res, 200, {ok:true});
     }
 
     // Bans (Permanent & Temporary)
     if (p === '/api/admin/bans' && method === 'POST') {
       const body = await readJsonBody(req);
-      const ucid = String(body.ucid ?? '').trim();
+      const ucid = typeof body.ucid === 'string' ? body.ucid.trim().toLowerCase() : '';
+      if (!ucid) throw new HttpError(400, 'ucid required');
       const playerName = String(body.playerName ?? '').trim();
       const reason = String(body.reason ?? 'Banned by admin').trim();
-      const durationHours =
-        typeof body.durationHours === 'number' && body.durationHours > 0 ? body.durationHours : null;
-      if (!ucid) return sendJson(res, 400, { ok: false, error: 'ucid required' });
-      const ban = db.addBan(ucid, playerName, reason, 'WebAdmin', durationHours);
-      commandBridge.broadcastToAll({ action: 'ban_ucid', ucid, reason });
+      const duration = body.permanent === true && body.durationHours == null ? null : body.durationHours;
+      if ((body.permanent !== undefined && typeof body.permanent !== 'boolean')
+        || (body.permanent === true ? duration !== null : !validBanHours(duration))) {
+        throw new HttpError(400, 'Provide positive durationHours or select permanent, never both');
+      }
+      const ban = db.addBan(ucid, playerName, reason, 'WebAdmin', duration as number | null);
+      commandBridge.broadcastToAll({ action: 'ban_ucid', ucid, reason, expiresAt: ban.expiresAt });
       return sendJson(res, 200, { ok: true, ban });
     }
 
     const unbanMatch = /^\/api\/admin\/bans\/([^/]+)$/.exec(p);
     if (unbanMatch && method === 'DELETE') {
-      const ucid = decodeParam(unbanMatch[1]);
+      const ucid = decodeParam(unbanMatch[1]).trim().toLowerCase();
       const removed = db.removeBan(ucid);
-      commandBridge.broadcastToAll({ action: 'unban_ucid', ucid });
+      if (removed) commandBridge.broadcastToAll({ action: 'unban_ucid', ucid });
       return sendJson(res, 200, { ok: removed });
     }
 
+    if(p==='/api/admin/coalitions'&&method==='POST'){
+      const body=await readJsonBody(req);
+      if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+      const id=body.serverId;
+      if(typeof id!=='string'||!serverManager.getConfigs().some(c=>c.serverId===id))throw new HttpError(400,'Unknown server');
+      if(body.disable!==true){
+        const roles=await discordBot.listGuildRoles();
+        if(!roles||![body.red,body.blue].every(r=>roles.some(entry=>entry.id===r)))throw new HttpError(400,'Select two available roles');
+        if(!isAdminAuthorized(req))throw new HttpError(401,'Owner session expired');
+        const s=state.getSummary(id);
+        if(!s?.online||!s.coalitionSlots||s.playerCount!==0)throw new HttpError(409,'Requires an empty server with the coalition hook loaded');
+      }
+      setPolicy(db,id,body);
+      void slotAccess.sync(id);
+      db.history.record('Owner',id,state.getMissionSession(id),'Coalition slots',body.disable===true?'Disabled':'Configured');
+      return sendJson(res,200,{ok:true});
+    }
     // Reserved slots
     if (p === '/api/admin/slot-rules' && method === 'GET') {
       return sendJson(res, 200, {
         rules: db.listSlotRules(),
         allowedCounts: slotAccess.allowedCounts(),
+        sides:serverManager.getConfigs().map(c=>({id:c.serverId,policy:policy(db,c.serverId),supported:!!state.getSummary(c.serverId)?.coalitionSlots})),
         // null when the bot is off or not in exactly one server (then role ids are typed by hand)
         roles: await discordBot.listGuildRoles(),
         discord: discordBot.getStatus(),
@@ -544,11 +870,11 @@ export async function handleAdminRoutes(
     // Send one announcement now, to one server, without saving it
     if (p === '/api/admin/server-messages/announce' && method === 'POST') {
       const body = await readJsonBody(req);
-      const serverId = String(body.serverId ?? '');
-      const text = String(body.text ?? '').slice(0, 600);
-      if (!serverManager.getConfigs().some((c) => c.serverId === serverId)) {
-        return sendJson(res, 400, { ok: false, error: 'Unknown server' });
+      const serverId = requireServer(body.serverId);
+      if (typeof body.text !== 'string' || (body.onScreen !== undefined && typeof body.onScreen !== 'boolean')) {
+        throw new HttpError(400, 'Invalid announcement text or onScreen flag');
       }
+      const text = body.text.slice(0, 600);
       const lines = serverMessenger.announce(serverId, { text, onScreen: body.onScreen === true });
       if (lines.length === 0) return sendJson(res, 400, { ok: false, error: 'Nothing to send' });
       return sendJson(res, 200, { ok: true, lines });

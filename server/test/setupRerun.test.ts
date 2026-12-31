@@ -1,3 +1,5 @@
+import { parseServerSettingsLua } from '../src/dcsSettingsReader.js';
+import { DcsServerManager } from '../src/serverManager.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +35,27 @@ function payload(savedGamesPath: string, extra: Partial<SetupApplyPayload> = {})
   };
 }
 
+it('round-trips escaped Windows path segments exactly once', () => {
+  const file = String.raw`C:\nick\Saved Games\test\nevada\takeoff.miz`;
+  const lua = `missionList = { [1] = ${JSON.stringify(file)} }`;
+  expect(parseServerSettingsLua(lua).missionList[0]).toMatchObject({ fullPath: file, name: 'takeoff.miz' });
+});
+
+it('reads a Windows BOM and protects broken server files from Setup', () => {
+  const root = tmp();
+  const file = path.join(root, 'servers.json');
+  const setup = new SetupManager(root, false, root);
+  fs.writeFileSync(file, '\ufeff[{"serverId":"one","serverName":"One"}]');
+  expect(DcsServerManager.readConfigFile(file)[0].serverId).toBe('one');
+  expect(setup.discover().discoveredServers.map(s => s.suggestedServerId)).toContain('one');
+  for (const bad of ['[', '{}', '[null]']) {
+    fs.writeFileSync(file, bad);
+    expect(() => DcsServerManager.readConfigFile(file)).toThrow(/servers.json/);
+    expect(() => setup.applySetup(payload(root))).toThrow(/servers.json/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(bad);
+  }
+});
+
 describe('mergeEnvText', () => {
   it('changes only the given keys and keeps everything else, comments included', () => {
     const before = "# my notes\nPORT=8080\nFOOTHOLD_PERSISTENCE=true\nDISCORD_TOKEN='abc'\nPORT=9999\n";
@@ -42,6 +65,15 @@ describe('mergeEnvText', () => {
 });
 
 describe('re-running Setup', () => {
+  it.each([41235, 41234, -1, 65536, 4.5])('rejects a conflicting or invalid port %s before writing', commandPort => {
+    const root = tmp();
+    const sm = new SetupManager(root, false, root);
+    const config = payload(root);
+    config.servers.push({ ...config.servers[0], serverId: 'other', commandPort });
+    expect(() => sm.applySetup(config)).toThrow(/command port/);
+    expect(fs.existsSync(path.join(root, '.env'))).toBe(false);
+  });
+
   it('keeps the telemetry token, secrets and other settings unless they are changed', () => {
     const root = tmp();
     const sg = path.join(root, 'Saved Games');
@@ -64,12 +96,26 @@ describe('re-running Setup', () => {
     expect(res.warnings.some((w) => w.includes('telemetry token'))).toBe(false);
   });
 
+  it('keeps operator settings on a renamed server even if its path changes', () => {
+    const root = tmp();
+    const setup = new SetupManager(root, false, root);
+    const cfg = payload(path.join(root, 'new'), { adminPassword: 'longenough', installHooks: false });
+    cfg.servers[0].existingId = 'old';
+    setup.applySetup(cfg, [{ serverId: 'old', serverName: 'Old', savedGamesPath: path.join(root, 'old'),
+      commandPort: 41235, discordLogChannelId: '1234', fogOfWar: 'hide_blue', cpuCores: [1, 2] } as never]);
+    expect(DcsServerManager.readConfigFile(path.join(root, 'servers.json'))[0]).toMatchObject({
+      serverId: 'afg', discordLogChannelId: '1234', fogOfWar: 'hide_blue', cpuCores: [1, 2],
+    });
+  });
+
   it('makes a token on a first run, and says so when a new one replaces the old', () => {
     const root = tmp();
     const sg = path.join(root, 'Saved Games');
     fs.mkdirSync(path.join(sg, 'DCS.afg'), { recursive: true });
     const sm = new SetupManager(root, false, sg);
-    const first = sm.applySetup(payload(path.join(sg, 'DCS.afg'), { adminPassword: 'longenough' }));
+    fs.writeFileSync(path.join(root, '.env'), 'INGEST_TOKEN=change-me-example\n');
+    const first = sm.applySetup(payload(path.join(sg, 'DCS.afg'), { adminPassword: 'longenough', ingestToken: 'ChangeMe' }));
+    expect(fs.readFileSync(path.join(sg, 'DCS.afg/Scripts/Hooks/dcs-moving-map-config.lua'), 'utf8')).toContain(first.effectiveIngestToken);
     expect(first.effectiveIngestToken).toMatch(/^[0-9a-f]{40}$/);
     const second = sm.applySetup(payload(path.join(sg, 'DCS.afg'), { ingestToken: 'brand-new' }));
     expect(second.effectiveIngestToken).toBe('brand-new');
@@ -104,7 +150,7 @@ describe('re-running Setup', () => {
       fs.mkdirSync(path.join(sg, f, 'Config'), { recursive: true });
     }
     fs.writeFileSync(path.join(sg, 'DCS.afg', 'Config', 'serverSettings.lua'), settings('Afghan Ops'));
-    fs.writeFileSync(path.join(sg, 'DCS.server1', 'Config', 'serverSettings.lua'), settings('Digital Tism Simulator'));
+    fs.writeFileSync(path.join(sg, 'DCS.server1', 'Config', 'serverSettings.lua'), settings('Training Squadron West'));
     fs.writeFileSync(path.join(sg, 'DCS.server2', 'Config', 'serverSettings.lua'), settings('Foothold Ops'));
     const sm = new SetupManager(root, false, sg);
     const base = payload(path.join(sg, 'DCS.afg'));
@@ -118,10 +164,23 @@ describe('re-running Setup', () => {
     });
     const byFolder = (f: string) => sm.discover().discoveredServers.find((s) => s.folderName === f)!;
     expect(byFolder('DCS.afg').suggestedServerName).toBe('Afghanistan');
-    expect(byFolder('DCS.server1').suggestedServerName).toBe('Digital Tism Simulator');
+    expect(byFolder('DCS.server1').suggestedServerName).toBe('Training Squadron West');
     expect(byFolder('DCS.server2').suggestedServerName).toBe('Foothold Ops');
     expect(byFolder('DCS.server2').suggestedServerId).toBe('server2');
     expect(byFolder('DCS.noconfig').suggestedServerName).toBe('DCS.noconfig');
+  });
+
+  it('keeps saved startup settings through a round trip into coexistence', () => {
+    const root = tmp();
+    const sg = path.join(root, 'DCS.afg');
+    fs.mkdirSync(sg);
+    const sm = new SetupManager(root, false, root);
+    const input = payload(sg, {adminPassword: 'longenough'});
+    const first = sm.applySetup(input).managedConfigs;
+    first[0].autoStart = true;
+    const alongside = sm.applySetup({...input, alongsideDcsServerBot: true}, first).managedConfigs;
+    expect(alongside[0]).toMatchObject({autoStart: true, autoRestart: true, restartIntervalHours: 6});
+    expect(sm.applySetup(input, alongside).managedConfigs[0].autoStart).toBe(true);
   });
 
   it('with DCSServerBot running the servers, writes no restarts or DCS updates', () => {

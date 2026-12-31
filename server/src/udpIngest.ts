@@ -1,3 +1,4 @@
+import { ingestToken, ingestHost } from './ingestToken.js';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import { UdpBasePacket } from './types.js';
@@ -28,13 +29,17 @@ export class UdpIngestServer {
     private readonly state: WorldStateManager,
     private readonly options: UdpIngestOptions
   ) {
+    options.token = ingestToken(options.token);
+    options.host = ingestHost(options.token, options.host);
     // A ground-unit snapshot on a big Foothold map is ~100 datagrams in one burst; the OS default
     // receive buffer (small on Windows) drops some, and one lost part discards the whole batch.
     this.socket = dgram.createSocket({ type: 'udp4', recvBufferSize: 4 * 1024 * 1024 });
   }
 
   public setToken(token?: string): void {
-    this.options.token = token || undefined;
+    const next = ingestToken(token);
+    if (!next && this.options.host !== '127.0.0.1') throw new Error('Restart on loopback before disabling INGEST_TOKEN.');
+    this.options.token = next;
   }
 
   public start(): Promise<void> {
@@ -72,7 +77,9 @@ export class UdpIngestServer {
     }
 
     if (this.options.token && !tokenMatches(parsed.token, this.options.token)) {
-      this.droppedAuth++;
+      if (++this.droppedAuth === 1) {
+        console.warn('[UDP] Token mismatch. Match the hook token to INGEST_TOKEN and restart DCS.');
+      }
       return false;
     }
 

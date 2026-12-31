@@ -1,3 +1,5 @@
+import {policy,sideRules} from './coalitions.js';
+import type {CommandDatabase} from './database.js';
 import { chunkBans } from './commandBridge.js';
 
 /**
@@ -7,7 +9,7 @@ import { chunkBans } from './commandBridge.js';
  * onPlayerTryChangeSlot. The hook never asks anything at slot time, so a slow Discord never delays DCS.
  */
 
-export type SlotMatchField = 'group' | 'unit' | 'type';
+export type SlotMatchField = 'coalition' | 'group' | 'unit' | 'type';
 export const SLOT_MATCH_FIELDS: SlotMatchField[] = ['group', 'unit', 'type'];
 export const MAX_SLOT_RULES = 25;
 
@@ -22,6 +24,7 @@ export interface SlotRuleInput {
   roleIds: string[];
   /** Pilots who may always use the slots, by UCID */
   ucids: string[];
+  credits?: number;
   /** Shown to a player who is refused (the server adds how to link Discord when roles are used) */
   message: string;
   enabled: boolean;
@@ -71,6 +74,9 @@ export function validateSlotRule(body: Record<string, unknown>): { ok: true; val
   const badUcid = ucids.find((u) => !UCID.test(u));
   if (badUcid) return { ok: false, error: `"${badUcid}" is not a UCID (32 letters and digits).` };
 
+  const credits = body.credits ?? 0;
+  if (typeof credits !== 'number' || !Number.isSafeInteger(credits) || credits < 0 || credits > 1000000000)
+    return {ok:false,error:'Use a whole credit threshold from 0 to 1,000,000,000.'};
   const message = String(body.message ?? '').trim().replace(/\s+/g, ' ');
   if (message.length > 120) return { ok: false, error: 'Keep the message to 120 characters.' };
 
@@ -82,6 +88,7 @@ export function validateSlotRule(body: Record<string, unknown>): { ok: true; val
       pattern,
       serverIds,
       roleIds,
+      ...(credits ? {credits} : {}),
       ucids: ucids.map((u) => u.toLowerCase()),
       message,
       enabled: body.enabled === undefined ? true : body.enabled === true,
@@ -189,10 +196,14 @@ export function buildSlotSyncParts(
 
 interface RoleCacheEntry {
   roles: Set<string> | null;
-  at: number;
+  verifiedAt: number;
+  retryAt: number;
+  stale: boolean;
 }
 
 export interface SlotAccessDeps {
+  missionRules?:(id:string)=>SlotRule[];
+  coalitionStore?:Pick<CommandDatabase,'getSetting'|'setSetting'>;
   listRules(): SlotRule[];
   listLinked(): LinkedPilot[];
   /** A member's role ids, or null when Discord can't answer (bot off, outage) */
@@ -202,6 +213,8 @@ export interface SlotAccessDeps {
   chatPrefix: string;
   /** How long a member's roles are trusted before asking Discord again */
   roleTtlMs?: number;
+  /** Maximum age since a successful response, including the normal cache TTL. */
+  roleMaxAgeMs?: number;
   now?: () => number;
 }
 
@@ -217,11 +230,19 @@ export class SlotAccessManager {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
-  private rolesOf = (discordId: string): Set<string> | null | undefined => this.roleCache.get(discordId)?.roles;
+  private rolesOf = (discordId: string): Set<string> | null | undefined => {
+    const cached = this.roleCache.get(discordId);
+    if (!cached || this.now() - cached.verifiedAt >= (this.deps.roleMaxAgeMs ?? 30 * 60_000)) return null;
+    return cached.roles;
+  };
 
-  /** Forget a member's roles, so the next sync asks Discord (a player joined, or just linked). */
-  public forgetRoles(discordId: string): void {
-    this.roleCache.delete(discordId);
+  /** Force a lookup on join without temporarily revoking the last verified grant. */
+  public markRolesStale(discordId: string): void {
+    const cached = this.roleCache.get(discordId);
+    if (cached) {
+      cached.stale = true;
+      cached.retryAt = 0;
+    }
   }
 
   /** Asks Discord for the roles of linked pilots whose cached roles are stale. One run at a time. */
@@ -237,32 +258,45 @@ export class SlotAccessManager {
 
   private async refreshStaleRoles(): Promise<void> {
     const needsRoles = this.deps.listRules().some((r) => r.enabled && r.roleIds.length > 0);
-    if (!needsRoles) return;
+    const db=this.deps.coalitionStore;
+    const missionRoles=this.deps.missionRules&&this.deps.serverIds().some(id=>this.deps.missionRules!(id).some(r=>r.roleIds.length));
+    if (!needsRoles && !missionRoles && !(db&&this.deps.serverIds().some(id=>policy(db,id)))) return;
     const ttl = this.deps.roleTtlMs ?? 10 * 60_000;
     const seen = new Set<string>();
     for (const p of this.deps.listLinked()) {
       if (seen.has(p.discordId)) continue;
       seen.add(p.discordId);
       const cached = this.roleCache.get(p.discordId);
-      // A failed lookup is retried sooner than a good one is refreshed
-      const maxAge = cached?.roles === null ? Math.min(ttl, 2 * 60_000) : ttl;
-      if (cached && this.now() - cached.at < maxAge) continue;
+      if (cached && this.now() < cached.retryAt) continue;
       let roles: Set<string> | null = null;
       try {
         roles = await this.deps.fetchRoles(p.discordId);
       } catch {
         roles = null;
       }
-      // Discord being unreachable must not take away roles we already knew
-      if (roles === null && cached?.roles) roles = cached.roles;
-      this.roleCache.set(p.discordId, { roles, at: this.now() });
+      const now = this.now();
+      if (roles === null) {
+        this.roleCache.set(p.discordId, {
+          roles: cached?.roles ?? null, verifiedAt: cached?.verifiedAt ?? 0,
+          stale: true, retryAt: now + Math.min(ttl, 2 * 60_000),
+        });
+      } else {
+        this.roleCache.set(p.discordId, { roles, verifiedAt: now, stale: false, retryAt: now + ttl });
+      }
     }
   }
 
   /** The parts one server's hook should have right now (from cached roles). */
   public partsFor(serverId: string): SlotSyncPart[] {
     const rules = rulesForServer(this.deps.listRules(), serverId);
-    const allow = buildAllowMap(rules, this.deps.listLinked(), this.rolesOf);
+    rules.push(...(this.deps.missionRules?.(serverId)??[]));
+    const linked=this.deps.listLinked();
+    const db=this.deps.coalitionStore;
+    if(db)rules.push(...sideRules(db,serverId,linked,id=>{
+      const entry=this.roleCache.get(id);
+      return entry?.stale?null:this.rolesOf(id);
+    },this.now()));
+    const allow = buildAllowMap(rules, linked, this.rolesOf);
     return buildSlotSyncParts(rules, allow, this.deps.chatPrefix);
   }
 
@@ -291,7 +325,8 @@ export class SlotAccessManager {
     return out;
   }
 
-  public status(): { linkedPilots: number; lastSyncAt: number } {
-    return { linkedPilots: this.deps.listLinked().length, lastSyncAt: this.lastSyncAt };
+  public status() {
+    const staleRoles = this.deps.listLinked().filter(p => this.roleCache.get(p.discordId)?.stale).length;
+    return { staleRoles, linkedPilots: this.deps.listLinked().length, lastSyncAt: this.lastSyncAt };
   }
 }

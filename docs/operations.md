@@ -3,6 +3,13 @@
 Commands on this page run in PowerShell as Administrator, in the Command Center's folder
 (`C:\dcs-command-center` in these examples).
 
+## Configuration errors
+
+A missing `servers.json` is normal on first install. An existing file with invalid JSON, an invalid
+top-level structure, or missing or duplicate server IDs stops startup. Correct the reported file or
+restore a known good backup before restarting. Setup also refuses to replace a broken fleet file.
+UTF-8 files with a byte-order mark are accepted.
+
 ## Starting, stopping, restarting
 
 The Command Center runs as the scheduled task `DCSCommandCenter`. In PowerShell, in
@@ -11,14 +18,25 @@ The Command Center runs as the scheduled task `DCSCommandCenter`. In PowerShell,
 ```powershell
 .\deploy\restart-command-center.ps1             # restart it
 .\deploy\restart-command-center.ps1 -StopOnly   # stop it
-Start-ScheduledTask DCSCommandCenter             # start it
+.\deploy\restart-command-center.ps1 -Start      # start it
 ```
+
+Use `-Start` even if Task Scheduler says **Running**. DCS children can keep that status
+after Node exits. The script skips an already running Command Center. If only DCS remains, it
+temporarily permits a parallel start, restores the previous task setting and checks for Node.
 
 DCS servers keep running while it's stopped. When it starts again, it finds them and picks up where
 it left off. Don't stop it with `Stop-ScheduledTask` while a mission is running: that can also end
 the DCS servers the Command Center started. **Update now** uses the safe restart.
 
-To check it's up: `http://127.0.0.1:8080/api/health`.
+Check `http://127.0.0.1:8080/api/health` using the `PORT` from `.env`. The updater reads quoted and
+unquoted values. The default is 8080. A Git production build reports its full commit in `revision`.
+Development and ZIP builds can report `null`.
+
+The map header shows the age of the latest DCS update. **Stale** means the server is offline or
+the last sample is at least ten seconds old. **Reconnecting** refers to the relay connection.
+Returning to the page requests a fresh snapshot. A silent socket is replaced after ten seconds.
+**Paused** requires recent data and **Replay** identifies historical map playback.
 
 ## Updating
 
@@ -32,9 +50,12 @@ result. **Update now** runs the same update straight away.
 .\deploy\self-update.ps1
 ```
 
-It fetches the latest version, builds it, restarts the Command Center and checks it answers within two
-minutes. If any step fails, it puts the previous version back and restarts that. It writes a log to
-`data\logs\self-update.log`.
+The updater checks both the completed build and the running process against the target commit.
+It saves the last verified commit in `data\last-healthy.txt`. If a reboot interrupts a build or an
+older process answers, the next update run rebuilds and restarts even when Git is current.
+A failed build or startup triggers a rollback when an earlier revision is available. The updater
+checks the restored revision too. If recovery fails, inspect `data\logs\self-update.log`.
+An update check can restart a stopped Command Center. Suspend automatic updates during maintenance.
 
 It stops without changing anything if files in the folder were edited by hand (`git status` shows
 them). Your `.env`, `servers.json` and `data\` aren't part of the code, so they don't count, and updates
@@ -42,27 +63,48 @@ never change them.
 
 **The map hook** updates by itself: within 10 minutes of a Command Center update, every server gets the
 new `dcs-moving-map-hook.lua`. DCS loads it at the server's next restart. Until then, the server's card
-in the console says a restart is waiting. Older hooks keep working with a newer Command Center in the
-meantime. With `HOOK_AUTO_UPDATE=false`, copy it yourself with `.\deploy\update-hooks.ps1`.
+in the console says a restart is waiting. Protocol 3 still accepts commands. The [protocol 4 hook](how-it-works.md#upgrading-to-hook-protocol-4) adds event identity and timing. With `HOOK_AUTO_UPDATE=false`, copy it yourself with `.\deploy\update-hooks.ps1`.
 
 ## Backups
 
 Automatic every 6 hours, and on demand from **Missions & Backups → Backup Now**, Discord `/backup`, or
 Setup's first step. The newest 14 are kept in `data\backups` (settings: `BACKUP_INTERVAL_HOURS`,
-`BACKUP_KEEP`, `BACKUPS_DIR`). Each can be downloaded from the console.
+`BACKUP_KEEP`, `BACKUPS_DIR`). A partial run cannot displace the last verified copy.
+Expand **omissions** to review skipped files. Older archives without coverage metadata show
+**Coverage unknown**. Each archive can be downloaded from the console.
 
 A backup, `dcs-backup-<time>.tar.gz`, contains:
 
 - `dcs-command.db`: stats, bans, watchlist, Discord links, chat and combat log,
 - `saves\<serverId>\`: each server's `Missions\Saves` files (Foothold campaign and ranks),
-- `manifest.json`: what's in it.
+- `manifest.json` with included items, hashes, skipped files and partial status.
+
+Review skipped items before relying on a copy. Separately protect `.env`, `servers.json`, the DCS
+profiles and settings, mission archives and installed mods. Keep database backups private because
+they contain identities, moderation history and administrative records.
 
 Backups on the same disk won't survive that disk failing. Copy them somewhere else now and then, or set
 `BACKUPS_DIR` to another drive.
 
+## Optional configuration recovery
+
+On the Windows host, generate a key with `node deploy/recovery-config.mjs keygen X:\private\recovery.key`. Limit access to the service account and recovery operators and escrow a separate copy offsite. Keep the key outside the install, profiles and backups. Set `RECOVERY_KEY_FILE` to its absolute path in the root `.env` and restart Command Center. Set `BACKUPS_DIR` to a private mounted volume accessible to the scheduled task for off-host storage.
+
+Only `configuration/settings.enc` uses AES-256-GCM. It includes .env, servers.json, serverSettings.lua rotations and available hook settings and mod installation records. The database and campaign saves still require protected storage. Preserve missions, mod files and originals, hook sources, replay archives and other credentials separately. Treat a partial backup as incomplete.
+
+On a trusted recovery machine, extract a verified backup to a private directory. Run the following in PowerShell.
+
+```powershell
+$env:RECOVERY_KEY_FILE='X:\private\recovery.key'
+node .\deploy\preview-restore.mjs C:\restore --stage C:\recovered
+```
+
+Use an absent destination. Review the staged database in `data`, per-server saves under `saves` and decrypted settings under `review`. Check paths and ownership, rotate credentials and verify each mod version and original before adopting its journal. Stop the affected services before applying any files. Staging starts no services.
+
 ## Restoring a backup
 
-Restoring is always manual, so nothing can roll a campaign back by accident.
+Restoring is manual. Check `manifest.json` for omissions before replacing any files. For campaign
+saves, preserve the directory structure under each server ID.
 
 1. Stop the Command Center: `.\deploy\restart-command-center.ps1 -StopOnly`.
 2. Unpack the backup into an empty folder:
@@ -72,17 +114,29 @@ Restoring is always manual, so nothing can roll a campaign back by accident.
    tar -xzf data\backups\dcs-backup-<time>.tar.gz -C C:\restore
    ```
 
-3. **Database:** move the current one aside, then copy the backup's in:
+3. **Verify the extracted folder** before changing any live files. Use only an archive you trust.
+   Manifest hashes detect damage, but anyone who can replace an archive can replace its manifest too.
+
+   `node .\deploy\preview-restore.mjs C:\restore`
+
+   This checks file coverage, checksums, SQLite integrity and the number of saved logins. Exit code
+   2 means partial coverage. Keep the old files if anything required is missing. New snapshots remove
+   browser sessions. For older archives containing sessions, keep the original and clear
+   `admin_sessions` in a verified private working copy before use.
+
+4. **Database**. With the service stopped, move the database and any matching SQLite sidecars
+   together into a new private folder before copying the recovered database in.
 
    ```powershell
-   Move-Item data\dcs-command.db data\dcs-command.db.before-restore
-   Copy-Item C:\restore\dcs-command.db data\
+   $previous = New-Item -ItemType Directory -Path ("data\before-restore-" + [guid]::NewGuid()) -ErrorAction Stop
+   Get-ChildItem data\dcs-command.db* | Where-Object { $_.Name -in 'dcs-command.db','dcs-command.db-wal','dcs-command.db-shm' } |
+     Move-Item -Destination $previous.FullName -ErrorAction Stop
+   Copy-Item C:\restore\dcs-command.db data\ -ErrorAction Stop
    ```
 
-   Delete `data\dcs-command.db-wal` and `data\dcs-command.db-shm` if they exist.
-4. **Foothold campaign** (only if you mean to roll it back): stop that DCS server, then copy
+5. **Foothold campaign** (only if you mean to roll it back): stop that DCS server, then copy
    `C:\restore\saves\<serverId>\*` into its `Saved Games\<server>\Missions\Saves\`. Start it again.
-5. Start the Command Center: `Start-ScheduledTask DCSCommandCenter`.
+6. Start the Command Center: `.\deploy\restart-command-center.ps1 -Start`.
 
 ## Foothold saving
 

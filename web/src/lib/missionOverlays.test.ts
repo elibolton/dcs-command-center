@@ -60,6 +60,7 @@ describe('buildWindFeatures', () => {
     const sfc = buildWindFeatures(w, 0);
     expect(sfc[0].properties).toMatchObject({ rotate: 70, label: '250/12' });
     expect(sfc[1].properties).toMatchObject({ role: 'field', label: '14°C · Q1013 · 005/8' });
+    expect(buildWindFeatures(w, 1, true)[0].properties!.label).toBe('270/56');
     const up = buildWindFeatures(w, 1);
     expect(up).toHaveLength(1);
     expect(up[0].properties!.label).toBe('270/30');

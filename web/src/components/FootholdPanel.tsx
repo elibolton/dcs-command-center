@@ -1,3 +1,4 @@
+import { unitName } from '../lib/display';
 import { useState } from 'react';
 import {
   AlertTriangle,
@@ -331,7 +332,7 @@ export function FootholdPanel({
                         )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-2 text-[11px] font-mono text-slate-400">
-                        <span>{u?.type || p.slot || 'Spectator'}</span>
+                        <span>{unitName(p.seatLabel || u?.type || 'Unknown slot')}</span>
                         {p.ping !== undefined && <span>{p.ping}ms</span>}
                         {contrib && contrib.credits > 0 && (
                           <span className="text-amber-300 font-semibold">

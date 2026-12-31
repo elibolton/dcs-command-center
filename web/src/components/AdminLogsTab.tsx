@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { readPanel } from '../panelRequest';
+import { useEffect, useState } from 'react';
 import { Terminal } from 'lucide-react';
 import type { LogLineEntry } from '../types';
 
@@ -19,25 +20,28 @@ export function AdminLogsTab({ serverId, servers, onSelectServer, authHeaders }:
   const [logSearch, setLogSearch] = useState('');
   const [logPaused, setLogPaused] = useState(false);
 
-  const loadLogs = useCallback(async () => {
-    if (!serverId || logPaused) return;
-    const res = await fetch(`/api/admin/logs/${encodeURIComponent(serverId)}?lines=200`, {
-      headers: authHeaders(),
-    }).catch(() => null);
-    if (res?.ok) {
-      const data = await res.json();
-      setLogSource(data.source ?? '');
-      setLogLines(data.lines ?? []);
-    }
-  }, [serverId, logPaused, authHeaders]);
-
+  const [status, setStatus] = useState('loading');
   useEffect(() => {
-    void loadLogs();
-    const t = setInterval(() => {
-      if (document.visibilityState === 'visible') void loadLogs();
-    }, 3000);
-    return () => clearInterval(t);
-  }, [loadLogs]);
+    if (!serverId || logPaused) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      if (document.visibilityState === 'visible') {
+        await readPanel<{source: string; lines: LogLineEntry[]; status: string}>(
+          `/api/admin/logs/${encodeURIComponent(serverId)}?lines=200`, authHeaders(), controller.signal, data => {
+            setLogSource(data?.source ?? '');
+            setLogLines(data?.lines ?? []);
+            setStatus(data?.status ?? 'unreadable');
+          });
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 3000);
+    };
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [serverId, logPaused, authHeaders]);
+  const empty: Record<string, string> = {
+    loading: 'Loading log…', missing: 'dcs.log not found.', unreadable: 'Cannot read dcs.log.', empty: 'dcs.log is empty.',
+  };
 
   const filteredLogLines = filterLogLines(logLines, logFilter, logSearch);
 
@@ -96,6 +100,7 @@ export function AdminLogsTab({ serverId, servers, onSelectServer, authHeaders }:
     </div>
 
     <div className="flex-1 overflow-y-auto bg-slate-950/90 p-3 font-mono text-[11px] leading-relaxed space-y-0.5">
+      {status === 'simulated' && <div className="text-amber-300">Simulated log examples</div>}
       {filteredLogLines.map((l) => (
         <div
           key={`${l.lineNo}-${l.text.slice(0, 24)}`}
@@ -113,7 +118,7 @@ export function AdminLogsTab({ serverId, servers, onSelectServer, authHeaders }:
         </div>
       ))}
       {filteredLogLines.length === 0 && (
-        <div className="py-10 text-center text-slate-500">No matching log lines.</div>
+        <div className="py-10 text-center text-slate-500">{!serverId ? 'Select a server.' : empty[status] ?? 'No matching log lines.'}</div>
       )}
     </div>
   </div>

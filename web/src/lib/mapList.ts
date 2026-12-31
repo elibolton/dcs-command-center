@@ -32,11 +32,13 @@ const matches = (q: string, ...fields: string[]) => !q || fields.some((f) => f.t
  * Units the map currently shows (coalition and category filters applied), players first, then aircraft
  * before surface units, then by name. Air units get altitude and speed; everything gets a bullseye call.
  */
+import { unitName, altitude, speed } from './display';
 export function listUnits(
   units: Iterable<UnitState>,
   filters: LayerFilters,
   query = '',
-  bullseye?: LatLon | null
+  bullseye?: LatLon | null,
+  metric = false
 ): MapListRow[] {
   const q = query.trim().toLowerCase();
   const picked: UnitState[] = [];
@@ -53,9 +55,10 @@ export function listUnits(
   );
   return picked.map((u) => {
     const air = u.cat === 'plane' || u.cat === 'heli';
-    const parts = [u.type];
+    const parts = [unitName(u.type)];
     if (u.player) parts.push(`flown by ${u.player}`);
-    if (air) parts.push(`${Math.round(metersToFeet(u.alt) / 100) * 100} ft`, `${Math.round(msToKnots(u.spd))} kt`);
+    if (air && metric) parts.push(altitude(u.alt,true),speed(u.spd,true));
+    else if (air) parts.push(`${Math.round(metersToFeet(u.alt) / 100) * 100} ft`, `${Math.round(msToKnots(u.spd))} kt`);
     const bull = bullseyeCall(u.lat, u.lon, bullseye);
     if (bull) parts.push(bull);
     return { id: u.id, label: u.player || u.name, detail: parts.join(', '), coalition: u.coalition, lat: u.lat, lon: u.lon };
@@ -67,7 +70,7 @@ export function listZones(zones: FootholdZone[], query = ''): MapListRow[] {
   const q = query.trim().toLowerCase();
   return zones
     .filter((z) => matches(q, z.name))
-    .sort((a, b) => Number(b.isFrontline) - Number(a.isFrontline) || a.name.localeCompare(b.name))
+    .sort((a, b) => Number(b.name.toLowerCase() === q) - Number(a.name.toLowerCase() === q) || Number(b.isFrontline) - Number(a.isFrontline) || a.name.localeCompare(b.name))
     .map((z) => ({
       id: `zone:${z.name}`,
       label: z.name,

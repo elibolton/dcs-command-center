@@ -57,3 +57,11 @@ describe('frames', () => {
     expect(hasFramesAt(frames, -5)).toBe(false);
   });
 });
+
+it('uses only the playhead after pausing, reversing and changing speed', () => {
+  const at = (t: number) => worldAt(frames, info, t, t);
+  const paused = at(3000);
+  for (const t of [3100, 3200, 3600, 4000, 1000, 0]) at(t);
+  expect(at(3000)).toEqual(paused);
+  expect(paused.weapons[0].updatedAt).toBe(3000);
+});

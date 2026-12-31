@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
 
 interface AdminLoginProps {
@@ -10,6 +11,8 @@ interface AdminLoginProps {
 }
 
 export function AdminLogin({ setupCodeRequired, password, onPasswordChange, error, onSubmit }: AdminLoginProps) {
+  const [staff,enable] = useState(false);
+  useEffect(()=>{ void fetch('/api/staff/status').then(r=>r.json()).then(d=>enable(d.enabled===true)).catch(()=>{}); },[]);
   return (
     <div className="absolute inset-0 top-(--hud-top) z-20 flex items-center justify-center bg-slate-950/96 p-4">
       <div className="w-full max-w-sm rounded-lg border border-slate-700 bg-slate-900 p-6 shadow-2xl">
@@ -43,6 +46,7 @@ export function AdminLogin({ setupCodeRequired, password, onPasswordChange, erro
         >
           Unlock Console
         </button>
+        {staff && <a href="/?staff" className="mt-4 block text-center text-sm text-sky-300">Staff sign-in with Discord</a>}
       </div>
     </div>
   );

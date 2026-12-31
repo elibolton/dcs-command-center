@@ -1,3 +1,6 @@
+import {PilotRadio} from './Radio';
+import { useContext } from 'react';
+import { DisplayContext, unitName } from '../lib/display';
 import { Award, Coins, Crosshair, Eye, Fuel, Heart, Navigation, Plane, Radar, X } from 'lucide-react';
 import { Detection, FootholdState, LatLon, UnitState } from '../types';
 import { sensorWords } from '../lib/missionOverlays';
@@ -16,6 +19,7 @@ import { matchSamSpec } from '../lib/samRanges';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 
 interface UnitInspectorProps {
+  radioServer?:string;
   unit: UnitState | null;
   blueBullseye?: LatLon;
   foothold?: FootholdState;
@@ -29,6 +33,7 @@ interface UnitInspectorProps {
 }
 
 export function UnitInspector({
+  radioServer,
   unit,
   blueBullseye,
   foothold,
@@ -39,13 +44,14 @@ export function UnitInspector({
   onToggleMyUnit,
   onClose,
 }: UnitInspectorProps) {
+  const display = useContext(DisplayContext);
   const dialogRef = useDialogFocus<HTMLElement>(onClose, Boolean(unit));
   if (!unit) return null;
 
-  const altFt = metersToFeet(unit.alt);
-  const kts = msToKnots(unit.spd);
+  const altFt = display.metric ? Math.round(unit.alt) : metersToFeet(unit.alt);
+  const kts = display.metric ? Math.round(unit.spd * 3.6) : msToKnots(unit.spd);
   const mach = unit.cat === 'plane' ? msToMachApprox(unit.spd, unit.alt) : null;
-  const samSpec = matchSamSpec(unit.type);
+  const samSpec = matchSamSpec(unit.type, unit.cat);
   const contrib = unit.player ? foothold?.playerContributions[unit.player] : undefined;
 
   const bullseyeBraa = blueBullseye
@@ -77,7 +83,8 @@ export function UnitInspector({
             </span>
           </div>
           <div className="mt-0.5 text-xs text-slate-400 truncate">
-            {unit.type} {unit.player ? `· ${unit.name}` : ''}
+            {radioServer&&unit.player&&<PilotRadio server={radioServer} name={unit.player}/>}
+            {unitName(unit.type)} {unit.player ? `· ${unit.name}` : ''}
           </div>
           {unit.group && (
             <div className="text-[11px] text-slate-500 truncate">Group: {unit.group}</div>
@@ -97,12 +104,12 @@ export function UnitInspector({
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
           <div className="text-[11px] uppercase text-slate-500">ALT MSL</div>
           <div className="font-mono text-sm font-bold text-slate-100">{altFt.toLocaleString()}</div>
-          <div className="text-[11px] font-mono text-slate-400">ft</div>
+          <div className="text-[11px] font-mono text-slate-400">{display.metric ? 'm' : 'ft'}</div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
           <div className="text-[11px] uppercase text-slate-500">GS</div>
           <div className="font-mono text-sm font-bold text-slate-100">{kts}</div>
-          <div className="text-[11px] font-mono text-slate-400">{mach ? `M${mach}` : 'kts'}</div>
+          <div className="text-[11px] font-mono text-slate-400">{display.metric ? 'km/h' : 'kt'} {mach ? `M${mach}` : ''}</div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
           <div className="text-[11px] uppercase text-slate-500">HDG</div>

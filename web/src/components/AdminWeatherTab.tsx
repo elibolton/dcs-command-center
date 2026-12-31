@@ -1,3 +1,4 @@
+import { confirmedPost } from '../confirmedPost';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CloudSun, Globe2, RotateCcw, Vote } from 'lucide-react';
 
@@ -26,7 +27,7 @@ interface ServerWeather {
   info: { theatre: string; startTime: number; date?: { month: number; day: number }; clouds?: string | null } | null;
   infoError?: string;
   edit: { edited: boolean; lastChange?: string; editedAt?: number; restorable: boolean };
-  vote: { label: string; yes: number; no: number; endsAt: number } | null;
+  vote: { label: string; yes: number; no: number; pendingRestart: boolean; endsAt: number } | null;
 }
 
 interface WeatherData {
@@ -78,13 +79,16 @@ function ServerCard({
 }: {
   s: ServerWeather;
   data: WeatherData;
-  post: (serverId: string, action: string, body?: object, confirmText?: string) => Promise<void>;
+  post: (serverId: string, action: string, body?: object, confirmText?: string) => Promise<boolean>;
 }) {
   const [weather, setWeather] = useState('');
   const [time, setTime] = useState('');
   const pick = { weather, time };
+  const apply = async (restart: boolean) => {
+    if (await post(s.serverId, 'apply', { ...pick, restart })) { setWeather(''); setTime(''); }
+  };
   return (
-    <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
+    <div data-draft={Boolean(weather || time)} className="space-y-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="truncate font-bold text-slate-100">{s.serverName}</span>
         <span className={`text-[11px] ${s.online ? 'text-emerald-300' : 'text-slate-500'}`}>{s.online ? 'Running' : 'Offline'}</span>
@@ -121,7 +125,7 @@ function ServerCard({
       )}
       {s.vote && (
         <div className="flex items-center gap-2 rounded border border-violet-500/30 bg-violet-950/30 px-2 py-1 text-[11px] text-violet-200">
-          Vote running: {s.vote.label} ({s.vote.yes} yes, {s.vote.no} no)
+          {s.vote.pendingRestart ? 'Restart pending' : 'Vote running'}: {s.vote.label} ({s.vote.yes} yes, {s.vote.no} no)
           <button onClick={() => void post(s.serverId, 'cancel-vote')} className={`${button} border-slate-700 bg-slate-800 text-slate-200`}>
             Cancel
           </button>
@@ -145,7 +149,7 @@ function ServerCard({
           ))}
         </select>
         <button
-          onClick={() => void post(s.serverId, 'apply', { ...pick, restart: false })}
+          onClick={() => void apply(false)}
           disabled={!s.missionFile || (!weather && !time)}
           className={`${button} border-slate-700 bg-slate-800 text-slate-200`}
           title="Change the mission file; it takes effect at the next mission restart"
@@ -154,7 +158,7 @@ function ServerCard({
         </button>
         <button
           onClick={() =>
-            void post(s.serverId, 'apply', { ...pick, restart: true }, `Change the mission and restart it now on ${s.serverName}? Players go back to slot selection.`)
+            void apply(true)
           }
           disabled={!s.missionFile || !s.online || (!weather && !time)}
           className={`${button} border-amber-500/40 bg-amber-500/15 text-amber-200`}
@@ -171,6 +175,7 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
   const [data, setData] = useState<WeatherData | null>(null);
   const [votes, setVotes] = useState<VoteConfig | null>(null);
   const [stations, setStations] = useState<Station[]>([]);
+  const [saving, setSaving] = useState(false);
   const [savedVotes, setSavedVotes] = useState('');
   const [savedStations, setSavedStations] = useState('');
   const [error, setError] = useState('');
@@ -179,7 +184,10 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
 
   const load = useCallback(async () => {
     const res = await fetch('/api/admin/mission-weather', { headers: authHeaders() }).catch(() => null);
-    if (!res?.ok) return;
+    if (!res?.ok) {
+      if (!loaded.current) setError('Unable to load mission weather. Check the server and admin session.');
+      return;
+    }
     const d = (await res.json()) as WeatherData;
     setData(d);
     // Settings load once; the 5-second refresh only updates the server cards, not what's being edited
@@ -198,7 +206,7 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
     return () => clearInterval(t);
   }, [load]);
 
-  if (!data || !votes) return <div className="py-6 text-center text-xs text-slate-500">Loading…</div>;
+  if (!data || !votes) return <div className="py-6 text-center text-xs text-slate-500">{error || 'Loading…'}</div>;
 
   const json = (body: object) => ({
     method: 'POST',
@@ -207,18 +215,23 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
   });
 
   const post = async (serverId: string, action: string, body: object = {}, confirmText?: string) => {
-    if (confirmText && !window.confirm(confirmText)) return;
+    if (confirmText && !('restart' in body && body.restart) && !window.confirm(confirmText)) return false;
     setError('');
-    const res = await fetch(`/api/admin/mission-weather/${encodeURIComponent(serverId)}/${action}`, json(body)).catch(() => null);
+    setSaving(true);
+    const res = await confirmedPost(`/api/admin/mission-weather/${encodeURIComponent(serverId)}/${action}`, json(body)).catch(() => null);
+    setSaving(false);
     const d = res ? ((await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; detail?: string }) : {};
-    if (!d.ok) setError(d.error || 'That did not work.');
-    else onFlash(d.detail || 'Done');
+    if (!d.ok) setError(d.error || d.detail || 'That did not work.');
+    else onFlash(d.detail || 'Saved');
     void load();
+    return !!d.ok;
   };
 
   const saveVotes = async () => {
     setError('');
+    setSaving(true);
     const res = await fetch('/api/admin/mission-weather/votes', { ...json(votes), method: 'PUT' }).catch(() => null);
+    setSaving(false);
     const d = res ? ((await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; config?: VoteConfig }) : {};
     if (!d.ok || !d.config) return setError(d.error || 'Could not save.');
     setVotes(d.config);
@@ -228,7 +241,9 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
 
   const saveStations = async () => {
     setError('');
+    setSaving(true);
     const res = await fetch('/api/admin/mission-weather/real', { ...json({ stations }), method: 'PUT' }).catch(() => null);
+    setSaving(false);
     const d = res ? ((await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; config?: { stations: Station[] } }) : {};
     if (!d.ok || !d.config) return setError(d.error || 'Could not save.');
     setStations(d.config.stations);
@@ -239,14 +254,17 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
   const station = (serverId: string): Station => stations.find((s) => s.serverId === serverId) ?? { serverId, icao: '', onStart: false };
   const setStation = (serverId: string, patch: Partial<Station>) => {
     const next = { ...station(serverId), ...patch };
+    if (patch.icao !== undefined) setPreview(p => ({ ...p, [serverId]: '' }));
     setStations([...stations.filter((s) => s.serverId !== serverId), next]);
   };
   const previewMetar = async (serverId: string) => {
     const icao = station(serverId).icao.trim().toUpperCase();
     setPreview({ ...preview, [serverId]: 'Asking aviationweather.gov…' });
+    setSaving(true);
     const res = await fetch(`/api/admin/mission-weather/metar?icao=${encodeURIComponent(icao)}`, { headers: authHeaders() }).catch(() => null);
-    const d = res ? ((await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; summary?: string; raw?: string }) : {};
-    setPreview((p) => ({ ...p, [serverId]: d.ok ? `${d.summary}${d.raw ? `\n${d.raw}` : ''}` : d.error || 'No answer.' }));
+    setSaving(false);
+    const d = res ? ((await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; summary?: string; raw?: string; observedAt?: number }) : {};
+    setPreview((p) => ({ ...p, [serverId]: d.ok ? `${d.observedAt ? new Date(d.observedAt).toUTCString() + '\n' : ''}${d.summary}${d.raw ? `\n${d.raw}` : ''}` : d.error || 'Unable to check weather. Check the server connection.' }));
   };
 
   const p = data.chatPrefix;
@@ -270,12 +288,13 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
   );
 
   return (
-    <div className="space-y-4">
+    <div data-draft={votesDirty || stationsDirty} inert={saving} aria-busy={saving} className="space-y-4">
       <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2 text-[11px] leading-relaxed text-amber-100/90">
         These tools change the .miz file itself. Before the first change the original is copied to the Command
         Center's <span className="font-mono">data/mission-backups</span> folder, and each server below can put it back. Foothold saves are never
         touched, so the campaign carries on after a restart.
       </div>
+      {saving && <div role="status">Saving…</div>}
       {error && <div className="rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">{error}</div>}
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
@@ -351,7 +370,7 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
                   <span className="min-w-0 flex-1 truncate text-[11px] font-bold text-slate-200">{s.serverName}</span>
                   <input
                     value={st.icao}
-                    onChange={(e) => setStation(s.serverId, { icao: e.target.value.toUpperCase().slice(0, 4) })}
+                    onChange={(e) => setStation(s.serverId, { icao: e.target.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) })}
                     placeholder="ICAO"
                     aria-label={`Airport code for ${s.serverName}`}
                     className={`${input} w-16 font-mono uppercase`}
@@ -360,11 +379,18 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
                     Check
                   </button>
                   <button
+                    disabled={st.icao.length !== 4 || !s.missionFile || !!s.infoError}
+                    className={`${button} border-slate-700 bg-slate-800 text-slate-200`}
+                    onClick={() => void post(s.serverId, 'real', { restart: false, icao: st.icao },
+                      `Save ${st.icao} weather to ${s.missionFile} for the next load on ${s.serverName}?`)}
+                  >
+                    Apply on next load
+                  </button>
+                  <button
                     onClick={() =>
-                      void post(s.serverId, 'real', { restart: true }, `Load ${st.icao}'s current weather into the mission and restart it now on ${s.serverName}?`)
+                      void post(s.serverId, 'real', { restart: true, icao: st.icao }, `Load ${st.icao}'s current weather into the mission and restart it now on ${s.serverName}?`)
                     }
-                    disabled={stationsDirty || !st.icao || !s.online}
-                    title={stationsDirty ? 'Save first' : undefined}
+                    disabled={st.icao.length !== 4 || !s.online || !s.missionFile || !!s.infoError}
                     className={`${button} border-amber-500/40 bg-amber-500/15 text-amber-200`}
                   >
                     Apply and restart
@@ -374,10 +400,14 @@ export function AdminWeatherTab({ servers, authHeaders, onFlash }: Props) {
                   <input type="checkbox" checked={st.onStart} onChange={(e) => setStation(s.serverId, { onStart: e.target.checked })} disabled={!st.icao} />
                   Refresh each time the Command Center starts this server (scheduled restarts too)
                 </label>
-                {preview[s.serverId] && <div className="whitespace-pre-wrap font-mono text-[11px] text-slate-300">{preview[s.serverId]}</div>}
+                <div className="break-words text-[11px] text-slate-400">
+                  {s.infoError || s.missionFile || 'Waiting for a mission file'}{!s.online && ' · Offline'}
+                </div>
+                {preview[s.serverId] && <div role="status" className="break-words whitespace-pre-wrap font-mono text-[11px] text-slate-300">{preview[s.serverId]}</div>}
               </div>
             );
           })}
+          <p className="text-xs text-slate-300">Apply uses the airport entered above once. Save to remember airports and refresh settings.</p>
           <button onClick={() => void saveStations()} disabled={!stationsDirty} className="rounded bg-sky-500/80 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40">
             Save real weather
           </button>

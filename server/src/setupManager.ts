@@ -1,3 +1,5 @@
+import { readFleet } from './fleetConfig.js';
+import { ingestToken, isPlaceholderSecret } from './ingestToken.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +21,7 @@ export interface DiscoveredDcsServer {
   /** Already in servers.json: what Setup saved last time (name, ID, port and restart settings) */
   existing?: Pick<
     ManagedServerConfig,
-    'serverId' | 'serverName' | 'commandPort' | 'autoRestart' | 'restartIntervalHours' | 'waitUntilEmpty' | 'dcsExePath' | 'updaterExePath'
+    'serverId' | 'serverName' | 'commandPort' | 'autoRestart' | 'dailyRestart' | 'restartIntervalHours' | 'waitUntilEmpty' | 'dcsExePath' | 'updaterExePath'
   >;
   /** In servers.json, but its Saved Games folder wasn't found on this machine */
   missingOnDisk?: boolean;
@@ -41,6 +43,8 @@ export interface CurrentSetup {
     adminRoleId: string;
     statusChannelId: string;
     alertsChannelId: string;
+    campaignChannelId?: string;
+    flightChannelId?: string;
     chatChannelId: string;
   };
 }
@@ -62,6 +66,7 @@ export interface SetupDiscoveryResult {
 
 export interface SetupApplyPayload {
   servers: Array<{
+    existingId?: string;
     enabled: boolean;
     serverId: string;
     serverName: string;
@@ -90,6 +95,8 @@ export interface SetupApplyPayload {
     adminRoleId: string;
     statusChannelId: string;
     alertsChannelId: string;
+    campaignChannelId?: string;
+    flightChannelId?: string;
     chatChannelId: string;
   };
 }
@@ -105,7 +112,6 @@ export interface SetupApplyResult {
   effectiveIngestToken: string;
 }
 
-const PLACEHOLDER = /^change-me/i;
 const ENV_KEY_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/;
 
 /**
@@ -191,18 +197,13 @@ export class SetupManager {
   }
 
   private readExistingConfigs(): ManagedServerConfig[] {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.outPaths().servers, 'utf8'));
-      return Array.isArray(parsed) ? (parsed as ManagedServerConfig[]) : [];
-    } catch {
-      return [];
-    }
+    return readFleet(this.outPaths().servers);
   }
 
   public readCurrent(): CurrentSetup {
     const env = readEnvFile(this.outPaths().env);
     const configs = this.readExistingConfigs();
-    const set = (k: string) => Boolean(env[k]?.trim()) && !PLACEHOLDER.test(env[k].trim());
+    const set = (k: string) => Boolean(env[k]?.trim()) && !isPlaceholderSecret(env[k].trim());
     const port = Number(env.PORT) || 8080;
     const hour = configs.find((c) => typeof c.autoUpdateHourUtc === 'number')?.autoUpdateHourUtc;
     return {
@@ -220,6 +221,8 @@ export class SetupManager {
         adminRoleId: env.DISCORD_ADMIN_ROLE_ID ?? '',
         statusChannelId: env.DISCORD_STATUS_CHANNEL_ID ?? '',
         alertsChannelId: env.DISCORD_ALERTS_CHANNEL_ID ?? '',
+        flightChannelId: env.DISCORD_FLIGHT_CHANNEL_ID ?? '',
+        campaignChannelId: env.DISCORD_CAMPAIGN_CHANNEL_ID ?? '',
         chatChannelId: env.DISCORD_CHAT_CHANNEL_ID ?? '',
       },
     };
@@ -393,7 +396,7 @@ export class SetupManager {
     return crypto.randomBytes(20).toString('hex');
   }
 
-  private renderHookConfigLua(params: {
+  public renderHookConfigLua(params: {
     serverId: string;
     serverName: string;
     udpPort: number;
@@ -432,6 +435,10 @@ return {
    * NEVER modifies MissionScripting.lua, Missions\Saves\, .miz files, or running DCS processes.
    */
   public applySetup(payload: SetupApplyPayload, existingConfigs: ManagedServerConfig[] = []): SetupApplyResult {
+    this.readExistingConfigs(); // refuse to overwrite an unreadable fleet, even after discovery
+    for (const port of [payload.port, payload.udpPort]) {
+      if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('Invalid web or UDP port.');
+    }
     const enabledServers = payload.servers.filter((s) => s.enabled);
     if (enabledServers.length === 0) {
       throw new Error('Select at least one DCS server to configure.');
@@ -447,7 +454,10 @@ return {
     if (new Set(ids).size !== ids.length) {
       throw new Error('Each server needs a unique Server ID.');
     }
-    const ports = enabledServers.map((s) => Number(s.commandPort) || 41235);
+    const ports = enabledServers.map((s) => Number(s.commandPort));
+    if (ports.some(p => !Number.isInteger(p) || p < 1 || p > 65535 || p === (Number(payload.udpPort) || 41234))) {
+      throw new Error('Choose command ports from 1 to 65535 apart from the telemetry port.');
+    }
     if (new Set(ports).size !== ports.length) {
       throw new Error('Each server needs its own command port.');
     }
@@ -455,7 +465,10 @@ return {
     const managedConfigs: ManagedServerConfig[] = enabledServers.map((s) => {
       const serverId = s.serverId.trim();
       // Keep settings Setup doesn't ask about, so re-running it never silently resets them
-      const prev = existingConfigs.find((c) => c.serverId === serverId);
+      // Preserve operator-only settings through ID edits, including swaps.
+      const prev = existingConfigs.find(c => c.serverId === s.existingId)
+        ?? existingConfigs.find(c => c.savedGamesPath && path.resolve(c.savedGamesPath).toLowerCase() === path.resolve(s.savedGamesPath).toLowerCase())
+        ?? existingConfigs.find(c => c.serverId === serverId);
       return {
         serverId,
         serverName: s.serverName.trim() || serverId,
@@ -467,14 +480,15 @@ return {
         updaterExePath: s.updaterExePath,
         missionsDir: prev?.missionsDir,
         // With DCSServerBot running the servers, nothing here restarts or updates DCS
-        autoStart: payload.alongsideDcsServerBot ? false : (prev?.autoStart ?? false),
-        autoRestart: payload.alongsideDcsServerBot ? false : Boolean(s.autoRestart),
-        restartIntervalHours: payload.alongsideDcsServerBot ? 0 : Number(s.restartIntervalHours) || 0,
+        autoStart: prev?.autoStart ?? false,
+        autoRestart: payload.alongsideDcsServerBot ? prev?.autoRestart ?? false : Boolean(s.autoRestart),
+        dailyRestart: payload.alongsideDcsServerBot || !Number(s.restartIntervalHours) ? prev?.dailyRestart : undefined,
+        restartIntervalHours: payload.alongsideDcsServerBot ? prev?.restartIntervalHours ?? 0 : Number(s.restartIntervalHours) || 0,
         waitUntilEmpty: s.waitUntilEmpty !== false,
-        autoUpdateHourUtc: payload.alongsideDcsServerBot ? null : payload.autoUpdateHourUtc,
-        discordStatusChannelId: prev?.discordStatusChannelId,
+        autoUpdateHourUtc: payload.alongsideDcsServerBot ? prev?.autoUpdateHourUtc ?? null : payload.autoUpdateHourUtc,
         discordChatChannelId: prev?.discordChatChannelId,
         discordLogChannelId: prev?.discordLogChannelId,
+        discordStatusChannelId: prev?.discordStatusChannelId,
         // Set in the admin console, not in Setup
         fogOfWar: prev?.fogOfWar,
         cpuCores: prev?.cpuCores,
@@ -489,10 +503,10 @@ return {
     const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
     const d = payload.discord ?? ({} as SetupApplyPayload['discord']);
     const before = readEnvFile(outEnvPath);
-    const kept = (k: string) => (before[k] && !PLACEHOLDER.test(before[k]) ? before[k] : '');
+    const kept = (k: string) => (before[k] && !isPlaceholderSecret(before[k]) ? before[k] : '');
     // A blank secret keeps the one already set. A new telemetry token only when asked for or missing:
     // changing it cuts off every running server until that server restarts with the new hook config.
-    const token = str(payload.ingestToken) || kept('INGEST_TOKEN') || this.generateToken();
+    const token = ingestToken(str(payload.ingestToken)) || ingestToken(before.INGEST_TOKEN) || this.generateToken();
     const port = Number(payload.port) || 8080;
     const updates: Record<string, string | null> = {
       PORT: String(port),
@@ -506,6 +520,8 @@ return {
       DISCORD_ADMIN_ROLE_ID: str(d.adminRoleId),
       DISCORD_STATUS_CHANNEL_ID: str(d.statusChannelId),
       DISCORD_ALERTS_CHANNEL_ID: str(d.alertsChannelId),
+      DISCORD_FLIGHT_CHANNEL_ID: str(d.flightChannelId ?? before.DISCORD_FLIGHT_CHANNEL_ID),
+      DISCORD_CAMPAIGN_CHANNEL_ID: str(d.campaignChannelId ?? before.DISCORD_CAMPAIGN_CHANNEL_ID),
       DISCORD_CHAT_CHANNEL_ID: str(d.chatChannelId),
     };
     if (str(payload.adminPassword)) updates.ADMIN_PASSWORD = str(payload.adminPassword);
@@ -517,12 +533,14 @@ return {
     const envText = mergeEnvText(existingText, updates);
 
     // These are read when the Command Center starts; the rest Setup applies straight away
-    const restartKeys = ['PORT', 'UDP_PORT', 'PUBLIC_MAP_URL', 'ALONGSIDE_DCSSERVERBOT', 'DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'DISCORD_GUILD_ID', 'DISCORD_ADMIN_ROLE_ID', 'DISCORD_STATUS_CHANNEL_ID', 'DISCORD_ALERTS_CHANNEL_ID', 'DISCORD_CHAT_CHANNEL_ID'];
+    const restartKeys = ['PORT', 'UDP_PORT', 'PUBLIC_MAP_URL', 'ALONGSIDE_DCSSERVERBOT', 'DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'DISCORD_GUILD_ID', 'DISCORD_ADMIN_ROLE_ID', 'DISCORD_STATUS_CHANNEL_ID', 'DISCORD_ALERTS_CHANNEL_ID', 'DISCORD_CAMPAIGN_CHANNEL_ID', 'DISCORD_FLIGHT_CHANNEL_ID', 'DISCORD_CHAT_CHANNEL_ID'];
     const changed = restartKeys.filter((k) => updates[k] !== undefined && (before[k] ?? '') !== (updates[k] ?? '') && !(k === 'ALONGSIDE_DCSSERVERBOT' && !before[k] && updates[k] === 'false'));
     if (existingText && changed.length > 0) {
       warnings.push(`Restart the Command Center to use the new ${changed.map((k) => k.replace(/_/g, ' ').toLowerCase()).join(', ')} setting${changed.length === 1 ? '' : 's'}.`);
     }
-    if (kept('INGEST_TOKEN') && token !== kept('INGEST_TOKEN')) {
+    if (!payload.installHooks && token !== before.INGEST_TOKEN) {
+      warnings.push('Copy INGEST_TOKEN into each hook config and restart DCS. Telemetry and commands need matching tokens.');
+    } else if (token !== before.INGEST_TOKEN) {
       warnings.push('The telemetry token changed: each DCS server shows on the map again after its next restart.');
     }
 
@@ -614,6 +632,7 @@ function existingFields(c: ManagedServerConfig): NonNullable<DiscoveredDcsServer
     serverName: c.serverName,
     commandPort: c.commandPort,
     autoRestart: c.autoRestart,
+    dailyRestart:c.dailyRestart,
     restartIntervalHours: c.restartIntervalHours,
     waitUntilEmpty: c.waitUntilEmpty,
     dcsExePath: c.dcsExePath,

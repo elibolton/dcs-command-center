@@ -25,6 +25,16 @@ cd C:\dcs-command-center
 
 Any folder works. These docs use `C:\dcs-command-center`.
 
+## Choosing an installation method
+
+Use Guided Setup below for browser discovery, server selection and the initial configuration.
+For a fleet you configure by hand, review `servers.json` and `.env` and run
+`.\deploy\install-windows.ps1` from an elevated PowerShell in the repository root. This builds
+the app, reads fleet configuration and installs hooks and a startup task by default. Check the
+selected profiles before running it. `-SkipService` skips task setup. With `-SkipHooks` you
+must keep each hook's UDP port and token synchronized yourself. Neither method loads changed
+hook code into an already running DCS process.
+
 ## 2. Run Guided Setup
 
 Double-click `Start-Guided-Setup.bat` in that folder, or run it from PowerShell:
@@ -68,11 +78,11 @@ Back in the PowerShell window, press **Ctrl+C** to stop the copy Setup was runni
 
 ```powershell
 .\deploy\install-windows.ps1 -SkipHooks
-Start-ScheduledTask -TaskName DCSCommandCenter
+.\deploy\restart-command-center.ps1 -Start
 ```
 
 This registers a scheduled task, `DCSCommandCenter`, that starts the Command Center when you log on to
-Windows, on your desktop, and restarts it if it stops. It also opens TCP 8080 in Windows Firewall so other
+Windows, on your desktop, and restarts it if it stops. It also opens the configured TCP port (default 8080) in Windows Firewall so other
 devices on your network can open the map.
 
 It starts at logon, not at boot, because DCS needs a desktop: a DCS server started by a background task
@@ -89,6 +99,12 @@ Signing out closes your desktop, and the Command Center and DCS with it.
 
 `-SkipHooks` matters. Without it, the script also copies the hook into every `Saved Games\DCS*` folder,
 including ones you chose not to connect in Setup.
+
+Reruns keep `PORT`, `UDP_PORT` and a valid `INGEST_TOKEN` from `.env`. To change the ports, pass
+`-WebPort 8090 -UdpPort 41300`. This also updates the firewall rules. Without `-SkipHooks`, the
+installer fills empty or example hook tokens and updates the telemetry port. A conflicting real
+token stops installation. With `-SkipHooks`, synchronize any changes in each config yourself.
+Restart the Command Center after changes and let each DCS instance reload its hook on restart.
 
 ## 4. Turn on automatic updates (optional)
 
@@ -137,6 +153,10 @@ Either way, set the public address in Setup (step 3), so Discord links point to 
 Never forward the UDP ports (41234 and up). Telemetry stays on the machine.
 
 ## Installing the hook by hand
+
+Save the config as UTF-8 without a BOM. The hook stops and logs an error in `dcs.log` if the
+file is missing, fails to load or lacks a valid `serverId` or `commandPort`. Each instance needs
+its own ID and command port. Check `udpStats.droppedAuth` in `/api/health` for mismatched tokens.
 
 Setup installs the hook for you. To do it yourself, for example on a server you added later without
 running Setup:

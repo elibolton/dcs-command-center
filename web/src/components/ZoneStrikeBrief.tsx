@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { DisplayContext } from '../lib/display';
+import { useContext, useState } from 'react';
 import { Check, Copy, Crosshair, ShieldAlert, Wrench, X } from 'lucide-react';
 import { FootholdZone, LatLon, UnitState } from '../types';
 import {
@@ -27,12 +28,13 @@ export function ZoneStrikeBrief({
   onSelectUnit,
   onClose,
 }: ZoneStrikeBriefProps) {
+  const {metric} = useContext(DisplayContext);
   const dialogRef = useDialogFocus<HTMLElement>(onClose, Boolean(zone));
   const [copied, setCopied] = useState(false);
 
   if (!zone) return null;
 
-  const elevFt = metersToFeet(zone.altM);
+  const elevation = metric ? Math.round(zone.altM) : metersToFeet(zone.altM);
   const ddmStr = `${formatDdm(zone.lat, true)} ${formatDdm(zone.lon, false)}`;
   const dmsStr = `${formatDms(zone.lat, true)} ${formatDms(zone.lon, false)}`;
   const mgrsStr = formatMgrs(zone.lat, zone.lon);
@@ -52,7 +54,7 @@ export function ZoneStrikeBrief({
   }
 
   const copyCoords = async () => {
-    const text = `${zone.name} | DDM: ${ddmStr} | MGRS: ${mgrsStr} | ELEV: ${elevFt} ft`;
+    const text = `${zone.name} | DDM: ${ddmStr} | MGRS: ${mgrsStr} | ELEV: ${elevation} ${metric ? 'm':'ft'}`;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -121,8 +123,8 @@ export function ZoneStrikeBrief({
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
           <div className="text-[11px] uppercase text-slate-500">ELEV</div>
-          <div className="font-mono text-sm font-bold text-slate-100">{elevFt.toLocaleString()}</div>
-          <div className="text-[11px] font-mono text-slate-400">ft MSL</div>
+          <div className="font-mono text-sm font-bold text-slate-100">{elevation.toLocaleString()}</div>
+          <div className="text-[11px] font-mono text-slate-400">{metric ? 'm':'ft'} MSL</div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
           <div className="text-[11px] uppercase text-slate-500">CRITICAL</div>
@@ -179,10 +181,12 @@ export function ZoneStrikeBrief({
         <div className="mb-1.5 flex items-center justify-between">
           <span className="flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
             <ShieldAlert className="h-3.5 w-3.5 text-red-400" />
-            Garrison Defenders ({zone.defenders.total})
+            {zone.defenderVisibility === 'hidden'
+              ? 'Garrison defenders · Hidden by fog of war'
+              : (zone.defenderVisibility === 'detected' ? 'Detected defenders' : 'Garrison defenders') + ' (' + zone.defenders.total + ')'}
           </span>
         </div>
-        <div className="grid grid-cols-4 gap-1.5 text-center font-mono text-[11px]">
+        {zone.defenderVisibility !== 'hidden' && <div className="grid grid-cols-4 gap-1.5 text-center font-mono text-[11px]">
           <div className="rounded border border-slate-800 bg-slate-900/60 py-1">
             <div className="text-[11px] text-red-400">SAM</div>
             <div className="font-bold text-slate-100">{zone.defenders.sam}</div>
@@ -199,7 +203,7 @@ export function ZoneStrikeBrief({
             <div className="text-[11px] text-sky-400">HELI</div>
             <div className="font-bold text-slate-100">{zone.defenders.air}</div>
           </div>
-        </div>
+        </div>}
 
         {defenderUnits.length > 0 && (
           <div className="mt-2 max-h-36 overflow-y-auto rounded border border-slate-800/80 divide-y divide-slate-800/60">

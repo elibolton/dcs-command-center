@@ -1,4 +1,5 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { revision } from './revision.js';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -64,16 +65,7 @@ export class AppUpdater {
     } catch {
       this.version = 'unknown';
     }
-    try {
-      this.commit = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-      }).trim();
-    } catch {
-      this.commit = null;
-    }
+    this.commit = revision?.slice(0, 7) ?? null;
   }
 
   private run(args: string[]): Promise<boolean> {

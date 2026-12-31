@@ -1,3 +1,5 @@
+import { DcsCommandBridge } from '../src/commandBridge.js';
+import { ingestHost } from '../src/ingestToken.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +10,15 @@ import { UdpIngestServer } from '../src/udpIngest.js';
 import { WorldStateManager } from '../src/worldState.js';
 
 describe('UdpIngestServer hardening', () => {
+  it.each(['change-me-example', ' ChangeMe ', ''])('limits unset tokens to loopback (%s)', token => {
+    expect(ingestHost(token, '0.0.0.0')).toBe('127.0.0.1');
+    const ingest = new UdpIngestServer(new WorldStateManager(), { port: 0, token });
+    expect(ingest.handleRawMessage(Buffer.from('{"serverId":"s1","type":"meta"}'))).toBe(true);
+    const bridge = new DcsCommandBridge(token);
+    bridge.registerTarget({ serverId: 's1', serverName: 'S', commandHost: '192.0.2.1', commandPort: 41235 });
+    expect(bridge.sendCommand('s1', { action: 'set_pause' }).detail).toContain('INGEST_TOKEN');
+  });
+
   it('drops non-object JSON (null, numbers, arrays) instead of throwing when a token is set', () => {
     const ingest = new UdpIngestServer(new WorldStateManager(), { port: 0, token: 'secret123' });
     for (const raw of ['null', '42', '"x"', '[]', 'true']) {

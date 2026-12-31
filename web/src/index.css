@@ -3,7 +3,19 @@
 
 /* Secondary text sits on near-black panels: the stock slate-500 is ~3.9:1 there, this is ~5:1 (WCAG AA) */
 @theme {
-  --color-slate-500: #7d8ca3;
+  --color-slate-500: #91a3b9;
+  --color-slate-950: #080d14;
+  --color-slate-900: #101923;
+  --color-slate-800: #263648;
+  --color-slate-100: #e6edf5;
+  --text-xs: 0.8125rem;
+  --spacing-control: 0.5rem;
+  --spacing-panel: 0.875rem;
+  --color-panel-edge: #34475d;
+  --color-control-edge: #586d86;
+  --shadow-panel: 0 6px 18px rgb(0 0 0 / 28%);
+  --radius-lg: 0.625rem;
+  --shadow-xl: 0 12px 30px rgb(0 0 0 / 38%);
 }
 
 /* A visible keyboard focus ring everywhere, including fields that hide the browser outline */
@@ -25,6 +37,22 @@
 }
 
 @layer base {
+  :root { color-scheme: dark; font-variant-numeric: tabular-nums; }
+  button:enabled, select:enabled, summary { cursor: pointer; }
+  button:disabled, select:disabled { cursor: not-allowed; opacity: .55; }
+  input[type=checkbox], input[type=radio] { accent-color: var(--color-sky-400); }
+  input, textarea, select, button { border-radius: var(--radius-md); }
+  table { font-variant-numeric: tabular-nums; border-collapse: collapse; }
+  :where(th, td) { padding: var(--spacing-control); text-align: left; }
+  :where(tbody tr + tr) { border-top: 1px solid var(--color-panel-edge); }
+  :where(button[aria-pressed=true]) { font-weight: 600; }
+  :where(select, input, textarea) { max-width: 100%; }
+  :where(select option) { color: var(--color-slate-100); background: var(--color-slate-900); }
+  :where(input, select, textarea, button, summary) { scroll-margin-block: 0.75rem; }
+  th { font-weight: 600; }
+  dialog { box-shadow: var(--shadow-xl); color: var(--color-slate-100); }
+  dialog::backdrop { background-color: rgb(0 0 0 / 60%); }
+
   html,
   body,
   #root {
@@ -35,6 +63,22 @@
     background-color: #070b12;
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
+}
+
+@layer components {
+  .ui-panel {
+    @apply rounded-lg border border-panel-edge bg-slate-900 p-panel text-sm text-slate-100 shadow-panel;
+    min-width: 0;
+  }
+  .ui-control {
+    @apply max-w-full min-w-0 rounded-md border border-control-edge bg-slate-900 px-3 py-control text-xs text-slate-100;
+    line-height: 1.3;
+  }
+  .ui-control:enabled:hover { border-color: var(--color-sky-400); }
+  .ui-control[aria-pressed=true] { @apply border-sky-400 bg-sky-950 font-semibold; }
+  .ui-dialog { @apply m-auto rounded-xl border border-panel-edge bg-slate-950 p-5 text-slate-100 shadow-xl; }
+  .ui-dialog::backdrop { background: rgb(0 0 0 / 70%); }
+  .ui-primary { @apply rounded-md bg-sky-800 px-3 py-control font-semibold text-white hover:bg-sky-700; }
 }
 
 .maplibregl-ctrl-attrib {
@@ -136,15 +180,25 @@ input,
   select,
   summary,
   [role="option"] {
-    min-height: 40px;
-    min-width: 40px;
+    min-height: 44px;
+    min-width: 44px;
   }
   /* 16 px or more, or iOS zooms the page in when the field takes focus */
-  input,
+  label:has(> input:is([type=checkbox],[type=radio])) {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  input:not([type=checkbox],[type=radio]),
   select,
   textarea {
     font-size: 16px !important;
-    min-height: 40px;
+    min-height: 44px;
+  }
+  .maplibregl-ctrl-attrib-button {
+    background-position: center !important;
+    background-repeat: no-repeat !important;
   }
   .maplibregl-ctrl-group button {
     width: 44px !important;
@@ -169,4 +223,13 @@ input,
   .touch-only {
     display: none !important;
   }
+}
+
+@media print {
+  body:has([data-print="yes"]) :is(main,fieldset) { display:block; height:auto; overflow:visible; border:0; }
+  body:has([data-print="yes"]) main > :not(fieldset:has([data-print="yes"])),
+  fieldset:has([data-print="yes"]) > :not([data-print="yes"]),
+  [data-print="yes"] > :not(.flight-print) { display:none; }
+  .flight-print { color:black; background:white; font-size:11pt; }
+  .flight-print li { break-inside:avoid; padding:4pt 0; border-bottom:1px solid #aaa; }
 }

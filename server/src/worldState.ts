@@ -37,8 +37,7 @@ import {
   AWACS_PATTERN,
   CARRIER_PATTERN,
   CONVOY_NAME_PATTERN,
-  INFANTRY_PATTERN,
-  SAM_PATTERN,
+  addDefender,
   TANKER_PATTERN,
 } from './unitClasses.js';
 import {
@@ -99,6 +98,8 @@ interface InternalFoothold {
 }
 
 interface InternalServerState {
+  missionSession?: number;
+  classifiedFoothold?: boolean;
   serverId: string;
   serverName: string;
   online: boolean;
@@ -111,7 +112,9 @@ interface InternalServerState {
   startTime: number;
   lastSeen: number;
   simFps?: number;
+  hookMs?: number;
   /** Protocol version the hook reports (`v` on every packet) */
+  coalitionSlots?: boolean;
   hookProtocol?: number;
   footholdCache?: { at: number; state: FootholdState | undefined };
   paused: boolean;
@@ -161,6 +164,7 @@ const STALL_CONVOY_MS = 90_000; // 90s stationary for a named convoy/supply grou
 
 
 export interface WorldStateHooks {
+  onMissionReset?: (serverId: string) => void;
   onChat?: (
     msg: Omit<ChatMessage, 'id'> & { ucid?: string; isCommand?: boolean; filtered?: 'censor' | 'block' }
   ) => void;
@@ -168,15 +172,20 @@ export interface WorldStateHooks {
     serverId: string,
     serverName: string,
     ev: MissionEvent,
-    ucidLookup: (name: string) => string | undefined
+    ucidLookup: (name: string, role?: 'actor' | 'target') => string | undefined
   ) => void;
+  onCrewState?: (server:string, slot:string, callsign:string, airborne:boolean, at:number)=>void;
   onPlayersHeartbeat?: (
     serverId: string,
     players: PlayerInfo[],
     ranks: Record<string, string>,
-    deltaSec: number
+    deltaSec: number,
+    paused: boolean,
+    session?: number
   ) => void;
+  onCsars?: (serverId: string, csars: FootholdCsar[]) => void;
   onZoneFlipped?: (serverId: string, serverName: string, zoneName: string, fromSide: Coalition, toSide: Coalition) => void;
+  onServerOffline?: (serverId: string) => void;
   /** A long-silent server was forgotten to make room: drop anything else kept for it */
   onServerEvicted?: (serverId: string) => void;
   /** Fired when a server is first seen or comes back after being offline (e.g. DCS restarted). */
@@ -270,6 +279,7 @@ export class WorldStateManager {
     for (const srv of this.servers.values()) if (!oldest || srv.lastSeen < oldest.lastSeen) oldest = srv;
     if (!oldest || Date.now() - oldest.lastSeen < 6 * 3600_000) return false;
     this.servers.delete(oldest.serverId);
+    this.lastPlayerTrackAt.delete(oldest.serverId);
     this.hooks.onServerEvicted?.(oldest.serverId);
     return true;
   }
@@ -284,12 +294,11 @@ export class WorldStateManager {
       if (typeof raw.cmdId === 'string') {
         this.hooks.onCommandAck?.(pkt.serverId, {
           cmdId: raw.cmdId,
-          ok: raw.ok !== false,
+          ok: raw.ok === true,
           detail: typeof raw.detail === 'string' ? raw.detail.slice(0, 300) : undefined,
         });
       }
-      const known = this.servers.get(pkt.serverId);
-      if (known) known.lastSeen = Date.now();
+      // A command reply is not a fresh telemetry sample.
       return;
     }
     if (pkt.type === 'player_ready') {
@@ -306,19 +315,37 @@ export class WorldStateManager {
     }
 
     const now = Date.now();
-    const isNew = !this.servers.has(pkt.serverId);
-    const s = this.getOrCreate(pkt.serverId, pkt.serverName, simulated);
-    const wasOnline = !isNew && s.online;
+    const previous = this.servers.get(pkt.serverId);
+    const session = pkt.missionSession;
+    if (session !== undefined && (!Number.isSafeInteger(session) || session < 0)) return;
+    // Reject delayed batches from the previous load. Legacy hooks have no session stamp.
+    if (previous?.missionSession !== undefined && session !== undefined && session < previous.missionSession) return;
+    const reset = session === undefined ? pkt.type === 'mission_reset' : previous?.missionSession !== session;
+    const wasOnline = previous?.online ?? false;
+    if (reset) {
+      this.servers.delete(pkt.serverId);
+      this.lastPlayerTrackAt.delete(pkt.serverId);
+      this.hooks.onMissionReset?.(pkt.serverId);
+    }
+    const s = this.getOrCreate(pkt.serverId, pkt.serverName || previous?.serverName, simulated);
+    if (reset) {
+      s.missionSession = session;
+      s.airbasesDirty = s.marksDirty = s.weaponsDirty = s.playersDirty = true;
+      s.drawingsDirty = s.weatherGridDirty = s.detectionsDirty = true;
+      for (const id of previous?.units.keys() ?? []) s.removedUnits.add(id);
+    }
     s.lastSeen = now;
     if (typeof pkt.v === 'number' && Number.isFinite(pkt.v)) s.hookProtocol = pkt.v;
     s.online = pkt.type !== 'server_offline';
-    if (s.online && (!wasOnline || pkt.type === 'mission_reset')) {
+    if (s.online && (!wasOnline || reset)) {
       this.hooks.onServerOnline?.(s.serverId);
     }
 
     switch (pkt.type) {
       case 'server_offline': {
         s.online = false;
+        this.lastPlayerTrackAt.delete(s.serverId);
+        this.hooks.onServerOffline?.(s.serverId);
         s.weapons.clear();
         s.lasers.clear();
         s.weaponsDirty = true;
@@ -333,38 +360,25 @@ export class WorldStateManager {
       case 'mission_reset': {
         if (pkt.missionName) s.missionName = pkt.missionName;
         if (typeof pkt.missionFile === 'string') s.missionFile = pkt.missionFile || undefined;
-        for (const id of s.units.keys()) s.removedUnits.add(id);
-        s.units.clear();
-        s.weapons.clear();
-        s.lasers.clear();
-        s.drawings = [];
-        s.weatherGrid = undefined;
-        s.detections = [];
-        s.detectionsAt = 0;
-        s.drawingsDirty = s.weatherGridDirty = s.detectionsDirty = true;
-        s.airbases.clear();
-        s.marks.clear();
-        s.trails.clear();
-        s.batches.clear();
-        s.stationarySince.clear();
-        s.foothold = undefined;
-        s.dirtyUnits.clear();
-        s.pendingTrailAppends.clear();
-        s.airbasesDirty = true;
-        s.marksDirty = true;
-        s.weaponsDirty = true;
-        s.footholdDirty = true;
-        s.footholdCache = undefined;
         return;
       }
 
       case 'meta': {
+        s.coalitionSlots=pkt.coalitionSlots===true;
+        // Wait for a successful collector observation after mission scripts have initialized.
+        // A positive result is sticky for this load, even if the campaign object later disappears.
+        if (pkt.isFoothold === true) s.classifiedFoothold = true;
+        else if (pkt.isFoothold === false && !s.classifiedFoothold &&
+          (simulated || (session && typeof pkt.missionTime === 'number' && pkt.missionTime >= 30))) {
+          s.classifiedFoothold = false;
+        }
         if (pkt.serverName) s.serverName = pkt.serverName;
         if (pkt.missionName) s.missionName = pkt.missionName;
-        if (typeof pkt.missionFile === 'string' && pkt.missionFile) s.missionFile = pkt.missionFile;
+        if (typeof pkt.missionFile === 'string') s.missionFile = pkt.missionFile || undefined;
         if (pkt.theatre) s.theatre = pkt.theatre;
         if (typeof pkt.missionTime === 'number') s.missionTime = pkt.missionTime;
         if (typeof pkt.startTime === 'number') s.startTime = pkt.startTime;
+        if (typeof pkt.hookMs === 'number' && Number.isFinite(pkt.hookMs)) s.hookMs = pkt.hookMs;
         if (typeof pkt.simFps === 'number' && Number.isFinite(pkt.simFps)) s.simFps = pkt.simFps;
         if (typeof pkt.paused === 'boolean') s.paused = pkt.paused;
         if (pkt.weather) s.weather = pkt.weather;
@@ -372,19 +386,20 @@ export class WorldStateManager {
         if (pkt.redBullseye) s.redBullseye = pkt.redBullseye;
         const playersArr = asArray<PlayerInfo>(pkt.players);
         if (playersArr !== undefined) {
-          s.players = playersArr;
+          // DCS reserves connection 1 for the host. Spectators are still connected humans.
+          s.players = playersArr.filter(p => p && String(p.id) !== '1' && typeof p.name === 'string');
           s.playersDirty = true;
           const prevTrack = this.lastPlayerTrackAt.get(s.serverId);
           const deltaSec = prevTrack ? Math.min(10, Math.max(0, (now - prevTrack) / 1000)) : 0;
           this.lastPlayerTrackAt.set(s.serverId, now);
-          if (this.hooks.onPlayersHeartbeat && s.players.length > 0 && !s.paused) {
+          if (this.hooks.onPlayersHeartbeat) {
             const ranks: Record<string, string> = {};
             if (s.foothold) {
               for (const [pn, c] of Object.entries(s.foothold.playerContributions)) {
                 if (c.rank) ranks[pn] = c.rank;
               }
             }
-            this.hooks.onPlayersHeartbeat(s.serverId, s.players, ranks, deltaSec);
+            this.hooks.onPlayersHeartbeat(s.serverId, s.players, ranks, s.paused ? 0 : deltaSec, Boolean(s.paused), s.missionSession);
           }
         }
         return;
@@ -398,6 +413,7 @@ export class WorldStateManager {
             source: 'dcs',
             author: pkt.author || 'Pilot',
             ucid: pkt.ucid ? String(pkt.ucid) : undefined,
+            all: pkt.all === true,
             isCommand: Boolean(pkt.isCommand),
             filtered: pkt.filtered === 'block' || pkt.filtered === 'censor' ? pkt.filtered : undefined,
             coalition: normalizeCoalition(pkt.coalition),
@@ -420,7 +436,8 @@ export class WorldStateManager {
         const jtacs = asArray<FootholdJtac>(pkt.jtacs);
         if (jtacs !== undefined) fh.jtacs = jtacs;
         const csars = asArray<FootholdCsar>(pkt.csars);
-        if (csars !== undefined) fh.csars = csars;
+        if (csars !== undefined) fh.csars = csars.filter(c => c && typeof c.id === 'string' && c.id
+          && typeof c.pilotName === 'string' && typeof c.freq === 'string');
         const sideMissions = asArray<FootholdSideMission>(pkt.sideMissions);
         if (sideMissions !== undefined) fh.sideMissions = sideMissions;
         const ctldCrates = asArray<CtldCrate>(pkt.ctldCrates);
@@ -430,6 +447,7 @@ export class WorldStateManager {
         }
         s.footholdDirty = true;
         s.footholdCache = undefined;
+        if (csars !== undefined) this.hooks.onCsars?.(s.serverId, fh.csars);
         return;
       }
 
@@ -662,6 +680,8 @@ export class WorldStateManager {
       seenIds.add(id);
       const prev = s.units.get(id);
       s.units.set(id, unit);
+      if (scope==='air' && unit.player && typeof r.inAir==='boolean')
+        this.hooks.onCrewState?.(s.serverId,id,unit.player,r.inAir,now);
       // Parked aircraft and static ground units arrive unchanged every few seconds: only send what moved
       // or changed (clients dead-reckon from updatedAt, which for a unit at rest doesn't matter)
       if (!prev || unitChanged(prev, unit)) s.dirtyUnits.add(id);
@@ -789,23 +809,39 @@ export class WorldStateManager {
       const kind = String(r.kind ?? '') as MissionEventKind;
       if (!kind) continue;
 
+      // Older hooks put the joining pilot's UCID in actorType. Extract it before
+      // display formatting so numeric callsigns cannot turn into identifiers.
+      const presence = kind === 'player_join' || kind === 'player_leave';
+      const joinUcid = kind === 'player_join' ? String(r.ucid || r.actorType || '') : '';
+      const actor = String(r.actor ?? '');
+      const target = String(r.target ?? '');
+      const actorPlayer = presence ? true : typeof r.actorPlayer === 'boolean' ? r.actorPlayer : undefined;
+      const targetPlayer = typeof r.targetPlayer === 'boolean' ? r.targetPlayer : undefined;
+      const actorCategory = String(r.actorCategory || '') || undefined;
+      const targetCategory = String(r.targetCategory || '') || undefined;
+      const actorMapObject = !actorPlayer && (actorCategory ? actorCategory === 'scenery' : isMapObjectName(actor));
+      if (kind === 'dead' && actorMapObject) continue;
+      const targetMapObject = !targetPlayer && (targetCategory ? targetCategory === 'scenery' : isMapObjectName(target));
       this.eventCounter += 1;
       const ev: MissionEvent = {
         id: `${s.serverId}-${this.eventCounter}`,
         t: Number(r.t) || s.missionTime,
         receivedAt: now,
         kind,
-        actor: readableUnitName(String(r.actor ?? ''), r.actorType ? String(r.actorType) : undefined) ?? '',
-        actorType: r.actorType ? String(r.actorType) : undefined,
+        missionSession: s.missionSession, actorPlayer, targetPlayer, actorCategory, targetCategory,
+        actorUnitId: String(r.actorUnitId || '') || undefined,
+        targetUnitId: String(r.targetUnitId || '') || undefined,
+        actor: !actorMapObject ? actor : readableUnitName(actor, r.actorType ? String(r.actorType) : undefined) ?? '',
+        actorType: !presence && r.actorType ? String(r.actorType) : undefined,
         actorCoalition: normalizeCoalition(r.actorCoalition),
-        target: r.target ? readableUnitName(String(r.target), r.targetType ? String(r.targetType) : undefined) : undefined,
+        target: !targetMapObject ? target || undefined : r.target ? readableUnitName(String(r.target), r.targetType ? String(r.targetType) : undefined) : undefined,
         targetType: r.targetType ? String(r.targetType) : undefined,
         targetCoalition: r.targetCoalition ? normalizeCoalition(r.targetCoalition) : undefined,
         weapon: r.weapon ? String(r.weapon) : undefined,
         lat: typeof r.lat === 'number' && Number.isFinite(r.lat) ? r.lat : undefined,
         lon: typeof r.lon === 'number' && Number.isFinite(r.lon) ? r.lon : undefined,
-        actorMapObject: isMapObjectName(String(r.actor ?? '')) || undefined,
-        targetMapObject: isMapObjectName(r.target ? String(r.target) : undefined) || undefined,
+        actorMapObject: actorMapObject || undefined,
+        targetMapObject: targetMapObject || undefined,
       };
 
       s.events.push(ev);
@@ -815,9 +851,15 @@ export class WorldStateManager {
       s.pendingEvents.push(ev);
 
       if (this.hooks.onMissionEvent) {
-        this.hooks.onMissionEvent(s.serverId, s.serverName, ev, (playerName) => {
-          const found = s.players.find((p) => p.name.toLowerCase() === playerName.toLowerCase());
-          return found?.ucid;
+        this.hooks.onMissionEvent(s.serverId, s.serverName, ev, (playerName, role) => {
+          if (joinUcid && playerName === actor) return joinUcid;
+          const victim = role === 'target' || (!role && playerName !== actor);
+          if ((victim ? targetPlayer : actorPlayer) === false || (victim ? targetMapObject : actorMapObject)) return;
+          const unit = victim ? ev.targetUnitId : ev.actorUnitId;
+          const candidates = s.players.filter(p => p.name.toLowerCase() === playerName.toLowerCase());
+          const matches = unit ? candidates.filter(p => String(p.slot).split('_')[0] === unit) : [];
+          if (matches.length === 1) return matches[0].ucid;
+          return candidates.length === 1 ? candidates[0].ucid : undefined;
         });
       }
     }
@@ -915,12 +957,7 @@ export class WorldStateManager {
         if (u.cat === 'plane') continue; // fast movers aren't zone garrison defenders
         const dist = distanceMeters(z.lat, z.lon, u.lat, u.lon);
         if (dist <= Math.max(z.radiusM * 1.15, 2500)) {
-          defenders.total++;
-          defenders.unitIds.push(u.id);
-          if (u.cat === 'heli') defenders.air++;
-          else if (SAM_PATTERN.test(u.type)) defenders.sam++;
-          else if (INFANTRY_PATTERN.test(u.type)) defenders.infantry++;
-          else defenders.armor++;
+          addDefender(defenders, u);
         }
       }
 
@@ -1039,6 +1076,8 @@ export class WorldStateManager {
     for (const s of this.servers.values()) {
       if (s.online && now - s.lastSeen > SERVER_OFFLINE_MS) {
         s.online = false;
+        this.lastPlayerTrackAt.delete(s.serverId);
+        this.hooks.onServerOffline?.(s.serverId);
         if (s.players.length > 0) {
           s.players = [];
           s.playersDirty = true;
@@ -1073,6 +1112,15 @@ export class WorldStateManager {
         }
       }
     }
+  }
+
+  public getHookProtocol(serverId: string): number | undefined {
+    return this.servers.get(serverId)?.hookProtocol;
+  }
+
+  public getMissionSession(serverId: string): number | undefined {
+    const s = this.servers.get(serverId);
+    return s?.online ? s.missionSession : undefined;
   }
 
   /** Full path of the .miz the server has loaded, when its hook reports it */
@@ -1118,6 +1166,7 @@ export class WorldStateManager {
       serverName: s.serverName,
       online: s.online,
       theatre: s.theatre,
+      missionSession: s.missionSession,
       missionName: s.missionName,
       missionTime: s.missionTime,
       startTime: s.startTime,
@@ -1128,22 +1177,44 @@ export class WorldStateManager {
       weaponCount: s.weapons.size,
       lastSeen: s.lastSeen,
       simFps: s.simFps,
+      hookMs: s.hookMs,
       hookProtocol: s.hookProtocol,
+      coalitionSlots:s.coalitionSlots,
       paused: s.paused,
       simulated: s.simulated,
-      isFoothold: Boolean(s.foothold?.active),
+      isFoothold: s.foothold?.active || s.classifiedFoothold,
       footholdProgress,
     };
   }
 
-  /**
-   * People on a server, or null when unknown (no live telemetry). DCS lists the dedicated server itself
-   * as player 1, so `summary.playerCount` is never 0 on one.
-   */
-  public getPilotCount(serverId: string): number | null {
+  /** Live roster for eligibility checks, excluding the host. */
+  public getRoster(serverId: string): readonly PlayerInfo[] {
     const s = this.servers.get(serverId);
-    if (!s?.online) return null;
-    return s.players.filter((p) => String(p.id) !== '1').length;
+    return s?.online ? s.players : [];
+  }
+
+  /** Count pilots other than the host, or return null until a roster arrives. */
+  public getPilotCount(serverId: string, maxAgeMs = Infinity): number | null {
+    const s = this.servers.get(serverId);
+    const last = this.lastPlayerTrackAt.get(serverId);
+    if (!s?.online || last === undefined || Date.now() - last > maxAgeMs) return null;
+    return s.players.length;
+  }
+
+  private displayRoster(s: { players: PlayerInfo[]; units: Map<string, UnitState> }): PlayerInfo[] {
+    if (!s.players.length) return [];
+    const types = new Map<string, string>();
+    for (const unit of s.units.values()) {
+      if (!unit.player || !unit.type) continue;
+      const key = `${unit.coalition}:${unit.player}`;
+      types.set(key, types.has(key) ? '' : unit.type);
+    }
+    return s.players.map(p => {
+      const spectator = p.coalition === 'neutral' || p.slot === '0' || p.slot === '';
+      const aircraft = p.aircraft || types.get(`${p.coalition}:${p.name}`);
+      const seatLabel = spectator ? 'Spectator' : aircraft && !/^\d+(_\d+)?$/.test(aircraft) ? aircraft : 'In slot';
+      return { ...p, seatLabel };
+    });
   }
 
   public getAllSummaries(): ServerSummary[] {
@@ -1164,7 +1235,7 @@ export class WorldStateManager {
       weather: s.weather,
       blueBullseye: s.blueBullseye,
       redBullseye: s.redBullseye,
-      players: s.players,
+      players: this.displayRoster(s),
       units: Array.from(s.units.values()),
       weapons: Array.from(s.weapons.values()),
       lasers: Array.from(s.lasers.values()),
@@ -1241,7 +1312,7 @@ export class WorldStateManager {
       weather: s.weather,
       blueBullseye: s.blueBullseye,
       redBullseye: s.redBullseye,
-      players: s.playersDirty ? s.players : undefined,
+      players: s.playersDirty ? this.displayRoster(s) : undefined,
       unitsUpserted,
       unitsRemoved,
       weapons: Array.from(s.weapons.values()),

@@ -13,6 +13,15 @@ function mockMiz(theatre: string): Buffer {
   ]);
 }
 
+export const sampleMissions: Record<string, string[]> = {
+  'foothold-afghanistan': [
+    'Foothold_AF_6.6.0_Coldwar-Modern-Vietnam.miz',
+    'Foothold_AF_6.5.2_Modern.miz',
+  ],
+  'syria-ops': ['Foothold_Syria_Modern_v1.9.miz', 'Syria_Liberation_PvE.miz'],
+  'caucasus-training': ['Squadron_Training_BFM_v3.miz', 'Carrier_Quals_Caucasus.miz'],
+};
+
 export class MissionManager {
   constructor(
     private readonly fallbackRoot: string,
@@ -44,15 +53,7 @@ export class MissionManager {
   }
 
   public seedMockMissionsIfEmpty(): void {
-    const seeds: Record<string, string[]> = {
-      'foothold-afghanistan': [
-        'Foothold_AF_6.6.0_Coldwar-Modern-Vietnam.miz',
-        'Foothold_AF_6.5.2_Modern.miz',
-      ],
-      'syria-ops': ['Foothold_Syria_Modern_v1.9.miz', 'Syria_Liberation_PvE.miz'],
-      'caucasus-training': ['Squadron_Training_BFM_v3.miz', 'Carrier_Quals_Caucasus.miz'],
-    };
-
+    const seeds = sampleMissions;
     const theatres: Record<string, string> = {
       'foothold-afghanistan': 'Afghanistan',
       'syria-ops': 'Syria',

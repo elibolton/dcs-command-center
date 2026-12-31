@@ -48,9 +48,12 @@ describe('ReplayRecorder', () => {
     const pub = rec.frames('s', 0, 1, false);
     expect(pub.frames[0].units.map((u) => u[0])).toEqual(['jet']);
     expect(pub.frames[0].weapons.map((w) => w[0])).toEqual(['w1']);
+    expect(JSON.stringify(pub)).not.toContain('bandit');
+    expect(rec.trackBytes('s')).toBeGreaterThan(0);
     expect(pub.frames[0].hidden).toBeUndefined();
     expect(Object.keys(pub.info)).toEqual(['jet']);
     const adm = rec.frames('s', 0, 1, true);
+    expect(adm.frames[0].weapons[0][8]).toBe('bandit');
     expect(adm.frames[0].units).toHaveLength(2);
     expect(rec.index('s', false).events[0].event.lat).toBeUndefined();
     expect(rec.index('s', true).events[0].event.lat).toBe(43);
@@ -65,4 +68,17 @@ describe('ReplayRecorder', () => {
     rec.record('s', { missionName: 'm2', units, weapons: [], newEvents: [] }, REPLAY_RETENTION_MS + 10_000);
     expect(rec.index('s', true)).toMatchObject({ missionName: 'm2', start: REPLAY_RETENTION_MS + 10_000 });
   });
+});
+
+it('keeps historical pilot versions and isolates same-name mission reloads', () => {
+  const rec = new ReplayRecorder();
+  const sample = (t: number, player: string, missionSession = 1) => rec.record('s', {
+    missionName: 'training', missionSession, units: [{ ...unit('jet', 'plane', 42), player }], weapons: [], newEvents: [],
+  }, t);
+  sample(0, 'Old');
+  sample(2000, 'New');
+  const chunk = rec.frames('s', 0, 2000, false);
+  expect(chunk.frames.map(f => chunk.info[f.units[0][6] ?? 'jet'].player)).toEqual(['Old', 'New']);
+  sample(4000, 'Other', 2);
+  expect(rec.index('s', false).start).toBe(4000);
 });

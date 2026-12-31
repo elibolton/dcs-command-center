@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Rules } from './Rules';
+import { AdminHistory } from './AdminHistory';
+import { DiscordPreview } from './DiscordPreview';
+import { TrainingPanel } from './TrainingPanel';
+import { CaseReview } from './CaseReview';
+import { Timeline } from './Timeline';
+import { AdminHealth } from './AdminHealth';
+import { adminMutation } from '../adminMutation';
+import { confirmedPost } from '../confirmedPost';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { notifyAdminAuthChanged } from '../hooks/useTelemetry';
 import {
   Clock,
@@ -22,7 +31,6 @@ import {
   HostTelemetry,
   InfractionRecord,
   ManagedServerStatus,
-  MissionFileInfo,
   PlayerInfo,
   ScheduleStatus,
   ServerLiveDetails,
@@ -31,10 +39,12 @@ import {
 import { AdminLogsTab } from './AdminLogsTab';
 import { AdminMissionsTab } from './AdminMissionsTab';
 import { AdminModerationTab } from './AdminModerationTab';
+import { LaunchPreset } from './LaunchPreset';
 import { AdminSlotsTab } from './AdminSlotsTab';
 import { AdminMessagesTab } from './AdminMessagesTab';
 import { AdminWeatherTab } from './AdminWeatherTab';
 import { AdminModsTab } from './AdminModsTab';
+import { mayLeaveDraft } from '../lib/drafts';
 import { AdminChatFilterPanel } from './AdminChatFilterPanel';
 import { AdminLogin } from './AdminLogin';
 import { ChatBridgePanel } from './ChatBridgePanel';
@@ -42,21 +52,22 @@ import { ServerCard } from './ServerCard';
 import type { DiscordChannelList } from './DiscordChannelPicker';
 import { AppUpdateControl } from './AppUpdateControl';
 
-type AdminTab = 'servers' | 'missions' | 'moderation' | 'slots' | 'messages' | 'weather' | 'mods' | 'logs';
+import { AdminFlights } from './Flights';
+type AdminTab = 'rules' | 'training' | 'timeline' | 'flights' | 'servers' | 'missions' | 'moderation' | 'slots' | 'messages' | 'weather' | 'mods' | 'logs' | 'discord' | 'health' | 'history';
 
 interface AdminConsoleProps {
+  onSetup?: () => void;
   activeServerId: string | null;
-  onlinePlayers: PlayerInfo[];
   onOpenServerOnMap?: (serverId: string) => void;
 }
 
-export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpenServerOnMap }: AdminConsoleProps) {
+export function AdminConsole({ onSetup, activeServerId, onOpenServerOnMap }: AdminConsoleProps) {
   // The public map feed omits UCIDs; the admin API supplies them for kick/ban/watch actions
-  const [ucidByName, setUcidByName] = useState<Record<string, string>>({});
-  const onlinePlayers = useMemo(
-    () => livePlayers.map((p) => ({ ...p, ucid: p.ucid ?? ucidByName[p.name] })),
-    [livePlayers, ucidByName]
-  );
+  const [roster, setRoster] = useState<{ serverId: string; players: PlayerInfo[] }>();
+  const overviewEpoch = useRef(0);
+  const overviewRequest = useRef(0);
+  const latestResponse = useRef(0);
+  const [recent, setRecent] = useState<Array<{at:number; server?:string; action:string; outcome:string}>>([]);
   const [tab, setTab] = useState<AdminTab>('servers');
   const [authRequired, setAuthRequired] = useState(false);
   const [setupCodeRequired, setSetupCodeRequired] = useState(false);
@@ -75,9 +86,17 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   const [processControl, setProcessControl] = useState<'command_center' | 'dcsserverbot'>('command_center');
   const [chatPrefix, setChatPrefix] = useState('-');
   const external = processControl === 'dcsserverbot';
-  const [discord, setDiscord] = useState<{ configured: boolean; ready: boolean; botTag: string | null } | null>(
+  const [checking, setChecking] = useState(false);
+  const [discord, setDiscord] = useState<{ configured: boolean; ready: boolean; botTag: string | null;
+    guildId?: string;
+    subscriptions?:Record<string,boolean>;
+    mapWarning?:string;
+    diagnostics?:{server:string;process?:string;feed:string;lastSeen?:number;log:string;chat:string}[];
+    routes?: Array<{ purpose: string; serverId?: string; channelId?: string }>;
+    delivery?: Array<{ lastSuccess?: number; checkedAt: number; purpose: string; channelId: string; error: string | null }> } | null>(
     null
   );
+  const [standings, setStandings] = useState<Array<{id:string;pilot:string;points:number;updated:number}>>([]);
   const [bans, setBans] = useState<BanRecord[]>([]);
   const [watchlist, setWatchlist] = useState<WatchlistRecord[]>([]);
   const [infractions, setInfractions] = useState<InfractionRecord[]>([]);
@@ -86,8 +105,6 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
 
   // Mission browser & log tailer state
   const [selectedToolServer, setSelectedToolServer] = useState<string>(activeServerId || '');
-  const [missions, setMissions] = useState<MissionFileInfo[]>([]);
-  const [missionsDir, setMissionsDir] = useState('');
   const [uploadingMiz, setUploadingMiz] = useState(false);
   const [creatingBackup, setCreatingBackup] = useState(false);
 
@@ -103,13 +120,16 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   const insecureAdmin =
     window.location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
 
-  const effectiveServerId = selectedToolServer || activeServerId || managedServers[0]?.serverId || '';
-
+  const preferred = selectedToolServer || activeServerId || '';
+  const effectiveServerId = managedServers.length && !managedServers.some(s => s.serverId === preferred)
+    ? managedServers[0].serverId : preferred;
+  const onlinePlayers = roster?.serverId === effectiveServerId ? roster.players : [];
+  const [chatTarget, setChatTarget] = useState('');
+  const [sendingChat, setSendingChat] = useState(false);
   useEffect(() => {
-    if (!selectedToolServer && activeServerId) {
-      setSelectedToolServer(activeServerId);
-    }
-  }, [activeServerId, selectedToolServer]);
+    setChatInput('');
+    setBroadcastMode(false);
+  }, [tab, effectiveServerId, authorized]);
 
   const flash = (msg: string) => {
     setToast(msg);
@@ -139,17 +159,23 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
 
   const loadOverview = useCallback(async () => {
     if (!authorized) return;
+    const epoch = overviewEpoch.current;
+    const request = ++overviewRequest.current;
+    // A slow poll can still populate the UI while the next poll is in flight.
+    const stale = () => epoch !== overviewEpoch.current || request < latestResponse.current;
     // Only what the open tab shows (the 4 s poll used to fetch everything)
     const params = new URLSearchParams({ sections: tab });
-    if (activeServerId) params.set('serverId', activeServerId);
+    if (effectiveServerId) params.set('serverId', effectiveServerId);
     const qs = `?${params}`;
     let res: Response;
     try {
       res = await fetch(`/api/admin/overview${qs}`, { headers: authHeaders() });
     } catch {
+      if (stale()) return;
       setOffline('Lost connection to the Command Center. Showing the last data; retrying…');
       return;
     }
+    if (stale()) return;
     if (res.status === 401) {
       setAuthorized(false);
       return;
@@ -158,8 +184,11 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
       setOffline(`The Command Center answered ${res.status}. Retrying…`);
       return;
     }
+    const data = await res.json().catch(() => null);
+    if (stale()) return;
+    latestResponse.current = request;
     setOffline(null);
-    const data = await res.json();
+    if (!data) { setOffline('Invalid overview response. Retrying…'); return; }
     setHost(data.host ?? null);
     setManagedServers(data.managedServers ?? []);
     setDiscord(data.discord ?? null);
@@ -171,26 +200,30 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
       setSimFpsByServer(data.simFpsByServer ?? {});
       setServerDetailsById(data.serverDetailsById);
       setSchedules(data.schedules ?? []);
+      setRecent(data.recentActions ?? []);
+      setChatTarget(effectiveServerId);
       setChat(data.chat ?? []);
     }
     if (data.bans) {
+      setStandings(data.standings ?? []);
       setBans(data.bans);
       setWatchlist(data.watchlist ?? []);
       setInfractions(data.infractions ?? []);
     }
     if (data.backups) setBackups(data.backups);
-    if (activeServerId) {
-      const pr = await fetch(`/api/admin/players?serverId=${encodeURIComponent(activeServerId)}`, {
+    if (effectiveServerId && (tab === 'moderation' || tab === 'slots')) {
+      const pr = await fetch(`/api/admin/players?serverId=${encodeURIComponent(effectiveServerId)}`, {
         headers: authHeaders(),
       }).catch(() => null);
-      if (pr?.ok) {
-        const pd = (await pr.json()) as { players?: PlayerInfo[] };
-        const map: Record<string, string> = {};
-        for (const pl of pd.players ?? []) if (pl.ucid) map[pl.name] = pl.ucid;
-        setUcidByName(map);
-      }
+      const pd = pr?.ok ? await pr.json().catch(() => null) : null;
+      if (stale()) return;
+      if (pr?.status === 401) setAuthorized(false);
+      if (!Array.isArray(pd?.players)) {
+        setRoster(undefined);
+        setOffline('Player roster unavailable. Refreshing automatically…');
+      } else setRoster({ serverId: effectiveServerId, players: pd.players });
     }
-  }, [authorized, activeServerId, authHeaders, tab]);
+  }, [authorized, effectiveServerId, authHeaders, tab]);
 
   const handleLogout = async () => {
     await fetch('/api/admin/logout', { method: 'POST', headers: authHeaders() }).catch(() => undefined);
@@ -199,19 +232,6 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     setToken('');
     setAuthorized(false);
   };
-
-  const loadMissions = useCallback(async () => {
-    if (!authorized || !effectiveServerId) return;
-    const res = await fetch(`/api/admin/missions/${encodeURIComponent(effectiveServerId)}`, {
-      headers: authHeaders(),
-    }).catch(() => null);
-    if (res?.ok) {
-      const data = await res.json();
-      setMissions(data.missions ?? []);
-      setMissionsDir(data.dir ?? '');
-    }
-  }, [authorized, effectiveServerId, authHeaders]);
-
 
   const checkAuthRef = useRef(checkAuth);
   checkAuthRef.current = checkAuth;
@@ -231,15 +251,11 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      overviewEpoch.current++;
       clearInterval(t);
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [authorized, loadOverview]);
-
-  useEffect(() => {
-    if (tab === 'missions') void loadMissions();
-  }, [tab, loadMissions]);
-
 
   const handleLogin = async () => {
     setAuthError('');
@@ -268,7 +284,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     void fetch('/api/admin/discord/channels', { headers: authHeaders() })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (!cancelled && d) setDiscordChannels(d);
+        if (!cancelled && Array.isArray(d?.channels)) setDiscordChannels(d);
       })
       .catch(() => undefined);
     return () => {
@@ -276,8 +292,22 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     };
   }, [authorized, tab, authHeaders, discordChannels?.ready]);
 
+  const testRoute = async (purpose: string, channelId: string) => {
+    if (!window.confirm(`Send a visible test message to Discord channel ${channelId} for ${purpose}?`)) return;
+    setChecking(true);
+    try {
+      const res = await fetch('/api/admin/discord/test', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ channelId, purpose }) });
+      const result = await res.json();
+      flash(result.detail || result.error || 'Discord test failed');
+      void loadOverview();
+    } catch { flash('Unable to reach the Command Center'); }
+    finally { setChecking(false); }
+  };
+
   const runServerAction = async (serverId: string, action: string, extra?: Record<string, unknown>) => {
-    const res = await fetch(`/api/admin/servers/${encodeURIComponent(serverId)}/action`, {
+    const res = await confirmedPost(`/api/admin/servers/${encodeURIComponent(serverId)}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ action, ...extra }),
@@ -288,23 +318,26 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   };
 
   const updateSchedule = async (serverId: string, patch: Record<string, unknown>) => {
-    const res = await fetch(`/api/admin/scheduler/${encodeURIComponent(serverId)}`, {
+    const ok = await adminMutation(`/api/admin/scheduler/${encodeURIComponent(serverId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify(patch),
-    });
-    if (res.ok) {
+    }, flash);
+    if (ok) {
       flash(`Updated schedule for ${serverId}`);
       void loadOverview();
     }
+    return ok;
   };
 
   const queueEmptyRestart = async (serverId: string, cancel = false) => {
     const endpoint = cancel ? 'cancel-restart' : 'queue-empty-restart';
-    const res = await fetch(`/api/admin/scheduler/${encodeURIComponent(serverId)}/${endpoint}`, {
+    const res = await confirmedPost(`/api/admin/scheduler/${encodeURIComponent(serverId)}/${endpoint}`, {
       method: 'POST',
       headers: authHeaders(),
     });
+    const data = await res.json();
+    if (!data.ok || data.cancelled || data.announced) return flash(data.detail || data.error || 'Request failed');
     if (res.ok) {
       flash(cancel ? `Cancelled queued restart on ${serverId}` : `Queued empty-server restart on ${serverId}`);
       void loadOverview();
@@ -312,9 +345,9 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   };
 
   const runDcsUpdate = async () => {
-    const res = await fetch('/api/admin/dcs-update', { method: 'POST', headers: authHeaders() });
+    const res = await confirmedPost('/api/admin/dcs-update', { method: 'POST', headers: authHeaders() });
     const data = await res.json();
-    flash(data.detail || 'Update triggered');
+    flash(data.detail || data.error || (data.ok ? 'Update requested' : 'Update request failed'));
     void loadOverview();
   };
 
@@ -334,7 +367,6 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
       const data = await res.json();
       if (data.ok) {
         flash(`Uploaded ${data.mission.name} to ${effectiveServerId}`);
-        void loadMissions();
       } else {
         flash(data.error || 'Upload failed');
       }
@@ -343,15 +375,15 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
     }
   };
 
-  const loadMissionFile = async (filename: string) => {
+  const loadMissionFile = async (filename: string, playlistTicket?: string) => {
     if (!effectiveServerId) return;
-    const res = await fetch(`/api/admin/missions/${encodeURIComponent(effectiveServerId)}/load`, {
+    const res = await confirmedPost(`/api/admin/missions/${encodeURIComponent(effectiveServerId)}/load`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ filename }),
+      body: JSON.stringify({ filename, playlistTicket }),
     });
     const data = await res.json();
-    flash(data.detail || data.error || 'Command sent');
+    flash(data.detail || data.error || (data.ok ? 'Command sent' : 'Command failed'));
   };
 
   const triggerBackup = async () => {
@@ -360,7 +392,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
       const res = await fetch('/api/admin/backups', { method: 'POST', headers: authHeaders() });
       const data = await res.json();
       if (data.ok) {
-        flash(`Backup created: ${data.backup.filename}`);
+        flash(`Backup ${data.backup.status} · ${data.backup.skipped.length} omissions`);
         void loadOverview();
       } else {
         flash(data.error || 'Backup failed');
@@ -385,8 +417,10 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   };
 
   const sendChat = async () => {
-    const targetServer = activeServerId || managedServers[0]?.serverId;
-    if (!targetServer || !chatInput.trim()) return;
+    const targetServer = effectiveServerId;
+    if (!targetServer || chatTarget !== targetServer || !chatInput.trim() || sendingChat) return;
+    const epoch = overviewEpoch.current;
+    setSendingChat(true);
     const res = await fetch('/api/admin/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -396,50 +430,42 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
         author: 'Admin',
         broadcast: broadcastMode,
       }),
-    });
-    const data = await res.json();
-    if (data.ok) {
+    }).catch(() => null);
+    const data = await res?.json().catch(() => null);
+    setSendingChat(false);
+    if (epoch !== overviewEpoch.current) return;
+    if (res?.ok && data?.ok) {
       setChatInput('');
-      flash(broadcastMode ? 'Broadcast sent to DCS HUD + chat' : 'Message sent to DCS chat');
+      flash(data.detail || `Chat accepted · ${targetServer}`);
       void loadOverview();
-    }
+    } else flash(data?.error || `Chat delivery unconfirmed · ${targetServer}`);
   };
 
-  const kickPlayer = async (target: string, serverIdOverride?: string) => {
-    const targetServer = serverIdOverride || activeServerId || managedServers[0]?.serverId;
-    if (!targetServer) return;
-    const res = await fetch('/api/admin/kick', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ serverId: targetServer, target, reason: 'Kicked via Web Admin' }),
-    });
-    const data = await res.json();
-    flash(data.detail || `Kicked ${target}`);
+  const moderatePlayer = async (kind: 'kick' | 'spectate', player: PlayerInfo, serverId = effectiveServerId) => {
+    if (!serverId || !player.ucid) return flash('Wait for the pilot identity to load.');
+    const res = await fetch('/api/admin/' + kind, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ serverId, targetId: player.id, targetName: player.name, targetUcid: player.ucid }),
+    }).catch(() => null);
+    const data = await res?.json().catch(() => null);
+    flash(data?.detail || data?.error || 'Could not confirm the action.');
   };
 
-  const spectatePlayer = async (target: string, serverIdOverride?: string) => {
-    const targetServer = serverIdOverride || activeServerId || managedServers[0]?.serverId;
-    if (!targetServer) return;
-    const res = await fetch('/api/admin/spectate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ serverId: targetServer, target }),
-    });
-    const data = await res.json();
-    flash(data.detail || `Moved ${target} to spectators`);
+  const clearPenalty = async (row: typeof standings[number], reason: string) => {
+    if (!reason || !window.confirm(`Clear all ${row.points} fleet-wide points for ${row.pilot} (${row.id.slice(-8)})?\n${reason}`)) return;
+    const response = await fetch('/api/admin/teamkills/clear', {
+      method: 'POST', headers: { ...authHeaders(), 'Content-Type':'application/json' },
+      body: JSON.stringify({ id:row.id, points:row.points, updated:row.updated, reason }),
+    }).catch(() => null);
+    flash(response?.ok ? 'Points cleared and logged' : response?.status === 409 ? 'Points changed. Review the updated standing.' : 'Clear unconfirmed. Check Activity.');
+    void loadOverview();
   };
 
-  const moderatePlayer = async (kind: 'kick' | 'spectate', target: string, serverId: string) => {
-    if (kind === 'kick') await kickPlayer(target, serverId);
-    else await spectatePlayer(target, serverId);
-  };
-
-  /** Bans a UCID (hours 0 or less: permanent). Resolves true when the server stored it. */
-  const addBan = async (ucidVal: string, nameVal: string, reasonVal: string, hours: number): Promise<boolean> => {
+  const addBan = async (ucidVal: string, nameVal: string, reasonVal: string, hours: number | null): Promise<boolean> => {
     const u = ucidVal.trim();
     const n = nameVal.trim();
     const r = reasonVal.trim() || 'Banned via Web Admin';
-    const hrs = Number.isFinite(hours) ? hours : 0;
+    if (hours !== null && (!Number.isFinite(hours) || hours <= 0)) return false;
     if (!u) return false;
     const res = await fetch('/api/admin/bans', {
       method: 'POST',
@@ -448,22 +474,23 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
         ucid: u,
         playerName: n,
         reason: r,
-        durationHours: hrs > 0 ? hrs : null,
+        permanent: hours === null,
+        durationHours: hours,
       }),
     });
     const data = await res.json();
     if (data.ok) {
-      flash(`Banned ${n || u} ${hrs > 0 ? `for ${hrs}h` : 'permanently'}`);
+      flash(`Banned ${n || u} ${hours !== null ? `for ${hours}h` : 'permanently'}`);
       void loadOverview();
-    }
+    } else flash(data.error || 'Ban could not be saved.');
     return Boolean(data.ok);
   };
 
   const removeBan = async (ucid: string) => {
-    await fetch(`/api/admin/bans/${encodeURIComponent(ucid)}`, {
+    if (!await adminMutation(`/api/admin/bans/${encodeURIComponent(ucid)}`, {
       method: 'DELETE',
       headers: authHeaders(),
-    });
+    }, flash)) return;
     flash(`Removed ban for ${ucid}`);
     void loadOverview();
   };
@@ -488,13 +515,43 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
   };
 
   const removeWatch = async (ucid: string) => {
-    await fetch(`/api/admin/watchlist/${encodeURIComponent(ucid)}`, {
+    if (!await adminMutation(`/api/admin/watchlist/${encodeURIComponent(ucid)}`, {
       method: 'DELETE',
       headers: authHeaders(),
-    });
+    }, flash)) return;
     flash(`Removed ${ucid} from Watchlist`);
     void loadOverview();
   };
+
+  const navigation = useRef<HTMLDialogElement>(null);
+  const sections = [
+              ['servers', 'Servers & Scheduler', Server, managedServers.length],
+              ['history', 'Activity', Clock, 0],
+              ['rules','Rules & extensions',Package,0],
+              ['health', 'Health', Cpu, 0],
+              ['flights', 'Sortie logbook', Clock, 0],
+              ['timeline', 'Campaign timeline', Clock, 0],
+              ['training', 'Squadrons & careers', Clock, 0],
+              ['missions', 'Missions & Backups', FolderOpen, counts?.backups ?? backups.length],
+              ['moderation', 'Moderation & Watchlist', ShieldBan, counts ? counts.bans + counts.watchlist : bans.length + watchlist.length],
+              ['slots', 'Reserved Slots', Lock, 0],
+              ['messages', 'Messages', MessageSquare, 0],
+              ['weather', 'Weather & Votes', CloudSun, 0],
+              ['discord', 'Discord', MessageSquare, 0],
+              ['mods', 'Mods', Package, 0],
+              ['logs', 'Live dcs.log', Terminal, 0],
+  ] as const;
+  function sectionButton([id,label,Icon,count]: typeof sections[number]) {
+    return <button key={id} aria-pressed={tab===id}
+      onClick={()=>{
+        if (id !== tab && !mayLeaveDraft()) return;
+        navigation.current?.close();
+        setTab(id);
+      }}
+      className="flex shrink-0 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 hover:border-slate-500 aria-pressed:border-sky-500 aria-pressed:bg-sky-950 aria-pressed:text-sky-200">
+      <Icon className="h-4 w-4" />{label}{count>0 && <span className="font-mono text-slate-400">{count}</span>}
+    </button>;
+  }
 
   if (authRequired && !authorized) {
     return (
@@ -530,6 +587,10 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
           </div>
         )}
 
+        <div className="flex items-center justify-between">
+          <h1 className="text-sm font-semibold text-slate-100">Fleet administration · {managedServers.length} servers</h1>
+          {onSetup && <button className="rounded-md border border-slate-600 px-3 py-2 text-xs text-sky-200" onClick={onSetup}>Setup</button>}
+        </div>
         {/* Host Telemetry + Daily Auto-Updater + Discord Status */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/75 p-3.5">
           <div className="flex flex-wrap items-center gap-4">
@@ -563,6 +624,9 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <details className="rounded-md border border-slate-700 bg-slate-950/70 px-3 py-2">
+              <summary className="cursor-pointer text-xs font-semibold text-amber-200">Host maintenance</summary>
+              <div className="mt-3 flex flex-wrap gap-2">
             {external ? (
               <div
                 role="note"
@@ -574,8 +638,9 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
             ) : (
             <div className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px] text-slate-300">
               <Clock className="h-3 w-3 text-amber-400" />
-              <span>Daily Update (UTC):</span>
+              <span>DCS updates</span>
               <select
+                aria-label="Automatic DCS updates"
                 value={autoUpdateHour === null ? 'off' : String(autoUpdateHour)}
                 onChange={(e) => {
                   const target = managedServers[0]?.serverId;
@@ -587,6 +652,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                 className="bg-slate-900 font-mono text-[11px] text-amber-200 focus:outline-none"
               >
                 <option value="off">Off</option>
+                <option value="-1">New stable release · when empty</option>
                 {Array.from({ length: 24 }, (_, h) => (
                   <option key={h} value={h}>
                     {String(h).padStart(2, '0')}:00Z
@@ -596,6 +662,9 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
             </div>
             )}
 
+            {host?.dcsUpdateError && (
+              <div role="alert" className="max-w-md break-words text-xs text-red-300">{host.dcsUpdateError}</div>
+            )}
             <AppUpdateControl authHeaders={authHeaders} flash={flash} />
 
             {!external && (
@@ -608,6 +677,8 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
               {host?.dcsUpdating ? 'Updating DCS...' : 'Run DCS Auto-Updater'}
             </button>
             )}
+              </div>
+            </details>
             <button
               onClick={() => void loadOverview()}
               className="rounded border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white"
@@ -617,7 +688,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
             </button>
             {authRequired && (
               <button
-                onClick={() => void handleLogout()}
+                onClick={() => { if (mayLeaveDraft()) void handleLogout(); }}
                 className="rounded border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white"
                 title="Sign out" aria-label="Sign out"
               >
@@ -627,45 +698,128 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
           </div>
         </div>
 
-        {/* Admin Sub-Navigation Tabs */}
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 pb-2">
-          {(
-            [
-              ['servers', 'Servers & Scheduler', Server, managedServers.length],
-              ['missions', 'Missions & Backups', FolderOpen, counts?.backups ?? backups.length],
-              ['moderation', 'Moderation & Watchlist', ShieldBan, counts ? counts.bans + counts.watchlist : bans.length + watchlist.length],
-              ['slots', 'Reserved Slots', Lock, 0],
-              ['messages', 'Messages', MessageSquare, 0],
-              ['weather', 'Weather & Votes', CloudSun, 0],
-              ['mods', 'Mods', Package, 0],
-              ['logs', 'Live dcs.log', Terminal, 0],
-            ] as const
-          ).map(([id, label, Icon, count]) => (
-            <button
-              key={id}
-              onClick={() => setTab(id)}
-              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-bold transition-colors ${
-                tab === id
-                  ? 'border-sky-400/70 bg-sky-500/20 text-sky-200'
-                  : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{label}</span>
-              {count > 0 && (
-                <span className="rounded-full bg-slate-800 px-1.5 font-mono text-[11px] text-slate-300">
-                  {count}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+        {discord?.delivery?.filter(d => d.error).map(d => (
+          <div key={`${d.purpose}:${d.channelId}`} role="status" className="rounded border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+            Discord · {d.purpose} · channel {d.channelId} — {d.error}
+          </div>
+        ))}
+
+        <nav aria-label="Administration" className="flex gap-2 border-b border-slate-800 pb-2">
+          <button aria-haspopup="dialog" onClick={()=>navigation.current?.showModal()}
+            className="flex flex-1 items-center justify-between gap-3 rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-sm text-slate-100 lg:flex-none">
+            <span>Admin menu</span><span className="text-sky-300 lg:hidden">{sections.find(([id])=>id===tab)?.[1]}</span>
+          </button>
+          <div className="hidden gap-2 lg:flex">{sections.filter(([id])=>['servers','health','missions','moderation','logs',tab].includes(id)).map(sectionButton)}</div>
+        </nav>
+        <dialog ref={navigation} aria-label="Admin sections" className="fixed inset-y-0 left-0 m-0 h-dvh max-h-dvh w-80 max-w-full overflow-y-auto bg-slate-950 p-4 text-slate-100 shadow-xl backdrop:bg-black/60">
+          <div className="flex items-center justify-between"><h2 className="font-bold">Administration</h2>
+            <button className="p-2 text-sm text-sky-300" onClick={()=>navigation.current?.close()}>Close menu</button>
+          </div>
+          {Object.entries({
+            Operations:['servers','health','missions','weather','logs'],
+            Community:['flights','timeline','training','moderation','slots','messages','discord'],
+            System:['history','rules','mods']
+          }).map(([group,ids])=><section key={group} className="mt-5 grid gap-1.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">{group}</h3>
+            {sections.filter(([id])=>ids.includes(id)).map(sectionButton)}
+          </section>)}
+        </dialog>
+
+        {tab === 'rules' && <Rules auth={authHeaders}/>}
+        {tab === 'training' && <TrainingPanel servers={managedServers} auth={authHeaders}/>}
+        {tab === 'history' && <AdminHistory authHeaders={authHeaders} />}
+        {(tab === 'health' || tab === 'flights' || tab === 'timeline') && (managedServers.length ? <>
+          <select className="rounded bg-slate-800 p-2 text-sm text-slate-200" aria-label={tab === "health" ? "Health server" : tab==="timeline" ? "Campaign server" : "Logbook server"} value={effectiveServerId}
+            onChange={e => setSelectedToolServer(e.target.value)}>
+            {managedServers.map(s => <option value={s.serverId} key={s.serverId}>{s.serverName}</option>)}
+          </select>
+          {tab === 'timeline' ? <Timeline key={effectiveServerId} server={effectiveServerId} auth={authHeaders} /> :
+          tab === 'flights' ? <AdminFlights key={effectiveServerId} server={effectiveServerId} auth={authHeaders} /> :
+          <AdminHealth key={effectiveServerId} serverId={effectiveServerId} authHeaders={authHeaders} logs={() => setTab('logs')} />}
+        </> : <p>No managed servers configured.</p>)}
+
+        {tab === 'discord' && <section className="space-y-3 rounded-lg bg-slate-900/80 p-4 text-sm text-slate-200">
+          <h2 className="font-bold">Discord · {discord?.ready ? discord.botTag || 'Connected' : discord?.configured ? 'Offline' : 'Not configured'}</h2>
+          <p className="text-xs text-slate-400">Guild {discord?.guildId || 'unassigned'} · Change shared channels in Setup and server channels on each server card.</p>
+          {managedServers.length>0 && <>
+            <select className="ui-control max-w-full" aria-label="Discord preview server" value={effectiveServerId}
+              onChange={e=>setSelectedToolServer(e.target.value)}>
+              {managedServers.map(s=><option value={s.serverId} key={s.serverId}>{s.serverName}</option>)}
+            </select>
+            <DiscordPreview key={effectiveServerId} server={effectiveServerId} auth={authHeaders}/>
+          </>}
+          {discord?.mapWarning && <p className="text-amber-200">{discord.mapWarning}</p>}
+          {discord?.diagnostics?.map(d=><div key={d.server} className="border-t border-slate-800 pt-2">
+            <strong>{d.server}</strong> · {d.process} · {d.feed}
+            <p className="text-xs text-slate-400">{d.chat} · {d.log}{d.lastSeen?' · Last packet '+new Date(d.lastSeen).toLocaleString():''}</p>
+          </div>)}
+          {discord?.subscriptions && <fieldset className="flex flex-wrap items-center gap-3 rounded-lg bg-slate-900 p-3 text-xs">
+            <legend>Routine alerts</legend>
+            {Object.entries(discord.subscriptions).map(([key,enabled])=><label key={key} className="flex items-center gap-1 capitalize">
+              <input type="checkbox" checked={enabled} disabled={checking} onChange={async e=>{
+                setChecking(true);
+                const ok=await adminMutation('/api/admin/discord/subscriptions',{method:'POST',
+                  headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({key,enabled:e.target.checked})},flash);
+                if (ok) await loadOverview();
+                setChecking(false);
+              }}/>{key}
+            </label>)}
+            <p className="basis-full text-slate-400">Summaries use each server’s mission log channel. Flight summaries include aircraft type and outcome. Enable only for trusted recipients. 911, crashes, backup failures and health warnings remain enabled.</p>
+          </fieldset>}
+          {discord?.routes?.map(({ purpose, serverId, channelId }) => {
+            const check = discord.delivery?.find(d => d.channelId === channelId && d.purpose === purpose);
+            return <div key={JSON.stringify([serverId, purpose])} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-3">
+              <div>
+                <div>{serverId || 'Shared'} · {purpose} · <code>{channelId || 'Unassigned'}</code></div>
+                <div className="text-xs text-slate-400">{check?.lastSuccess ? `Last success ${new Date(check.lastSuccess).toLocaleString()}` : 'No successful delivery recorded'}</div>
+                {check?.error && <div className="text-xs text-amber-300">{check.error} · {new Date(check.checkedAt).toLocaleString()}</div>}
+              </div>
+              <button disabled={checking || !discord.ready || !channelId} className="rounded-md border border-sky-700 px-3 py-2 text-xs text-sky-200 disabled:opacity-50"
+                onClick={() => channelId && void testRoute(purpose, channelId)}>Send test</button>
+            </div>;
+          })}
+        </section>}
 
         {/* ==================== TAB 1: SERVERS, SCHEDULER & CHAT ==================== */}
         {tab === 'servers' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-              {managedServers.map((s) => (
+            <section aria-label="Fleet overview" className="space-y-2 text-xs text-slate-300">
+              <div className="flex flex-wrap items-center gap-3">
+                <strong className="text-sm text-white">Fleet overview</strong>
+                <span>{managedServers.filter(s => serverDetailsById[s.serverId]?.online).length} reporting</span>
+                <span>{managedServers.reduce((n,s) => { const d = serverDetailsById[s.serverId]; return n + (d?.online ? d.playerCount : 0); }, 0)} pilots online</span>
+                <button className="text-sky-300 underline" onClick={() => mayLeaveDraft() && setTab('history')}>Activity</button>
+              </div>
+              {recent.map((event,i) => <p key={i} className="break-words text-slate-400">
+                {new Date(event.at).toLocaleString()} local · {event.server || 'Fleet'} · {event.action} · {event.outcome}
+              </p>)}
+              {managedServers.map(s => {
+                const d = serverDetailsById[s.serverId];
+                const warning = s.lastError || (s.hookRestartNeeded ? 'Hook restart needed' :
+                  s.state === 'running' && !d?.online ? 'No telemetry' :
+                  d?.online && !d.paused && (d.simFps ?? 20) < 20 ? 'Low FPS' : '');
+                return <button key={s.serverId} aria-pressed={effectiveServerId === s.serverId}
+                  className="grid w-full grid-cols-2 items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 p-3 text-left hover:border-sky-600 aria-pressed:border-sky-400 aria-pressed:bg-sky-950 sm:grid-cols-5"
+                  onClick={() => {
+                    if (effectiveServerId === s.serverId || !mayLeaveDraft()) return;
+                    setChatInput(''); setBroadcastMode(false); setSelectedToolServer(s.serverId);
+                  }}>
+                  <strong className="break-words text-white">{s.serverName}</strong>
+                  <span>{d?.online ? d.paused ? 'Paused' : 'Online' : s.state}</span>
+                  <span>{d?.online ? d.playerCount : '—'} pilots</span>
+                  <span>{d?.online && !d.paused ? d.simFps ?? '—' : '—'} FPS</span>
+                  <span>{s.ramMb ?? '—'} MB</span>
+                  {warning && <span className="col-span-full break-words text-amber-300">{warning}</span>}
+                </button>;
+              })}
+              {effectiveServerId && <div className="flex flex-wrap items-center gap-4 py-1">
+                <h2 className="text-sm font-semibold text-white">Overview · {effectiveServerId}</h2>
+                {(['missions','health','logs'] as const).map(id => <button key={id} className="capitalize text-sky-300 underline"
+                  onClick={() => mayLeaveDraft() && setTab(id)}>{id}</button>)}
+              </div>}
+            </section>
+            <div className="grid gap-4 lg:grid-cols-2">
+              {managedServers.filter(s => s.serverId === effectiveServerId).map((s) => (
                 <ServerCard
                   key={s.serverId}
                   server={s}
@@ -689,14 +843,14 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
                     void loadOverview();
                   }}
                   onAction={(action, extra) => void runServerAction(s.serverId, action, extra)}
-                  onSchedule={(patch) => void updateSchedule(s.serverId, patch)}
+                  onSchedule={(patch) => updateSchedule(s.serverId, patch)}
                   onQueueRestart={(cancel) => void queueEmptyRestart(s.serverId, cancel)}
                   onModerate={(kind, name) => void moderatePlayer(kind, name, s.serverId)}
                   onOpenOnMap={onOpenServerOnMap && (() => onOpenServerOnMap(s.serverId))}
                 />
               ))}
-            </div>
-
+            {effectiveServerId && chatTarget === effectiveServerId && <div inert={sendingChat} data-draft={chatInput.trim() ? 'true' : undefined}>
+            <h3 className="mb-2 text-xs text-slate-300">Chat target · {effectiveServerId}</h3>
             <ChatBridgePanel
               chat={chat}
               chatPrefix={chatPrefix}
@@ -705,18 +859,20 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
               broadcast={broadcastMode}
               onBroadcastChange={setBroadcastMode}
               onSend={() => void sendChat()}
-            />
+            /></div>}
+            </div>
           </div>
         )}
 
         {/* ==================== TAB 2: MISSIONS (.MIZ) & BACKUPS ==================== */}
+        {tab==='missions'&&effectiveServerId&&<LaunchPreset key={"launch-"+effectiveServerId} id={effectiveServerId} auth={authHeaders}/>}
         {tab === 'missions' && (
           <AdminMissionsTab
             managedServers={managedServers}
             serverId={effectiveServerId}
             onSelectServer={setSelectedToolServer}
-            missions={missions}
-            missionsDir={missionsDir}
+            key={effectiveServerId}
+            authHeaders={authHeaders}
             uploadingMiz={uploadingMiz}
             onUploadMiz={handleUploadMiz}
             onLoadMission={loadMissionFile}
@@ -728,14 +884,34 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
         )}
 
         {/* ==================== TAB 3: MODERATION, TEMP BANS & WATCHLIST ==================== */}
+        {(tab === 'moderation' || tab === 'slots') && <label className="text-sm text-slate-300">
+          Online roster · <select className="rounded bg-slate-800 p-2" value={effectiveServerId}
+            onChange={e => { if (mayLeaveDraft()) setSelectedToolServer(e.target.value); }}>
+            {managedServers.map(s => <option key={s.serverId} value={s.serverId}>{s.serverName}</option>)}
+          </select>
+        </label>}
+        {tab === 'moderation' && <CaseReview auth={authHeaders} />}
+        {tab === 'moderation' && <details className="rounded-lg border border-slate-700 bg-slate-900 p-3 text-xs text-slate-200">
+          <summary className="cursor-pointer font-medium">Teamkill standings · Fleet ({standings.length})</summary>
+          {!standings.length && <p className="pt-3">No outstanding points.</p>}
+          {standings.map(row => <form key={row.id} className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-700 pt-2"
+            onSubmit={e=>{e.preventDefault(); void clearPenalty(row,String(new FormData(e.currentTarget).get('reason') || ''));}}>
+            <strong className="mr-auto break-all">{row.pilot} · {row.id.slice(-8)} · {row.points} points</strong>
+            <select name="reason" aria-label={`Clear reason for ${row.pilot}`} required className="rounded bg-slate-800 p-2" defaultValue="">
+              <option value="">Choose a reason</option><option>Appeal accepted</option>
+              <option>Incorrect attribution</option><option>Administrative reset</option>
+            </select>
+            <button className="rounded border border-rose-800 px-3 py-2 text-rose-200">Clear points</button>
+          </form>)}
+        </details>}
         {tab === 'moderation' && (
           <AdminModerationTab
             onlinePlayers={onlinePlayers}
             bans={bans}
             watchlist={watchlist}
             infractions={infractions}
-            onKick={kickPlayer}
-            onSpectate={spectatePlayer}
+            onKick={(p) => moderatePlayer('kick', p)}
+            onSpectate={(p) => moderatePlayer('spectate', p)}
             onAddBan={addBan}
             onRemoveBan={removeBan}
             onAddWatch={addWatch}
@@ -766,6 +942,7 @@ export function AdminConsole({ activeServerId, onlinePlayers: livePlayers, onOpe
 
         {tab === 'logs' && (
           <AdminLogsTab
+            key={effectiveServerId}
             serverId={effectiveServerId}
             servers={managedServers}
             onSelectServer={setSelectedToolServer}

@@ -1,4 +1,6 @@
-import { useRef } from 'react';
+import { PlaylistPanel } from './PlaylistPanel';
+import { readPanel } from '../panelRequest';
+import { useEffect, useState, useRef } from 'react';
 import { Archive, Download, FileCode2, Play, Upload } from 'lucide-react';
 import type { BackupRecord, ManagedServerStatus, MissionFileInfo } from '../types';
 
@@ -6,11 +8,10 @@ interface AdminMissionsTabProps {
   managedServers: ManagedServerStatus[];
   serverId: string;
   onSelectServer: (serverId: string) => void;
-  missions: MissionFileInfo[];
-  missionsDir: string;
+  authHeaders: () => Record<string,string>;
   uploadingMiz: boolean;
   onUploadMiz: (file: File) => Promise<void>;
-  onLoadMission: (filename: string) => Promise<void>;
+  onLoadMission: (filename: string, ticket?: string) => Promise<void>;
   backups: BackupRecord[];
   creatingBackup: boolean;
   onCreateBackup: () => Promise<void>;
@@ -22,8 +23,7 @@ export function AdminMissionsTab({
   managedServers,
   serverId,
   onSelectServer,
-  missions,
-  missionsDir,
+  authHeaders,
   uploadingMiz,
   onUploadMiz,
   onLoadMission,
@@ -32,10 +32,25 @@ export function AdminMissionsTab({
   onCreateBackup,
   onDownloadBackup,
 }: AdminMissionsTabProps) {
+  const [revision, refresh] = useState(0);
+  const [result, setList] = useState<{serverId:string;missions: MissionFileInfo[]; dir: string} | null>();
+  useEffect(() => {
+    setList(undefined);
+    if (!serverId || uploadingMiz) return;
+    const controller = new AbortController();
+    void readPanel<{serverId:string;missions: MissionFileInfo[]; dir: string}>(`/api/admin/missions/${encodeURIComponent(serverId)}`,
+      authHeaders(), controller.signal, setList);
+    return () => controller.abort();
+  }, [serverId, authHeaders, uploadingMiz, revision]);
+  const list = result && result.serverId!==serverId ? undefined : result;
+  const missions = list?.missions ?? [];
+  const missionsDir = list?.dir ?? '';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {serverId && list && !uploadingMiz && <PlaylistPanel key={serverId} id={serverId}
+        auth={authHeaders} files={missions.map(f => f.name)} load={onLoadMission} />}
       {/* Mission Browser & .miz Uploader */}
       <div className="rounded-lg border border-slate-800 bg-slate-900/70 overflow-hidden flex flex-col">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/60 px-3 py-2">
@@ -103,7 +118,8 @@ export function AdminMissionsTab({
             </div>
           ))}
           {missions.length === 0 && (
-            <div className="p-6 text-center text-xs text-slate-500">No .miz files found.</div>
+            <div className="p-6 text-center text-xs text-slate-500">{!serverId ? 'Select a server.' : list === undefined ? 'Loading missions…' :
+              list === null ? <span role="alert">Could not read the mission list. <button className="text-sky-300 underline" onClick={()=>refresh(n=>n+1)}>Retry</button></span> : 'No .miz files found.'}</div>
           )}
         </div>
       </div>
@@ -127,14 +143,23 @@ export function AdminMissionsTab({
           </button>
         </div>
         <div className="border-b border-slate-800/70 bg-slate-950/30 px-3 py-1 text-[11px] text-slate-400">
-          Auto-runs every 6h (retains last 14). Archives <code>Missions/Saves/*.lua</code>,{' '}
-          <code>Foothold_Ranks.lua</code> &amp; <code>dcs-command.db</code>.
+          Includes the database and Lua and JSON campaign saves in all subfolders. Expand a partial backup to review omissions.
         </div>
         <div className="divide-y divide-slate-800/70 max-h-96 overflow-y-auto">
           {backups.map((b) => (
             <div key={b.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
               <div className="min-w-0">
-                <div className="truncate font-mono font-semibold text-slate-100">{b.filename}</div>
+                <div className="truncate font-mono font-semibold text-slate-100" title={b.filename}>{b.filename}</div>
+                <div className={`text-[11px] ${b.status === 'verified' ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  {b.status === 'verified' ? 'Verified' : b.status === 'partial' ? 'Partial' : 'Coverage unknown'}
+                  {b.itemsIncluded.length > 0 && ` · ${b.itemsIncluded.join(' · ')}`}
+                </div>
+                {!!b.skipped?.length && (
+                  <details className="mt-1 break-all text-[11px] text-amber-200">
+                    <summary className="cursor-pointer">{b.skipped.length} omissions</summary>
+                    <ul>{b.skipped.map((reason, i) => <li key={i}>{reason}</li>)}</ul>
+                  </details>
+                )}
                 <div className="font-mono text-[11px] text-slate-500">
                   {(b.sizeBytes / 1024).toFixed(1)} KB · {new Date(b.createdAt).toLocaleString()}
                 </div>

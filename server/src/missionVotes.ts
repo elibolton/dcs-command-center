@@ -59,7 +59,9 @@ export function validateVoteConfig(input: unknown): VoteConfig {
   };
 }
 
+export interface MissionIdentity { session: number; file: string }
 interface ActiveVote {
+  mission: MissionIdentity;
   kind: 'weather' | 'time';
   choice: string;
   label: string;
@@ -73,11 +75,12 @@ export interface VoteDeps {
   getConfig: () => VoteConfig;
   send: (serverId: string, cmd: DcsCommandPayload) => void;
   /** Players on the server now, not counting the server itself */
+  eligible?: (serverId: string) => Set<string>;
   playerCount: (serverId: string) => number;
   /** Why a vote can't change this server's mission right now, or null when it can */
   blockedReason: (serverId: string) => string | null;
-  /** Changes the mission file and restarts the mission */
-  apply: (serverId: string, change: MissionChange, label: string) => Promise<{ ok: boolean; detail: string }>;
+  currentMission: (serverId: string) => MissionIdentity | undefined;
+  apply: (serverId: string, change: MissionChange, label: string, expected: MissionIdentity) => Promise<{ ok: boolean; detail: string; outcome?: string }>;
   chatPrefix: string;
   now?: () => number;
   /** Runs a callback later (setTimeout by default; tests run it straight away) */
@@ -87,6 +90,18 @@ export interface VoteDeps {
 export class MissionVoteManager {
   private active = new Map<string, ActiveVote>();
   private cooldownUntil = new Map<string, number>();
+  private pending = new Map<string, ActiveVote>();
+  public invalidate(id: string) {
+    this.active.delete(id);
+    this.pending.delete(id);
+  }
+
+  private valid(id: string, vote: ActiveVote) {
+    const current = this.deps.currentMission(id);
+    return current?.session === vote.mission.session && current.file === vote.mission.file &&
+      this.enabledFor(id)?.[vote.kind] === true && !this.deps.blockedReason(id);
+  }
+
   private applying = new Set<string>();
   private readonly now: () => number;
   private readonly later: (fn: () => void, ms: number) => void;
@@ -109,7 +124,7 @@ export class MissionVoteManager {
   }
 
   private reply(serverId: string, author: string, message: string): void {
-    this.deps.send(serverId, { action: 'send_chat_to', target: author, message });
+    this.deps.send(serverId, { action: 'send_chat_to', targetName: author, message });
   }
 
   private say(serverId: string, message: string): void {
@@ -137,7 +152,11 @@ export class MissionVoteManager {
       if (cmd === 'vote') this.reply(serverId, author, '[Vote] Votes are switched off on this server.');
       return cmd === 'vote';
     }
-    const voter = (ucid || author).toLowerCase();
+    const voter = (ucid ? 'ucid:' + ucid : 'name:' + author).toLowerCase();
+    if (this.deps.eligible && !this.deps.eligible(serverId).has(voter)) {
+      this.reply(serverId, author, '[Vote] Wait for your active slot to appear on the roster and try again.');
+      return true;
+    }
 
     if (cmd === 'yes' || cmd === 'no') {
       const vote = this.active.get(serverId);
@@ -171,7 +190,7 @@ export class MissionVoteManager {
       this.reply(serverId, author, this.usage(cfg));
       return true;
     }
-    if (this.applying.has(serverId)) {
+    if (this.applying.has(serverId) || this.pending.has(serverId)) {
       this.reply(serverId, author, '[Vote] The mission is about to restart from the last vote.');
       return true;
     }
@@ -185,7 +204,13 @@ export class MissionVoteManager {
       this.reply(serverId, author, `[Vote] ${blocked}`);
       return true;
     }
+    const mission = this.deps.currentMission(serverId);
+    if (!mission) {
+      this.reply(serverId, author, '[Vote] Waiting for the current mission and a protocol 3 hook.');
+      return true;
+    }
     const vote: ActiveVote = {
+      mission: { ...mission },
       kind: kind as 'weather' | 'time',
       choice,
       label,
@@ -203,35 +228,43 @@ export class MissionVoteManager {
     return true;
   }
 
-  private needed(serverId: string, cfg: VoteConfig): number {
-    return Math.max(1, Math.min(cfg.minYes, this.deps.playerCount(serverId)));
+  private prune(serverId: string, vote: ActiveVote): number {
+    const eligible = this.deps.eligible?.(serverId);
+    if (!eligible) return this.deps.playerCount(serverId);
+    for (const key of vote.ballots.keys()) if (!eligible.has(key)) vote.ballots.delete(key);
+    return eligible.size;
   }
 
   private maybeFinishEarly(serverId: string): void {
     const vote = this.active.get(serverId);
     if (!vote) return;
     // Everyone on the server has voted: no need to wait out the clock
-    if (vote.ballots.size >= this.deps.playerCount(serverId)) this.finish(serverId);
+    const count = this.prune(serverId, vote);
+    if (vote.ballots.size >= count) this.finish(serverId);
   }
 
   /** Ends votes whose time is up. Called every few seconds. */
   public tick(): void {
+    for (const [id, vote] of [...this.active, ...this.pending]) {
+      if (!this.valid(id, vote)) this.invalidate(id);
+    }
     for (const [serverId, vote] of this.active) {
       if (this.now() >= vote.endsAt) this.finish(serverId);
+      else this.maybeFinishEarly(serverId);
     }
   }
 
   /** Active vote on a server, for the admin console */
-  public status(serverId: string): { label: string; yes: number; no: number; endsAt: number } | null {
-    const v = this.active.get(serverId);
+  public status(serverId: string): { label: string; yes: number; no: number; endsAt: number; pendingRestart: boolean } | null {
+    const v = this.active.get(serverId) ?? this.pending.get(serverId);
     if (!v) return null;
     let yes = 0;
     for (const b of v.ballots.values()) if (b) yes++;
-    return { label: v.label, yes, no: v.ballots.size - yes, endsAt: v.endsAt };
+    return { pendingRestart: this.pending.has(serverId), label: v.label, yes, no: v.ballots.size - yes, endsAt: v.endsAt };
   }
 
   public cancel(serverId: string): boolean {
-    if (!this.active.delete(serverId)) return false;
+    if (!this.active.delete(serverId) && !this.pending.delete(serverId)) return false;
     this.say(serverId, '[Vote] An admin cancelled the vote.');
     return true;
   }
@@ -240,12 +273,14 @@ export class MissionVoteManager {
     const vote = this.active.get(serverId);
     if (!vote) return;
     this.active.delete(serverId);
+    if (!this.valid(serverId, vote)) return;
     const cfg = this.deps.getConfig();
+    const eligible = this.prune(serverId, vote);
     this.cooldownUntil.set(serverId, this.now() + cfg.cooldownMinutes * 60_000);
     let yes = 0;
     for (const b of vote.ballots.values()) if (b) yes++;
     const no = vote.ballots.size - yes;
-    const needed = this.needed(serverId, cfg);
+    const needed = Math.max(1, Math.min(cfg.minYes, eligible));
     const passed = yes >= needed && (yes * 100) / Math.max(1, yes + no) >= cfg.passPercent;
     if (!passed) {
       const why = yes < needed ? `needs ${needed} yes` : `needs ${cfg.passPercent}% yes`;
@@ -258,12 +293,17 @@ export class MissionVoteManager {
       message: `Vote passed: ${vote.label}. Mission restarts in 30 seconds.`,
       duration: 15,
     });
-    this.applying.add(serverId);
+    vote.endsAt = this.now() + RESTART_DELAY_MS;
+    this.pending.set(serverId, vote);
     this.later(() => {
+      if (this.pending.get(serverId) !== vote) return;
+      this.pending.delete(serverId);
+      if (!this.valid(serverId, vote)) return;
+      this.applying.add(serverId);
       void this.deps
-        .apply(serverId, vote.change, vote.label)
+        .apply(serverId, vote.change, vote.label, vote.mission)
         .then((res) => {
-          if (!res.ok) this.say(serverId, `[Vote] Couldn't change the mission: ${res.detail}`);
+          if (!res.ok || res.outcome === 'unconfirmed') this.say(serverId, `[Vote] ${res.detail}`);
         })
         .catch((err) => this.say(serverId, `[Vote] Couldn't change the mission: ${String(err)}`))
         .finally(() => this.applying.delete(serverId));

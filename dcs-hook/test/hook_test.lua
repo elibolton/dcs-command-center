@@ -109,6 +109,12 @@ net = {
     log = function(msg) LOG[#LOG + 1] = msg end,
     lua2json = toJson,
     json2lua = function(s)
+        -- Decode the collector fields used by the classification tests. Other strings
+        -- still exercise the hook's normal metadata fallback / command table handling.
+        local campaign = s:match('"isFoothold":(%a+)')
+        if campaign then
+            return { isFoothold = campaign == "true", missionTime = tonumber(s:match('"missionTime":([%d.]+)')) }
+        end
         local t = CMD_TABLES[s]
         if not t then error("not JSON") end
         return t
@@ -140,13 +146,14 @@ net.dostring_in = function(state, code)
 end
 
 package.preload.lfs = function() return { writedir = function() return "C:\\Saved Games\\DCS\\" end } end
+local boundPort
 package.preload.socket = function()
     return {
         udp = function()
             local s = {}
             function s:settimeout() end
             function s:setpeername() return 1 end
-            function s:setsockname() return 1 end
+            function s:setsockname(_, port) boundPort = port return 1 end
             function s:send(data) SENT[#SENT + 1] = data return #data end
             function s:receive() return table.remove(INBOX, 1) end
             function s:close() end
@@ -156,7 +163,7 @@ package.preload.socket = function()
 end
 
 -- The hook reads its config with io.open + dofile: hand it one with a token
-local CONFIG = { serverId = "test-server", serverName = "Test", token = "s3cret", batchSize = 20 }
+local CONFIG = { commandPort = 41235, serverId = "test-server", serverName = "Test", token = "s3cret", batchSize = 20 }
 local realOpen, realDofile = io and io.open, dofile
 io = io or {}
 io.open = function(path, mode)
@@ -222,6 +229,7 @@ local function mkUnit(id, name, typeName, side, pos, opts)
     function u:getTypeName() return typeName end
     function u:getCoalition() return side end
     function u:getPlayerName() return opts.player end
+    function u:inAir() return opts.player ~= nil end
     function u:getPoint() return { x = pos.x, y = pos.y, z = pos.z } end
     function u:getPosition() return { p = u:getPoint(), x = { x = 1, y = 0, z = 0 }, y = { x = 0, y = 1, z = 0 }, z = { x = 0, y = 0, z = 1 } } end
     function u:getVelocity() return opts.vel or { x = 0, y = 0, z = 0 } end
@@ -275,6 +283,8 @@ local cmdSeq = 0
 local function sendCommand(cmd)
     cmdSeq = cmdSeq + 1
     local raw = "cmd#" .. cmdSeq
+    cmd.command, cmd.action = cmd.action, nil
+    if cmd.serverId == nil then cmd.serverId = CONFIG.serverId end
     CMD_TABLES[raw] = cmd
     INBOX[#INBOX + 1] = raw
 end
@@ -298,6 +308,42 @@ if not hookSource then
     hookSource = fh:read("*a")
     fh:close()
 end
+if arg and arg[2] then
+    local stub, previous = dofile, nil
+    for i, id in ipairs({ "dcs-a", "dcs-b" }) do
+        local file = assert(arg[i+1])
+        dofile = function() return realDofile(file) end
+        CALLBACKS, boundPort = nil, nil
+        assert(loadIn(hookSource, "@" .. HOOK_PATH, _G))()
+        check(CALLBACKS and logged("serverId=" .. id .. ")"), "installed identity " .. id)
+        check(boundPort and boundPort ~= previous, "unique installed command port")
+        check(realDofile(file).port == 41301, "updated telemetry port")
+        previous = boundPort
+    end
+    dofile, CALLBACKS = stub, nil
+end
+local validConfig = CONFIG
+for _, broken in ipairs({
+    { serverId = "missing-port" }, { commandPort = 41235 },
+    { serverId = "bad", commandPort = 41235, token = "ChangeMe", commandHost = "0.0.0.0" },
+}) do
+    CONFIG = broken
+    assert(loadIn(hookSource, "@" .. HOOK_PATH, _G))()
+    check(not CALLBACKS and logged("Hook stopped"), "invalid configuration cannot silently use defaults")
+end
+if IS_51 and os.tmpname and realOpen then
+    local path = os.tmpname()
+    local f = assert(realOpen(path, "wb"))
+    f:write('\239\187\191return {serverId="bom", commandPort=41237}')
+    f:close()
+    local stub = dofile
+    dofile = function() return realDofile(path) end
+    assert(loadIn(hookSource, "@" .. HOOK_PATH, _G))()
+    check(not CALLBACKS, "Lua 5.1 BOM load failure stops the hook")
+    dofile = stub
+    os.remove(path)
+end
+CONFIG = validConfig
 assert(loadIn(hookSource, "@" .. HOOK_PATH, _G))()
 check(CALLBACKS ~= nil, "hook registers its callbacks with DCS.setUserCallbacks")
 check(logged("UDP telemetry ready"), "hook opens the telemetry socket")
@@ -308,7 +354,14 @@ CALLBACKS.onMissionLoadEnd()
 check(#packets("mission_reset") == 1, "mission load sends one mission_reset")
 check(logged("Mission collector injected"), "collector injects through a_do_script and reports OK")
 check(_G.__DCSMovingMap ~= nil, "collector publishes _G.__DCSMovingMap in the scripting engine")
+check(not anyContains(packets("meta"), '"name":"Server"'), "the host is omitted from the roster")
+check(anyContains(packets("meta"), '"aircraft":"F-16C_50"'), "aircraft type from slot metadata")
+check(anyContains(packets("meta"), '"isFoothold":false'), "collector reports an ordinary mission explicitly")
+CALLBACKS.onPlayerConnect(2)
+check(anyContains(packets("events"), '"ucid":"ucid-maverick"'), "joining identity travels separately")
+check(not anyContains(packets("events"), '"actorType":"ucid-maverick"'), "no identity in display type")
 local units = packets("units")
+check(anyContains(units, '"inAir":true'), "player aircraft reports observed airborne state")
 check(anyContains(units, '"scope":"air"') and anyContains(units, '"id":"601"'), "air units batch carries the player's F-16")
 check(anyContains(units, '"player":"Maverick"'), "player name is reported")
 check(anyContains(units, '"scope":"ground"') and anyContains(units, '"id":"701"') and anyContains(units, '"radar":true'),
@@ -316,7 +369,8 @@ check(anyContains(units, '"scope":"ground"') and anyContains(units, '"id":"701"'
 for _, p in ipairs(SENT) do
     check(p:find('"token":"s3cret"', 1, true) ~= nil, "every packet carries the ingest token")
     check(p:find('"serverId":"test-server"', 1, true) ~= nil, "every packet carries the server id")
-    check(p:find('"v":2', 1, true) ~= nil, "every packet carries protocol version 2")
+    check(p:find('"v":4', 1, true) ~= nil, "every packet carries protocol version 4")
+    check(p:find('"missionSession":', 1, true) ~= nil, "every packet carries the load session")
     local idx, total = p:match('"batchIndex":(%d+),"batchTotal":(%d+)')
     if idx then check(tonumber(idx) >= 1 and tonumber(idx) <= tonumber(total), "batch index within its total") end
 end
@@ -344,16 +398,16 @@ check(#packets("events", mark) >= 1, "the shot event is drained into the event f
 -- 4. Commands over the command socket
 local function freshAcks() return #packets("cmd_ack") end
 local before = freshAcks()
-sendCommand({ action = "kick", target = "Maverick", cmdId = "c0" }) -- no token
+sendCommand({ action = "kick", targetName = "Maverick", cmdId = "c0" }) -- no token
 frames(1)
 check(#KICKED == 0 and freshAcks() == before, "a command without the token is dropped silently")
 
-sendCommand({ action = "kick", target = "Maverick", cmdId = "c1", token = "s3cret", reason = "test" })
+sendCommand({ action = "kick", targetName = "Maverick", cmdId = "c1", token = "s3cret", reason = "test" })
 frames(1)
 check(#KICKED == 1 and KICKED[1].id == 2, "kick reaches net.kick with the player's id")
 check((ackFor("c1") or ""):find('"ok":true', 1, true) ~= nil, "a successful kick is acknowledged ok")
 
-sendCommand({ action = "kick", target = "Nobody", cmdId = "c2", token = "s3cret" })
+sendCommand({ action = "kick", targetName = "Nobody", cmdId = "c2", token = "s3cret" })
 frames(1)
 local nack = ackFor("c2") or ""
 check(nack:find('"ok":false', 1, true) and nack:find("Player not found", 1, true), "kicking an unknown player is acknowledged as failed")
@@ -362,6 +416,25 @@ sendCommand({ action = "launch_nukes", cmdId = "c3", token = "s3cret" })
 frames(1)
 check(((ackFor("c3") or ""):find('"ok":false', 1, true)) ~= nil, "an unknown command is acknowledged as failed")
 
+local loaded = tonumber(packets("mission_reset")[1]:match('"missionSession":(%d+)'))
+sendCommand({ action = "check_mission", missionSession = loaded, expectedFile = DCS.getMissionFilename(), token = "s3cret", cmdId = "ready" })
+sendCommand({ action = "check_mission", missionSession = loaded, expectedFile = "B.miz", token = "s3cret", cmdId = "wrong" })
+frames(1)
+check((ackFor("ready") or ""):find('"ok":true', 1, true), "matching session and mission confirmed")
+check((ackFor("wrong") or ""):find('"ok":false', 1, true), "a different mission cannot pass the pre-edit check")
+local originalList = net.get_player_list
+PLAYERS[3] = { id = 3, name = "Maverick", ucid = "other" }
+net.get_player_list = function() return { 1, 2, 3 } end
+sendCommand({ action = "kick", targetName = "Maverick", token = "s3cret" })
+frames(1)
+PLAYERS[3], net.get_player_list = nil, originalList
+sendCommand({ action = "kick", targetName = "Maverick", serverId = "other", token = "s3cret" })
+sendCommand({ action = "kick", targetId = "2", targetUcid = "previous", token = "s3cret" })
+sendCommand({ action = "kick", targetName = "Maverick", missionSession = -1, token = "s3cret" })
+sendCommand({ action = "restart_mission", expectedFile = "other.miz", cmdId = "old", token = "s3cret" })
+frames(1)
+check(#KICKED == 1, "duplicate names, wrong server, reused id and stale mission cannot kick")
+check((ackFor("old") or ""):find('"ok":false', 1, true), "wrong file cannot restart")
 -- Multi-part ban sync swaps the list only once every part has arrived
 check(CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5) == nil, "nobody is banned at first")
 sendCommand({ action = "sync_bans", syncId = "s1", parts = 2, part = 1, bans = { ["ucid-bad"] = "griefing" }, token = "s3cret" })
@@ -371,6 +444,23 @@ sendCommand({ action = "sync_bans", syncId = "s1", parts = 2, part = 2, bans = {
 frames(1)
 local allowed, why = CALLBACKS.onPlayerTryConnect("1.2.3.4", "Griefer", "ucid-bad", 5)
 check(allowed == false and tostring(why):find("griefing", 1, true), "a banned UCID is refused once the sync completes")
+
+check(CALLBACKS.onPlayerTryConnect("", "Griefer", "UCID-BAD", 5) == false, "case variants cannot bypass a ban")
+sendCommand({ action = "unban_ucid", ucid = "UCID-BAD", token = "s3cret" })
+frames(1)
+check(CALLBACKS.onPlayerTryConnect("", "Griefer", "ucid-bad", 5) == nil, "mixed case unban")
+do
+    local now = os.time
+    os.time = function() return 1000 end
+    sendCommand({ action = "ban_ucid", ucid = "Temp", expiresAt = 1001000, token = "s3cret" })
+    frames(1)
+    check(CALLBACKS.onPlayerTryConnect("", "Pilot", "TEMP", 5) == false, "temporary ban enforced")
+    sendCommand({ action = "sync_bans", bans = { temp = "temporary" }, expiries = { temp = 1001000 }, token = "s3cret" })
+    frames(1)
+    os.time = function() return 1001 end
+    check(CALLBACKS.onPlayerTryConnect("", "Pilot", "temp", 5) == nil, "temporary ban expires without another sync")
+    os.time = now
+end
 
 -- Reserved slots: nothing is refused until rules arrive; a rule refuses everyone it doesn't list
 check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "no slot is reserved before the first sync")
@@ -397,6 +487,14 @@ local realProp = DCS.getUnitProperty
 DCS.getUnitProperty = function() error("boom from getUnitProperty") end
 check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "an error while checking a slot lets the player in")
 DCS.getUnitProperty = realProp
+sendCommand({action="sync_slot_rules",syncId="sides",parts=1,part=1,token="s3cret",
+    rules={{id="-2",field="coalition",pattern="2"},{id="-1",field="coalition",pattern="1"},
+           {id="5",field="group",pattern="[vip]"}},allow={["ucid-maverick"]="-2"}})
+frames(1)
+check(CALLBACKS.onPlayerTryChangeSlot(2,1,"601")==false,"blue pilot refused red")
+check(CALLBACKS.onPlayerTryChangeSlot(2,2,"601")==nil,"blue pilot permitted blue")
+check(CALLBACKS.onPlayerTryChangeSlot(2,2,"602")==false,"blue pilot still needs reservation")
+check(CALLBACKS.onPlayerTryChangeSlot(2,0,"")==nil,"coalition lock permits spectator")
 sendCommand({ action = "sync_slot_rules", syncId = "r2", parts = 1, part = 1, token = "s3cret", rules = {}, allow = {} })
 frames(1)
 check(CALLBACKS.onPlayerTryChangeSlot(2, 2, "602") == nil, "an empty sync removes every reservation")
@@ -426,6 +524,16 @@ check(#CHATS_TO == warnsBefore + 1 and CHATS_TO[#CHATS_TO].msg == "[Chat] Keep i
 local fp = packets("chat", filterMark)
 check(#fp == 1 and fp[1]:find('"filtered":"censor"', 1, true) and not fp[1]:find("HECK", 1, true),
     "the Command Center gets the starred text, marked as filtered")
+for _, prefix in ipairs({ "[Admin]", "[Discord]", "[Scheduler]", "[TK]" }) do
+    local mark = #SENT + 1
+    check(CALLBACKS.onPlayerTrySendChat(2, prefix .. " heck", true) == prefix .. " ****", "filter " .. prefix)
+    check(#packets("chat", mark) == 1, "log " .. prefix)
+end
+local cleanMark = #SENT + 1
+check(CALLBACKS.onPlayerTrySendChat(2, "[Admin] hello", true) == nil and #packets("chat", cleanMark) == 1,
+    "clean player message with official prefix logged without censoring")
+local hostMark = #SENT + 1
+check(CALLBACKS.onPlayerTrySendChat(1, "[Admin] heck", true) == nil and #packets("chat", hostMark) == 0, "ignore host echo")
 check(CALLBACKS.onPlayerTrySendChat(2, "checkered flag", true) == nil, "words inside other words are left alone")
 check(CALLBACKS.onPlayerTrySendChat(2, "darnedest thing", true) == "********* thing", "a trailing * matches longer words")
 check(CALLBACKS.onPlayerTrySendChat(2, "a b c", true) == "*** c", "phrases match")
@@ -445,12 +553,17 @@ frames(1)
 check(CALLBACKS.onPlayerTrySendChat(2, "heck", true) == nil, "turning the filter off lets everything through")
 
 -- Chat commands: "-" until the Command Center says otherwise; only our own link command is hidden
+local pageMark = #SENT + 1
+check(CALLBACKS.onPlayerTrySendChat(2, " -911 help me", true) == "", "911 never enters public DCS chat")
+check(anyContains(packets("chat", pageMark), '"all":false'), "911 packet has a private audience")
+check(CALLBACKS.onPlayerTrySendChat(999, "-911", true) == "", "911 stays private without a player record")
 local chatMark = #SENT + 1
 check(CALLBACKS.onPlayerTrySendChat(2, "-linkme ABC123", true) == "", "our -linkme is hidden from public chat")
 check(anyContains(packets("chat", chatMark), '"isCommand":true'), "a '-' message is marked as a command")
 sendCommand({ action = "set_chat_prefix", prefix = "!", token = "s3cret", cmdId = "p1" })
 frames(1)
 check(((ackFor("p1") or ""):find('"ok":true', 1, true)) ~= nil, "the chat prefix can be changed to '!'")
+check(CALLBACKS.onPlayerTrySendChat(2, "!911 private", true) == "", "alternate prefix stays private")
 chatMark = #SENT + 1
 check(CALLBACKS.onPlayerTrySendChat(2, "-linkme XYZ789", true) == nil, "with '!', DCSServerBot's -linkme is left alone")
 check(anyContains(packets("chat", chatMark), '"isCommand":false'), "with '!', a '-' message isn't our command")
@@ -474,6 +587,71 @@ local okGuard = pcall(frames, 3)
 PAUSE_ERROR = false
 check(okGuard, "an error inside the frame is caught by the hook")
 check(logged("[ERROR] onSimulationFrame"), "the caught frame error is logged")
+
+-- The same mission file may be loaded again with different campaign state.
+local previousSession = packets("mission_reset")[1]:match('"missionSession":(%d+)')
+local reloadMark = #SENT + 1
+_G.bc = {}
+net.get_player_list = function() return { 1 } end
+CALLBACKS.onMissionLoadEnd()
+net.get_player_list = originalList
+check(anyContains(packets("meta", reloadMark), '"players":[]') or anyContains(packets("meta", reloadMark), '"players":{}'),
+    "host-only roster is empty")
+_G.csar = { downedPilots = { { point = { x = 1, y = 2, z = 3 }, player = "Rescue", frequency = 251, side = 2 } } }
+check(_G.__DCSMovingMap.getFoothold():find('"coalition":"blue","pilotName":"Rescue"', 1, true),
+    "mission CSAR report carries pilot coalition")
+_G.csar = nil
+do
+    local m = _G.__DCSMovingMap
+    m.drainEvents()
+    HANDLER:onEvent({ id = world.event.S_EVENT_LAND, initiator = viper, place = world.getAirbases()[1] })
+    for i = 1, 200 do HANDLER:onEvent({ id = world.event.S_EVENT_HIT, initiator = viper }) end
+    HANDLER:onEvent({ id = world.event.S_EVENT_KILL, initiator = viper })
+    local burst = m.drainEvents()
+    check(burst:find('dropped=82', 1, true), "hit burst reports drops")
+    check(burst:find('"target":"Senaki-Kolkhi"', 1, true), "landing carries place despite aircraft coordinates")
+    check(burst:find('"actorPlayer":true', 1, true) and burst:find('"kind":"kill"', 1, true), "pilot kill survives burst")
+    local old = env.mission.drawings
+    local objects = {}
+    for i=1,20 do objects[i] = { primitiveType = "TextBox", text = string.rep("X", 4000) } end
+    env.mission.drawings = { layers = { { objects = objects } } }
+    local chunks = m.getDrawings(20)
+    env.mission.drawings = old
+    check(chunks:find("\n", 1, true) and #chunks > 80000, "large drawing batch split without truncating")
+    for line in chunks:gmatch("[^\n]+") do check(#line <= 60000, "drawing datagram respects payload budget") end
+end
+local nextSession = packets("mission_reset", reloadMark)[1]:match('"missionSession":(%d+)')
+check(tonumber(nextSession) > tonumber(previousSession), "a same-file reload starts a fresh session")
+check(anyContains(packets("meta", reloadMark), '"isFoothold":true'), "metadata detects Foothold independently of zone packets")
+check(anyContains(packets("units", reloadMark), '"missionSession":' .. nextSession), "raw batches use the new session")
+
+-- Pause-on-empty must populate a fresh relay even when no pilot ever unpauses DCS.
+DCS.getPause = function() return true end
+T = 1 -- first mission on a new process, before the first drawing interval
+local pausedMark = #SENT + 1
+CALLBACKS.onMissionLoadEnd()
+frames(3)
+local pausedGrid = packets("weather_grid", pausedMark)
+check(#pausedGrid == 1 and anyContains(pausedGrid, "Senaki-Kolkhi"), "paused start publishes airfield weather")
+check(anyContains(packets("drawings", pausedMark), "CAP zone"), "paused start publishes zones")
+local relayRestart = #SENT + 1
+frames(50, 1)
+check(#packets("weather_grid", relayRestart) == 0, "paused full snapshots do not repeatedly scan weather")
+frames(12, 1)
+check(#packets("weather_grid", relayRestart) == 1, "a relay restarted while paused recovers the grid")
+check(anyContains(packets("drawings", relayRestart), "CAP zone"), "a paused relay recovers drawings")
+DCS.getPause = function() return false end
+frames(10)
+check(#packets("weather_grid", relayRestart) == 1, "unpause shares the refresh timer")
+
+local activeReload = #SENT + 1
+CALLBACKS.onMissionLoadEnd()
+frames(4)
+check(#packets("weather_grid", activeReload) == 1, "an active reload sends new weather without waiting a minute")
+local pauseAgain = #SENT + 1
+DCS.getPause = function() return true end
+frames(10)
+check(#packets("weather_grid", pauseAgain) == 0, "pausing does not duplicate a freshly sent grid")
 
 print(string.format("%d checks, %d failed", checks, failures))
 if failures > 0 then

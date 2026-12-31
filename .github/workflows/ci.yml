@@ -40,8 +40,17 @@ jobs:
         if: runner.os == 'Linux'
         run: lua5.1 dcs-hook/test/hook_test.lua dcs-hook/dcs-moving-map-hook.lua
 
+      - name: Measure synthetic weapon collector cost with and without prediction
+        if: runner.os == 'Linux'
+        run: lua5.1 dcs-hook/test/weapon_benchmark.lua
+
       - name: Run unit tests
         run: npm test
+
+      - name: Hook port allocation (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\deploy\test\hook-ports-test.ps1
 
       - name: Self-update script (Windows PowerShell 5.1, real git)
         if: runner.os == 'Windows'
@@ -50,3 +59,64 @@ jobs:
 
       - name: Build server and web
         run: npm run build
+
+      - name: Upgrade the v1.0.0 fixture and verify rollback
+        if: runner.os == 'Linux'
+        run: |
+          git fetch --no-tags --depth=1 origin bc26df7ec12e8cf0f37933974669677cf9786d0a
+          node deploy/test/release-recovery.mjs create "$RUNNER_TEMP/transfer"
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: synthetic-recovery
+          path: ${{ runner.temp }}/transfer/fixture.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Chrome journeys with simulated DCS telemetry
+        if: runner.os == 'Linux'
+        run: npm run test:browser
+
+      - name: Installer reruns and task startup with a surviving child
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          .\deploy\test\installer-test.ps1
+          .\deploy\test\task-start-test.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: disposable-hook-configs
+          path: ${{ runner.temp }}/fixture-*.lua
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-hook-loader:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: disposable-hook-configs
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq lua5.1
+      - run: lua5.1 dcs-hook/test/hook_test.lua dcs-hook/dcs-moving-map-hook.lua fixture-A.lua fixture-B.lua
+
+  clean-windows-restore:
+    needs: test-and-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w server
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-recovery
+          path: transfer
+      - run: node deploy/test/release-recovery.mjs restore transfer

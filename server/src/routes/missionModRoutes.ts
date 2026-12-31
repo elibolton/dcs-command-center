@@ -1,10 +1,11 @@
+import { confirmed } from '../actionConfirmation.js';
 /**
  * Admin API for mission weather and time, votes, real-world weather and mods.
  * Called from handleAdminRoutes, so every request here is already signed in.
  */
 import http from 'node:http';
 import path from 'node:path';
-import { HttpError, decodeParam, readJsonBody, sendJson } from '../httpSupport.js';
+import { HttpError, queryValue, decodeParam, readJsonBody, sendJson } from '../httpSupport.js';
 import { MissionChange, MissionEditError, presetSettings, TIME_PRESETS, TimePreset, WEATHER_PRESETS } from '../missionEdit.js';
 import { DEFAULT_VOTES, validateVoteConfig, VoteConfig } from '../missionVotes.js';
 import { DEFAULT_REAL_WEATHER, RealWeatherConfig, validateRealWeather } from '../realWeather.js';
@@ -86,7 +87,7 @@ export async function handleMissionModRoutes(
 
   // What an airport's weather would become, without changing anything
   if (p === '/api/admin/mission-weather/metar' && method === 'GET') {
-    const icao = (url.searchParams.get('icao') ?? '').trim().toUpperCase();
+    const icao = (queryValue(url, 'icao') ?? '').trim().toUpperCase();
     if (!/^[A-Z0-9]{4}$/.test(icao)) return sendJson(res, 400, { ok: false, error: 'Enter a 4-letter airport code, like UGTB.' });
     try {
       const r = await realWeather.current(icao);
@@ -113,14 +114,20 @@ export async function handleMissionModRoutes(
       } catch (err) {
         return sendJson(res, 400, { ok: false, error: errorText(err) });
       }
-      return sendJson(res, 200, { ok: true, detail: `${path.basename(file)} is back to how it was. It applies at the next mission restart.` });
+      return sendJson(res, 200, { ok: true, outcome: 'saved', saved: true, detail: `${path.basename(file)} is back to how it was. It applies at the next mission restart.` });
     }
 
     const restart = body.restart === true;
+    const airport = action === 'real' ? String(body.icao ?? db.getSetting<RealWeatherConfig>('realWeather')
+      ?.stations.find(s => s.serverId === serverId)?.icao ?? '').trim().toUpperCase() : undefined;
+    if (airport !== undefined && !/^[A-Z0-9]{4}$/.test(airport))
+      return sendJson(res, 400, { ok: false, error: 'Enter a four-character ICAO airport code.' });
+    const operation = airport ? `apply_${airport}_weather_and_restart_mission` : 'change_weather_and_restart_mission';
+    if (restart && !confirmed(ctx, req, res, body, operation, serverId, missionTools.currentMission(serverId))) return;
     try {
       if (action === 'real') {
-        const r = await missionTools.applyRealWeather(serverId, restart);
-        return sendJson(res, r.ok ? 200 : 400, r.ok ? { ok: true, detail: r.detail } : { ok: false, error: r.detail });
+        const r = await missionTools.applyRealWeather(serverId, restart, airport);
+        return sendJson(res, r.ok ? 200 : 400, r.ok ? r : { outcome: 'failed', saved: false, ...r, error: r.detail });
       }
       const change: MissionChange = {};
       const weather = String(body.weather ?? '');
@@ -136,12 +143,12 @@ export async function handleMissionModRoutes(
       if (!change.weather && !change.time) throw new MissionEditError('Pick a weather or a time of day.');
       if (restart) {
         const r = await missionTools.changeAndRestart(serverId, change);
-        return sendJson(res, r.ok ? 200 : 400, r.ok ? { ok: true, detail: r.detail } : { ok: false, error: r.detail });
+        return sendJson(res, r.ok ? 200 : 400, r.ok ? r : { outcome: 'failed', saved: false, ...r, error: r.detail });
       }
       const file = missionTools.currentMission(serverId);
       if (!file) throw new MissionEditError("Couldn't tell which mission file is loaded.");
       const what = missionEditor.apply(file, change);
-      return sendJson(res, 200, { ok: true, detail: `${path.basename(file)} changed (${what}). It applies at the next mission restart.` });
+      return sendJson(res, 200, { ok: true, outcome: 'saved', saved: true, detail: `${path.basename(file)} changed (${what}). It applies at the next mission restart.` });
     } catch (err) {
       return sendJson(res, 400, { ok: false, error: errorText(err) });
     }

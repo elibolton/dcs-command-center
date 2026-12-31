@@ -102,6 +102,7 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
     const alerts: string[] = [];
     const mod = new ModerationEngine(db, bridge, {
       onAlert: (title) => alerts.push(title),
+      onAssistance: async title => { alerts.push(title); return true; },
     });
 
     // Discord linking
@@ -136,6 +137,8 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
       (n) => (n === 'Ghost' ? 'u-ghost' : n === 'Brick' ? 'u-brick' : undefined)
     );
     expect(db.findPilot('Ghost')?.tkPoints).toBe(15);
+    mod.handleInGameCommand('afg', 'Foothold AF', 'Brick', 'another-ucid', '-forgive');
+    expect(db.findPilot('Ghost')?.tkPoints).toBe(15);
     expect(mod.handleInGameCommand('afg', 'Foothold AF', 'Brick', 'u-brick', '-forgive')).toBe(true);
     expect(db.findPilot('Ghost')?.tkPoints).toBe(0);
 
@@ -157,7 +160,7 @@ describe('CommandDatabase (node:sqlite) & Discord formatters', () => {
       startTime: 25200,
       type: 'meta',
       seq: 1,
-      players: [{ id: 1, ucid: 'u1', name: 'Ghost', coalition: 'blue', slot: 'F-16C_50' }],
+      players: [{ id: 2, ucid: 'u1', name: 'Ghost', coalition: 'blue', slot: 'F-16C_50' }],
     });
     state.ingestPacket({
       v: 1,

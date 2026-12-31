@@ -15,8 +15,9 @@ you run on the same Windows machine as DCS.
   real-world weather from an airport, and install mods from a folder or GitHub on chosen servers.
 - **Discord bot** (optional): server status, alerts, a two-way chat bridge and slash commands.
 
-It talks to DCS through one Lua hook file per server. It does not edit missions, campaign saves or
-DCS's own settings, and it can run next to DCSServerBot on the same servers.
+Each server uses a Lua hook and its own configuration file. Map collection leaves missions and
+campaign saves alone. Admin edits, enabled votes and automated weather can rewrite `.miz` files.
+Read [the safety guide](docs/safety.md) before enabling writes or [sharing control with DCSServerBot](docs/dcsserverbot.md).
 
 ## Documentation
 
@@ -28,6 +29,9 @@ DCS's own settings, and it can run next to DCSServerBot on the same servers.
 | [Running alongside DCSServerBot](docs/dcsserverbot.md) | Using both on the same servers, and moving over later if you want to |
 | [Using it](docs/using.md) | The map, the admin console, Discord and in-game commands |
 | [Configuration](docs/configuration.md) | Every setting in `.env` and `servers.json` |
+| [Crew & flight planning](docs/crew.md) | Flight plans, assigned staff access and coalition slots |
+| [Rules & extensions](docs/extensions.md) | Preview and manage versioned automation rules |
+| [Optional services](docs/optional-services.md) | Startup presets, radio, recording archive and remote hosts |
 | [Running it day to day](docs/operations.md) | Updates, backups and restores, logs, troubleshooting |
 | [Contributing](CONTRIBUTING.md) | Building and testing it yourself |
 

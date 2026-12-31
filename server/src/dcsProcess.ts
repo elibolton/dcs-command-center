@@ -83,7 +83,7 @@ export function matchProfileInCommandLine(commandLine: string | null | undefined
 export function scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[] | null> {
   if (process.platform !== 'win32') return Promise.resolve([]);
   const psCmd =
-    "Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress";
+    "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter \"Name='DCS_server.exe' OR Name='DCS.exe'\" | Select-Object ProcessId,Name,CommandLine,WorkingSetSize,KernelModeTime,UserModeTime | ConvertTo-Json -Compress";
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
@@ -101,7 +101,11 @@ export function scanWindowsDcsProcesses(): Promise<WindowsProcessEntry[] | null>
         }
         try {
           const parsed = JSON.parse(stdout.trim());
-          const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+          const list = Array.isArray(parsed) ? parsed : [parsed];
+          if (list.some(p => !p || !Number.isSafeInteger(p.ProcessId) || p.ProcessId <= 0)) {
+            resolve(null);
+            return;
+          }
           resolve(
             list
               .filter((p) => p && typeof p.ProcessId === 'number')

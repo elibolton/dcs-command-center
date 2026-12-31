@@ -190,8 +190,8 @@ export class ServerMessenger {
         prefix: this.deps.chatPrefix,
       })
     );
-    const target = ucid || player.name;
-    for (const message of lines) this.deps.send(serverId, { action: 'send_chat_to', target, message });
+    const target = ucid ? { targetUcid: ucid } : { targetName: player.name };
+    for (const message of lines) this.deps.send(serverId, { action: 'send_chat_to', ...target, message });
     return lines;
   }
 
