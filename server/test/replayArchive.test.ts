@@ -69,8 +69,9 @@ it('evicts old samples under the configured limit',()=>{
   const {archive,file,recorder,data}=fixture();
   try {
     data.units[0].cat='plane';
-    data.units[0].name='X'.repeat(110000);
-    for(let i=1;i<135;i++) recorder.record('a',data,1000+i*2000);
+    // Exceed the same 12 MiB payload budget with fewer synchronous disk commits on Windows.
+    data.units[0].name='X'.repeat(1048576);
+    for(let i=1;i<=14;i++) recorder.record('a',data,1000+i*2000);
     const report=archive.list('a');
     expect(report.paused).toBe(false);
     expect(report.records[0].started).toBeGreaterThan(1000);
