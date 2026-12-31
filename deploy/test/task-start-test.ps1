@@ -11,7 +11,7 @@ try {
 const fs = require('node:fs');
 if (!fs.existsSync('child.pid')) {
   // Match DcsServerManager.startInternal, including the detached Windows process.
-  const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},90000)'], {detached:true,stdio:'ignore'});
+  const child = require('node:child_process').spawn(process.execPath, ['-e', "setInterval(()=>{if(require('fs').existsSync('cleanup'))process.exit(0)},200);setTimeout(()=>process.exit(0),90000)"], {detached:true,stdio:'ignore'});
   fs.writeFileSync('child.pid', String(child.pid));
 }
 fs.writeFileSync('parent.pid', String(process.pid));
@@ -34,9 +34,22 @@ setTimeout(()=>{},90000);
     Get-Process -Id $next | Out-Null
     if ((Get-ScheduledTask -TaskName $name).Settings.MultipleInstances -eq 'Parallel') { throw 'Task settings not restored' }
 } finally {
+    # A detached child can outlive the scheduled task and lock its working directory.
+    if (Test-Path $root) {
+        New-Item -ItemType File -Path "$root\cleanup" -Force | Out-Null
+        if (Test-Path "$root\child.pid") {
+            Wait-Process -Id ([int](Get-Content "$root\child.pid")) -Timeout 10 -ErrorAction SilentlyContinue
+        }
+    }
     if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $name
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
     }
-    if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+    for ($i = 0; Test-Path $root; $i++) {
+        try { Remove-Item $root -Recurse -Force }
+        catch {
+            if ($i -ge 10) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
 }
