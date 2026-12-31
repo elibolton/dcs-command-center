@@ -1194,9 +1194,10 @@ export class WorldStateManager {
   }
 
   /** Count pilots other than the host, or return null until a roster arrives. */
-  public getPilotCount(serverId: string): number | null {
+  public getPilotCount(serverId: string, maxAgeMs = Infinity): number | null {
     const s = this.servers.get(serverId);
-    if (!s?.online || !this.lastPlayerTrackAt.has(serverId)) return null;
+    const last = this.lastPlayerTrackAt.get(serverId);
+    if (!s?.online || last === undefined || Date.now() - last > maxAgeMs) return null;
     return s.players.length;
   }
 

@@ -207,15 +207,18 @@ describe('schedules set in the console', () => {
 });
 
 describe('DCS update recovery', () => {
-  const setup = async (mode: 'missing' | 'refuse' | 'prepare' | 'updater' | 'restore' | 'success') => {
+  const setup = async (mode: 'join' | 'missing' | 'refuse' | 'prepare' | 'updater' | 'restore' | 'success') => {
     mgr.close();
     const release = vi.fn();
     const run = vi.fn();
     const prepare = vi.fn(async () => { if (mode === 'prepare') throw new Error('locked backup'); });
     const restore = vi.fn(async () => { if (mode === 'restore') throw new Error('failed restore'); });
-    mgr = new DcsServerManager(new WorldStateManager(), {
+    const occupancy = new WorldStateManager();
+    const roster = (id:string, players:unknown[]) => occupancy.ingestPacket({v:4,type:'meta',serverId:id,seq:players.length+1,players} as never);
+    if (mode === 'join') for (const id of ['a','b','c']) roster(id,[]);
+    mgr = new DcsServerManager(occupancy, {
       processScanner: async () => [], isPidAlive: pid => procs.has(pid),
-      processKiller: async pid => { if (mode !== 'refuse' || pid !== 7001) exit(pid, 0); },
+      processKiller: async pid => { if (mode === 'join') roster('b',[{id:2,name:'Observer'}]); if (mode !== 'refuse' || pid !== 7001) exit(pid, 0); },
       stopTimeoutsMs: { graceful: 0, force: 0 },
       affinityApplier: async () => ({ ok: true }) as never,
       reserveMods: async () => release, beforeDcsUpdate: prepare, afterDcsUpdate: restore,
@@ -231,7 +234,7 @@ describe('DCS update recovery', () => {
       void Promise.resolve().then(() => proc.emit('exit', mode === 'updater' ? 9 : 0));
       return proc;
     }) as never);
-    const task = mgr.runDcsUpdater();
+    const task = mgr.runDcsUpdater(mode === 'join' ? () => true : undefined);
     if (mode !== 'missing') {
       expect((await mgr.stopServer('c')).ok).toBe(false);
       expect((await mgr.runDcsUpdater()).ok).toBe(false);
@@ -244,6 +247,13 @@ describe('DCS update recovery', () => {
     expect(release).toHaveBeenCalledTimes(mode === 'missing' ? 0 : 1);
     return { run, prepare, restore, result, pids: mgr.listStatuses().map(s => s.pid) };
   };
+
+  it('restores the first server and leaves the next one up when a spectator joins during shutdown', async () => {
+    const {result, pids, run} = await setup('join');
+    expect(result.detail).toContain('roster changed');
+    expect(pids).toEqual([7003,7001,7002,null]);
+    expect(run).not.toHaveBeenCalled();
+  });
 
   it('checks the updater before stopping any server', async () => {
     const {result, pids} = await setup('missing');

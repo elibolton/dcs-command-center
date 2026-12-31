@@ -359,7 +359,7 @@ export interface ScheduleConfig {
   dailyRestart?: import('./calendar.js').DailyRestart | null;
   restartIntervalHours: number; // 0 = disabled
   waitUntilEmpty: boolean;
-  autoUpdateHourUtc: number | null; // 0..23 or null
+  autoUpdateHourUtc: number | null; // -1 when a release is available, 0..23 daily UTC, null off
 }
 
 export interface ScheduleStatus extends ScheduleConfig {

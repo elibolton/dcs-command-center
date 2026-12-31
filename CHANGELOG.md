@@ -12,6 +12,7 @@
 - Configure optional radio, recording and remote host integrations in [optional services](docs/optional-services.md). Review [extension rules](docs/extensions.md) before enabling automation.
 - Exclude macOS archive metadata from new backups so restore checks on other systems see only the expected files.
 - Verify backups, inspect partial coverage and stage encrypted configuration separately from active files. Back up mission archives and installed mod files separately.
+- Choose **New stable release** under Host maintenance for automatic DCS updates when the fleet is empty. Existing daily schedules and disabled settings are preserved.
 
 ### Upgrade from v1.0.0
 

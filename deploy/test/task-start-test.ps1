@@ -10,7 +10,8 @@ try {
     @'
 const fs = require('node:fs');
 if (!fs.existsSync('child.pid')) {
-  const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},90000)'], {stdio:'ignore'});
+  // Match DcsServerManager.startInternal, including the detached Windows process.
+  const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},90000)'], {detached:true,stdio:'ignore'});
   fs.writeFileSync('child.pid', String(child.pid));
 }
 fs.writeFileSync('parent.pid', String(process.pid));

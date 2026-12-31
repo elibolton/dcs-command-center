@@ -793,9 +793,10 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
 
               {manageDcs && (
                 <div>
-                  <label className={labelCls} htmlFor="dcsupd">Daily DCS update check</label>
+                  <label className={labelCls} htmlFor="dcsupd">Automatic DCS updates</label>
                   <select id="dcsupd" value={autoUpdateHourUtc} onChange={(e) => setAutoUpdateHourUtc(e.target.value)} className={`${inputCls} font-mono`}>
                     <option value="off">Off (update DCS yourself)</option>
+                    <option value="-1">New stable release, when all servers are empty</option>
                     {Array.from({ length: 24 }, (_, h) => (
                       <option key={h} value={h}>
                         {String(h).padStart(2, '0')}:00 UTC, when all servers are empty
@@ -958,7 +959,7 @@ export function SetupWizard({ liveServers, onFinishToMap, onFinishToAdmin }: Set
                     <li>
                       • {alongsideDcsServerBot
                         ? 'DCSServerBot keeps starting, stopping, restarting and updating DCS. In-game commands start with "!".'
-                        : `The Command Center controls DCS. Crash recovery on for ${enabledServers.filter((s) => s.autoRestart).length} of ${enabledServers.length}; scheduled restarts on for ${enabledServers.filter((s) => s.dailyRestart || s.restartIntervalHours > 0).length}; daily DCS update ${autoUpdateHourUtc === 'off' ? 'off' : `at ${autoUpdateHourUtc.padStart(2, '0')}:00 UTC`}.`}
+                        : `The Command Center controls DCS. Crash recovery on for ${enabledServers.filter((s) => s.autoRestart).length} of ${enabledServers.length}; scheduled restarts on for ${enabledServers.filter((s) => s.dailyRestart || s.restartIntervalHours > 0).length}; DCS updates ${autoUpdateHourUtc === '-1' ? 'on new stable releases when empty' : autoUpdateHourUtc === 'off' ? 'off' : `at ${autoUpdateHourUtc.padStart(2, '0')}:00 UTC`}.`}
                     </li>
                     <li>
                       • Admin password: {adminPassword ? 'set to the new one' : current?.hasAdminPassword ? 'unchanged' : 'not set yet'}. Discord:{' '}

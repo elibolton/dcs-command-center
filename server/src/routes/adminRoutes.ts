@@ -473,8 +473,8 @@ export async function handleAdminRoutes(
       if ((daily === undefined && hours === undefined && wait === undefined && hour === undefined)
         || (hours !== undefined && (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0 || hours > 168))
         || (wait !== undefined && typeof wait !== 'boolean')
-        || (hour !== undefined && hour !== null && (typeof hour !== 'number' || !Number.isInteger(hour) || hour < 0 || hour > 23))) {
-        throw new HttpError(400, 'Expected restartIntervalHours (0–168), waitUntilEmpty (boolean) or autoUpdateHourUtc (0–23 or null)');
+        || (hour !== undefined && hour !== null && (typeof hour !== 'number' || !Number.isInteger(hour) || hour < -1 || hour > 23))) {
+        throw new HttpError(400, 'Expected restartIntervalHours (0–168), waitUntilEmpty (boolean) or autoUpdateHourUtc (-1, 0–23 or null)');
       }
       const updated = scheduler.updateSchedule(serverId, {
         dailyRestart: daily,

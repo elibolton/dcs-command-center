@@ -214,8 +214,9 @@ memory increases by both over 1 GiB and over 30%. Host RAM warnings remain activ
 mission loads and restarts. Use **Open DCS log**
 to investigate. **Host maintenance** holds updates that can affect the whole fleet.
 
-The top of the console shows the machine's CPU and memory, the Discord bot's state, the daily DCS
-update hour and the Command Center's version, with **Update now**.
+Under **Host maintenance → DCS updates**, choose **New stable release** to check [Eagle Dynamics](https://updates.digitalcombatsimulator.com/) when all running instances have fresh empty rosters. Spectators count as connected. The first check runs on the next eligible scheduler tick, then every 30 minutes while empty. A newer stable version triggers the configured DCS updater and relaunches previously running instances. Allow six hours between automatic update attempts. If a version cannot be verified, the servers stay up and the scheduler reports the problem. This mode supports the stable release and dedicated server release branches.
+
+Choosing a UTC hour instead runs the updater once in that hour if the fleet is empty, even if DCS is current. **Off** disables automatic DCS updates. Command Center has a separate application updater.
 
 | Tab | What's there |
 | :--- | :--- |

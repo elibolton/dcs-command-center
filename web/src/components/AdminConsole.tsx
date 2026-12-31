@@ -638,8 +638,9 @@ export function AdminConsole({ onSetup, activeServerId, onOpenServerOnMap }: Adm
             ) : (
             <div className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px] text-slate-300">
               <Clock className="h-3 w-3 text-amber-400" />
-              <span>Daily Update (UTC):</span>
+              <span>DCS updates</span>
               <select
+                aria-label="Automatic DCS updates"
                 value={autoUpdateHour === null ? 'off' : String(autoUpdateHour)}
                 onChange={(e) => {
                   const target = managedServers[0]?.serverId;
@@ -651,6 +652,7 @@ export function AdminConsole({ onSetup, activeServerId, onOpenServerOnMap }: Adm
                 className="bg-slate-900 font-mono text-[11px] text-amber-200 focus:outline-none"
               >
                 <option value="off">Off</option>
+                <option value="-1">New stable release · when empty</option>
                 {Array.from({ length: 24 }, (_, h) => (
                   <option key={h} value={h}>
                     {String(h).padStart(2, '0')}:00Z

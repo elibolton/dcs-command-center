@@ -980,7 +980,7 @@ export class DcsServerManager {
     }
   }
 
-  public async runDcsUpdater(): Promise<ActionResult> {
+  public async runDcsUpdater(stillEnabled?: () => boolean): Promise<ActionResult> {
     if (this.externalControl) return { ok: false, detail: EXTERNAL_CONTROL_DETAIL };
     if (this.dcsUpdating) {
       return { ok: false, detail: 'DCS update is already in progress.' };
@@ -1018,6 +1018,10 @@ export class DcsServerManager {
       for (const rt of servers) {
         if (rt.state !== 'running' || (native.length && rt.config.simulated)) continue;
         const { serverId, serverName } = rt.config;
+        if (stillEnabled && (!stillEnabled() || native.some(other => other.state === 'running' &&
+            this.worldState.getPilotCount(other.config.serverId, 15000) !== 0))) {
+          throw Error('Update cancelled because the schedule or roster changed.');
+        }
         stage = `stopping ${serverName}`;
         this.emit(serverId, serverName, 'updating', 'Stopping server for DCS World update');
         try {

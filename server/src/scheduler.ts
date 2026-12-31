@@ -1,3 +1,4 @@
+import { pendingRelease } from './dcsRelease.js';
 import { nextDaily, parseDailyRestart } from './calendar.js';
 import { DcsCommandBridge } from './commandBridge.js';
 import { DcsServerManager } from './serverManager.js';
@@ -26,6 +27,7 @@ interface SchedulerStore {
 interface ScheduleSnapshot {
   servers: [string, ServerScheduleRuntime][];
   lastAutoUpdateDay: string;
+  releaseRetryAt?: number;
 }
 
 export class ServerScheduler {
@@ -34,6 +36,8 @@ export class ServerScheduler {
   private schedules = new Map<string, ServerScheduleRuntime>();
   private timer?: NodeJS.Timeout;
   private lastAutoUpdateDay = '';
+  private nextReleaseCheck = 0;
+  private releaseRetryAt = 0;
   private lastUpdateSkipNoticeDay = '';
   private autoUpdateHourUtc: number | null = null;
   private onNotify?: (title: string, detail: string) => void;
@@ -42,12 +46,13 @@ export class ServerScheduler {
     private readonly worldState: WorldStateManager,
     private readonly commandBridge: DcsCommandBridge,
     private readonly serverManager: DcsServerManager,
-    private readonly store?: SchedulerStore
+    private readonly store?: SchedulerStore,
+    private readonly checkRelease = pendingRelease
   ) {}
 
   private save(): void {
     if (!this.store) return;
-    const snapshot: ScheduleSnapshot = { servers: [...this.schedules], lastAutoUpdateDay: this.lastAutoUpdateDay };
+    const snapshot: ScheduleSnapshot = { servers: [...this.schedules], lastAutoUpdateDay: this.lastAutoUpdateDay, releaseRetryAt: this.releaseRetryAt };
     const serialized = JSON.stringify(snapshot);
     if (serialized === this.lastSaved) return;
     this.store.setSetting('scheduler.v1', snapshot);
@@ -78,6 +83,7 @@ export class ServerScheduler {
     const snapshot = this.store?.getSetting<ScheduleSnapshot>('scheduler.v1');
     const previous = new Map(snapshot?.servers ?? this.schedules);
     this.lastAutoUpdateDay = snapshot?.lastAutoUpdateDay ?? this.lastAutoUpdateDay;
+    this.releaseRetryAt = snapshot?.releaseRetryAt ?? this.releaseRetryAt;
     this.schedules.clear();
     // One hour for every server; none set means off (also when Setup is run again to turn it off)
     this.autoUpdateHourUtc =
@@ -133,7 +139,7 @@ export class ServerScheduler {
       ? Math.max(0, Math.min(168, patch.restartIntervalHours)) : rt.config.restartIntervalHours;
     const wait = patch.waitUntilEmpty ?? rt.config.waitUntilEmpty;
     const hour = patch.autoUpdateHourUtc === undefined ? this.autoUpdateHourUtc :
-      patch.autoUpdateHourUtc === null ? null : Math.max(0, Math.min(23, Math.floor(patch.autoUpdateHourUtc)));
+      patch.autoUpdateHourUtc === null ? null : Math.max(-1, Math.min(23, Math.floor(patch.autoUpdateHourUtc)));
     // Only change live timers once the fleet file has been saved.
     this.serverManager.setSchedule(serverId, {
       dailyRestart:daily, restartIntervalHours: hours, waitUntilEmpty: wait, autoUpdateHourUtc: hour,
@@ -143,6 +149,7 @@ export class ServerScheduler {
     rt.config.waitUntilEmpty = wait;
     if (patch.restartIntervalHours !== undefined || patch.dailyRestart !== undefined) this.advance(rt);
     if (patch.autoUpdateHourUtc !== undefined) {
+      if (hour !== this.autoUpdateHourUtc) this.nextReleaseCheck = 0;
       this.autoUpdateHourUtc = hour;
       for (const s of this.schedules.values()) s.config.autoUpdateHourUtc = hour;
     }
@@ -318,6 +325,30 @@ export class ServerScheduler {
       }
     }
 
+    // Release mode is independent of the daily maintenance window.
+    if (this.autoUpdateHourUtc === -1) {
+      if (now < Math.max(this.nextReleaseCheck, this.releaseRetryAt) || !this.readyForUpdate()) return;
+      this.nextReleaseCheck = now + 30 * 60_000;
+      try {
+        const version = await this.checkRelease(this.serverManager.getConfigs());
+        if (!version || this.autoUpdateHourUtc !== -1) return;
+        // A pilot may have joined while the version request was in flight.
+        if (!this.readyForUpdate()) {
+          this.nextReleaseCheck = 0;
+          return;
+        }
+        this.releaseRetryAt = Date.now() + 6 * 3600_000;
+        this.save();
+        this.onNotify?.('DCS update available', 'All servers empty. Updating to ' + version);
+        void this.serverManager.runDcsUpdater(() => this.autoUpdateHourUtc === -1)
+          .then(result => this.onNotify?.(result.ok ? 'DCS updater finished' : 'DCS update failed', result.detail))
+          .catch(err => this.onNotify?.('DCS update failed', String(err)));
+      } catch (err) {
+        this.onNotify?.('DCS release check failed', String(err));
+      }
+      return;
+    }
+
     // Daily unattended DCS auto-update check when all servers are empty
     if (this.autoUpdateHourUtc !== null) {
       const d = new Date(now);
@@ -346,6 +377,13 @@ export class ServerScheduler {
         }
       }
     }
+  }
+
+  private readyForUpdate(): boolean {
+    return !this.serverManager.externalControl && !this.serverManager.hasBusyServer() &&
+      this.serverManager.listStatuses().every(s => s.simulated ||
+        (!this.serverManager.awaitingDiscovery?.(s.serverId) &&
+         (s.state === 'stopped' || (s.state === 'running' && this.worldState.getPilotCount(s.serverId, 15000) === 0))));
   }
 
   public close(): void {
