@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { getState } from './footholdPersistence.js';
 import type { ManagedServerConfig } from './types.js';
 
 // Never select a download URL from the page. Only the configured ED updater installs files.
@@ -43,5 +44,14 @@ export async function pendingRelease(configs: ManagedServerConfig[], latest = st
     return cfg.version as string;
   }));
   const version = await latest();
-  return versions.some(v => compareBuilds(version, v) > 0) ? version : null;
+  if (!versions.some(v => compareBuilds(version, v) > 0)) return null;
+  // ED can replace MissionScripting.lua on every install touched by the fleet update.
+  for (const file of paths) {
+    const script = path.join(path.dirname(file), 'Scripts', 'MissionScripting.lua');
+    const state = getState(await readFile(script, 'utf8'));
+    if (state === 'disabled') continue;
+    if (state === 'enabled' && process.env.FOOTHOLD_PERSISTENCE === 'true') continue;
+    throw Error('DCS ' + version + ' available. Automatic update paused to protect campaign saving. Review MissionScripting.lua and FOOTHOLD_PERSISTENCE before updating.');
+  }
+  return version;
 }

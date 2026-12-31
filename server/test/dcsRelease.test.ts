@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareBuilds, pendingRelease, stableBuild } from '../src/dcsRelease.js';
@@ -32,13 +32,23 @@ describe('DCS stable updates',()=>{
       const versions=vi.fn(async()=>'2.9.34.31370');
       const write=(version:string,branch='dcs_server.release')=>writeFileSync(join(dir,'autoupdate.cfg'),JSON.stringify({branch,version}));
       write('2.9.33.31054.1');
+      mkdirSync(join(dir,'Scripts'));
+      const script=join(dir,'Scripts','MissionScripting.lua');
+      writeFileSync(script,"sanitizeModule('io')\nsanitizeModule('lfs')");
       expect(await pendingRelease([c,c],versions)).toBe('2.9.34.31370');
       expect(versions).toHaveBeenCalledTimes(1);
+      writeFileSync(script,"--sanitizeModule('io')\n--sanitizeModule('lfs')");
+      vi.stubEnv('FOOTHOLD_PERSISTENCE','false');
+      await expect(pendingRelease([c],versions)).rejects.toThrow(/campaign saving/);
+      vi.stubEnv('FOOTHOLD_PERSISTENCE','true');
+      expect(await pendingRelease([c],versions)).toBe('2.9.34.31370');
+      writeFileSync(script,'unknown format');
+      await expect(pendingRelease([c],versions)).rejects.toThrow(/campaign saving/);
       write('2.9.34.31370');
       expect(await pendingRelease([c],versions)).toBeNull();
       write('2.9.32.10000','custom');
       await expect(pendingRelease([c],versions)).rejects.toThrow(/stable/);
-    }finally{rmSync(dir,{recursive:true,force:true})}
+    }finally{vi.unstubAllEnvs();rmSync(dir,{recursive:true,force:true})}
   });
 
   it('blocks stale or occupied rosters, rechecks after lookup and throttles updates',async()=>{

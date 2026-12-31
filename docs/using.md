@@ -216,6 +216,8 @@ to investigate. **Host maintenance** holds updates that can affect the whole fle
 
 Under **Host maintenance → DCS updates**, choose **New stable release** to check [Eagle Dynamics](https://updates.digitalcombatsimulator.com/) when all running instances have fresh empty rosters. Spectators count as connected. The first check runs on the next eligible scheduler tick, then every 30 minutes while empty. A newer stable version triggers the configured DCS updater and relaunches previously running instances. Allow six hours between automatic update attempts. If a version cannot be verified, the servers stay up and the scheduler reports the problem. This mode supports the stable release and dedicated server release branches.
 
+The new release mode also checks `Scripts/MissionScripting.lua` before stopping the fleet. If Foothold saving is enabled manually, the updater can erase it. Command Center pauses the update unless you opted into restoration with `FOOTHOLD_PERSISTENCE=true`. This gives mission scripts file access as the DCS user. Only opt in for trusted missions. A missing or unfamiliar script also pauses the update for review.
+
 Choosing a UTC hour instead runs the updater once in that hour if the fleet is empty, even if DCS is current. **Off** disables automatic DCS updates. Command Center has a separate application updater.
 
 | Tab | What's there |
